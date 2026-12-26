@@ -22,6 +22,7 @@ interface MockChrome {
 
 let mockChrome: MockChrome;
 let activatedListeners: Array<() => void>;
+let runtimeListeners: Array<(msg: unknown) => void>;
 let container: HTMLDivElement;
 let root: ReactDOM.Root;
 
@@ -29,12 +30,16 @@ beforeEach(async () => {
   (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
   await initI18n('en');
   activatedListeners = [];
+  runtimeListeners = [];
 
   mockChrome = {
     runtime: {
       sendMessage: vi.fn(),
       connect: vi.fn(() => ({ disconnect: vi.fn() })),
-      onMessage: { addListener: vi.fn(), removeListener: vi.fn() },
+      onMessage: {
+        addListener: vi.fn((cb: (msg: unknown) => void) => runtimeListeners.push(cb)),
+        removeListener: vi.fn(),
+      },
     },
     tabs: {
       onActivated: {
@@ -68,76 +73,95 @@ async function flushPromises(): Promise<void> {
   });
 }
 
-describe('side panel UI state resilience', () => {
-  it('unlocks busy state on tab switch and ignores stale START_PROBE response', async () => {
-    let resolveProbe: ((value: unknown) => void) | null = null;
-    mockChrome.runtime.sendMessage.mockImplementation((msg: { type: string; requestId?: string; sessionGen?: number }) => {
-      if (msg.type === 'GET_ACTIVE_CONTEXT') {
-        return Promise.resolve({
-          status: 'ready',
-          tabId: 1,
-          frameId: 0,
-          documentId: 'doc-1',
-          pageUrl: 'https://example.com/a?x=1',
-          sanitizedUrl: 'https://example.com/a',
-          origin: 'https://example.com',
-          requestId: msg.requestId,
-          sessionGen: msg.sessionGen,
-        });
-      }
-      if (msg.type === 'START_PROBE') {
-        return new Promise((resolve) => {
-          resolveProbe = resolve;
-        });
-      }
-      return Promise.resolve({ ok: true, status: 'cancelled' });
-    });
+function getButton(label: string): HTMLButtonElement {
+  const btn = Array.from(container.querySelectorAll('button')).find((b) =>
+    b.textContent?.includes(label),
+  );
+  if (!btn) {
+    throw new Error(`Button not found: ${label}`);
+  }
+  return btn;
+}
+
+describe('Quick Capture side panel UI', () => {
+  it('captures page text, renders untrusted HTML safely, supports edit and reset, and hides non-working buttons', async () => {
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; context?: unknown }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 1,
+            frameId: 0,
+            documentId: 'doc-1',
+            pageUrl: 'https://example.com/post?token=secret',
+            sanitizedUrl: 'https://example.com/post',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'CAPTURE_TEXT') {
+          return Promise.resolve({
+            ok: true,
+            status: 'captured',
+            context: msg.context,
+            snapshot: {
+              title: '<script>alert(1)</script> Sample Post',
+              text: 'Original paragraph text.',
+              sanitizedUrl: 'https://example.com/post',
+              mode: 'page',
+              strategy: 'readability',
+              charCount: 24,
+              maxChars: 100000,
+              warnings: [],
+              capturedAt: '2026-12-26T14:00:00.000Z',
+            },
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
 
     await act(async () => {
       root.render(React.createElement(App, { initialLocale: 'en' }));
     });
     await flushPromises();
 
-    const startBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Start probe overlay'),
-    )!;
-    const refreshBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Refresh context'),
-    )!;
+    // No non-working Save / Fields / List buttons or debug probe UI.
+    expect(container.textContent).not.toContain('Start probe overlay');
+    expect(container.textContent).not.toContain('Save');
+    expect(container.textContent).not.toContain('Fields');
 
-    // Start async probe; button becomes busy/disabled.
-    act(() => {
-      startBtn.click();
-    });
-    expect(refreshBtn.disabled).toBe(true);
-
-    // Tab switches mid-flight; UI must immediately unlock and mark context stale.
-    act(() => {
-      activatedListeners.forEach((cb) => cb());
-    });
-    expect(refreshBtn.disabled).toBe(false);
-    expect(container.textContent).toContain('Page changed — previous probe is stale');
-
-    // Stale probe response arrives late and must be ignored.
     await act(async () => {
-      resolveProbe?.({
-        ok: true,
-        status: 'active',
-        context: {
-          tabId: 1,
-          frameId: 0,
-          documentId: 'doc-1',
-          pageUrl: 'https://example.com/a?x=1',
-          requestId: 'stale-req',
-          sessionGen: 1,
-        },
-      });
+      getButton('Capture page text').click();
     });
     await flushPromises();
-    expect(container.textContent).not.toContain('Overlay active on authorized tab');
+
+    // Untrusted script markup must render as plain text, not an executed script node.
+    expect(container.querySelector('script')).toBeNull();
+    expect(container.textContent).toContain('<script>alert(1)</script> Sample Post');
+    expect(container.textContent).toContain('https://example.com/post');
+    expect(container.textContent).not.toContain('token=secret');
+
+    const textarea = container.querySelector('textarea')!;
+    expect(textarea.value).toBe('Original paragraph text.');
+
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      setter.call(textarea, 'Edited paragraph text.');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('Edited');
+
+    act(() => {
+      getButton('Reset to original').click();
+    });
+    expect(textarea.value).toBe('Original paragraph text.');
+    expect(container.textContent).not.toContain('Edited');
   });
 
-  it('shows failure state instead of cleared message when CANCEL_PROBE fails', async () => {
+  it('shows explicit error for empty selection and too-large captures', async () => {
+    let call = 0;
     mockChrome.runtime.sendMessage.mockImplementation(
       (msg: { type: string; requestId?: string; sessionGen?: number; context?: unknown }) => {
         if (msg.type === 'GET_ACTIVE_CONTEXT') {
@@ -146,18 +170,25 @@ describe('side panel UI state resilience', () => {
             tabId: 2,
             frameId: 0,
             documentId: 'doc-2',
-            pageUrl: 'https://example.com/b',
-            sanitizedUrl: 'https://example.com/b',
+            pageUrl: 'https://example.com/page',
+            sanitizedUrl: 'https://example.com/page',
             origin: 'https://example.com',
             requestId: msg.requestId,
             sessionGen: msg.sessionGen,
           });
         }
-        if (msg.type === 'START_PROBE') {
-          return Promise.resolve({ ok: true, status: 'active', context: msg.context });
-        }
-        if (msg.type === 'CANCEL_PROBE') {
-          return Promise.resolve({ ok: false, status: 'error', context: msg.context, message: 'tab-closed' });
+        if (msg.type === 'CAPTURE_TEXT') {
+          call += 1;
+          if (call === 1) {
+            return Promise.resolve({ ok: false, status: 'empty-selection', context: msg.context });
+          }
+          return Promise.resolve({
+            ok: false,
+            status: 'too-large',
+            charCount: 120000,
+            maxChars: 100000,
+            context: msg.context,
+          });
         }
         return Promise.resolve({ ok: false, status: 'error' });
       },
@@ -168,127 +199,41 @@ describe('side panel UI state resilience', () => {
     });
     await flushPromises();
 
-    const startBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Start probe overlay'),
-    )!;
-    const cancelBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Cancel overlay'),
-    )!;
-
     await act(async () => {
-      startBtn.click();
+      getButton('Capture selected text').click();
     });
     await flushPromises();
-    expect(container.textContent).toContain('Overlay active on authorized tab');
+    expect(container.textContent).toContain('No visible text is selected');
 
     await act(async () => {
-      cancelBtn.click();
+      getButton('Capture page text').click();
     });
     await flushPromises();
-    expect(container.textContent).toContain('Could not confirm overlay cleanup');
-    expect(container.textContent).not.toContain('Overlay cleared with no persistent page changes');
+    expect(container.textContent).toContain('100000');
+    expect(container.textContent).toContain('120000');
   });
 
-  it('cleans up an active overlay on Refresh Context and preserves failure state if cleanup fails', async () => {
-    let cancelShouldSucceed = false;
-    const sendLog: string[] = [];
-
+  it('unlocks busy state on tab switch, marks preview stale, and ignores late capture responses', async () => {
+    let resolveCapture: ((value: unknown) => void) | null = null;
     mockChrome.runtime.sendMessage.mockImplementation(
-      (msg: { type: string; requestId?: string; sessionGen?: number; context?: unknown }) => {
-        sendLog.push(msg.type);
+      (msg: { type: string; requestId?: string; sessionGen?: number }) => {
         if (msg.type === 'GET_ACTIVE_CONTEXT') {
           return Promise.resolve({
             status: 'ready',
             tabId: 3,
             frameId: 0,
             documentId: 'doc-3',
-            pageUrl: 'https://example.com/c',
-            sanitizedUrl: 'https://example.com/c',
+            pageUrl: 'https://example.com/a',
+            sanitizedUrl: 'https://example.com/a',
             origin: 'https://example.com',
             requestId: msg.requestId,
             sessionGen: msg.sessionGen,
           });
         }
-        if (msg.type === 'START_PROBE') {
-          return Promise.resolve({ ok: true, status: 'active', context: msg.context });
-        }
-        if (msg.type === 'CANCEL_PROBE') {
-          return Promise.resolve(
-            cancelShouldSucceed
-              ? { ok: true, status: 'cancelled', context: msg.context }
-              : { ok: false, status: 'error', context: msg.context, message: 'cleanup-denied' },
-          );
-        }
-        return Promise.resolve({ ok: false, status: 'error' });
-      },
-    );
-
-    await act(async () => {
-      root.render(React.createElement(App, { initialLocale: 'en' }));
-    });
-    await flushPromises();
-
-    const startBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Start probe overlay'),
-    )!;
-    const refreshBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Refresh context'),
-    )!;
-
-    await act(async () => {
-      startBtn.click();
-    });
-    await flushPromises();
-    expect(container.textContent).toContain('Overlay active on authorized tab');
-
-    // Refresh while cleanup fails: keep cancel-failed state and do not fetch a new context.
-    sendLog.length = 0;
-    await act(async () => {
-      refreshBtn.click();
-    });
-    await flushPromises();
-    expect(sendLog).toEqual(['CANCEL_PROBE']);
-    expect(container.textContent).toContain('Could not confirm overlay cleanup');
-    expect(container.textContent).toContain('cleanup-denied');
-
-    // Refresh after cleanup succeeds: cancel runs before GET_ACTIVE_CONTEXT.
-    cancelShouldSucceed = true;
-    sendLog.length = 0;
-    await act(async () => {
-      refreshBtn.click();
-    });
-    await flushPromises();
-    expect(sendLog).toEqual(['CANCEL_PROBE', 'GET_ACTIVE_CONTEXT']);
-    expect(container.textContent).toContain('Overlay cleared with no persistent page changes');
-  });
-
-  it('requests cleanup if a late START_PROBE response reports active after tab switch', async () => {
-    let resolveProbe: ((value: unknown) => void) | null = null;
-    const cancelCalls: Array<{ type: string; context?: unknown }> = [];
-
-    mockChrome.runtime.sendMessage.mockImplementation(
-      (msg: { type: string; requestId?: string; sessionGen?: number; context?: unknown }) => {
-        if (msg.type === 'GET_ACTIVE_CONTEXT') {
-          return Promise.resolve({
-            status: 'ready',
-            tabId: 4,
-            frameId: 0,
-            documentId: 'doc-4',
-            pageUrl: 'https://example.com/d',
-            sanitizedUrl: 'https://example.com/d',
-            origin: 'https://example.com',
-            requestId: msg.requestId,
-            sessionGen: msg.sessionGen,
-          });
-        }
-        if (msg.type === 'START_PROBE') {
+        if (msg.type === 'CAPTURE_TEXT') {
           return new Promise((resolve) => {
-            resolveProbe = resolve;
+            resolveCapture = resolve;
           });
-        }
-        if (msg.type === 'CANCEL_PROBE') {
-          cancelCalls.push(msg);
-          return Promise.resolve({ ok: true, status: 'cancelled', context: msg.context });
         }
         return Promise.resolve({ ok: false, status: 'error' });
       },
@@ -299,48 +244,49 @@ describe('side panel UI state resilience', () => {
     });
     await flushPromises();
 
-    const startBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Start probe overlay'),
-    )!;
-
+    const refreshBtn = getButton('Refresh context');
     act(() => {
-      startBtn.click();
+      getButton('Capture page text').click();
     });
+    expect(refreshBtn.disabled).toBe(true);
 
-    // Switch tab while START_PROBE is still in flight.
     act(() => {
       activatedListeners.forEach((cb) => cb());
     });
-    const callsBeforeLateResponse = cancelCalls.length;
+    expect(refreshBtn.disabled).toBe(false);
+    expect(container.textContent).toContain('Page changed — previous preview is stale');
 
-    // Late START_PROBE completes with active overlay; UI must send cleanup for it.
     await act(async () => {
-      resolveProbe?.({
+      resolveCapture?.({
         ok: true,
-        status: 'active',
+        status: 'captured',
         context: {
-          tabId: 4,
+          tabId: 3,
           frameId: 0,
-          documentId: 'doc-4',
-          pageUrl: 'https://example.com/d',
-          requestId: 'late-probe-req',
+          documentId: 'doc-3',
+          pageUrl: 'https://example.com/a',
+          requestId: 'stale-cap-req',
           sessionGen: 1,
+        },
+        snapshot: {
+          title: 'Stale Title',
+          text: 'Stale body should never appear',
+          sanitizedUrl: 'https://example.com/a',
+          mode: 'page',
+          strategy: 'readability',
+          charCount: 30,
+          maxChars: 100000,
+          warnings: [],
+          capturedAt: '2026-12-26T14:00:00.000Z',
         },
       });
     });
     await flushPromises();
-
-    expect(cancelCalls.length).toBeGreaterThan(callsBeforeLateResponse);
-    expect(container.textContent).not.toContain('Overlay active on authorized tab');
+    expect(container.textContent).not.toContain('Stale Title');
   });
 
   it('refreshes context automatically when ACTION_INVOKED_ON_TAB arrives while panel is open', async () => {
     let contextCalls = 0;
-    const runtimeListeners: Array<(msg: unknown) => void> = [];
-    mockChrome.runtime.onMessage.addListener.mockImplementation((cb: (msg: unknown) => void) => {
-      runtimeListeners.push(cb);
-    });
-
     mockChrome.runtime.sendMessage.mockImplementation(
       (msg: { type: string; requestId?: string; sessionGen?: number }) => {
         if (msg.type === 'GET_ACTIVE_CONTEXT') {
@@ -388,5 +334,77 @@ describe('side panel UI state resilience', () => {
     await flushPromises();
     expect(container.textContent).toContain('Ready on current tab');
     expect(contextCalls).toBe(2);
+  });
+
+  it('toggles light/dark theme without resetting preview, edits, language, or page context', async () => {
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; context?: unknown }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 6,
+            frameId: 0,
+            documentId: 'doc-6',
+            pageUrl: 'https://example.com/keep',
+            sanitizedUrl: 'https://example.com/keep',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'CAPTURE_TEXT') {
+          return Promise.resolve({
+            ok: true,
+            status: 'captured',
+            context: msg.context,
+            snapshot: {
+              title: 'Theme Test Page',
+              text: 'Original captured body.',
+              sanitizedUrl: 'https://example.com/keep',
+              mode: 'page',
+              strategy: 'readability',
+              charCount: 23,
+              maxChars: 100000,
+              warnings: [],
+              capturedAt: '2026-12-26T14:00:00.000Z',
+            },
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en', initialTheme: 'light' }));
+    });
+    await flushPromises();
+
+    await act(async () => {
+      getButton('Capture page text').click();
+    });
+    await flushPromises();
+
+    const textarea = container.querySelector('textarea')!;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      setter.call(textarea, 'User edited body.');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const toggleBtn = container.querySelector('button[aria-label="Switch to dark theme"]') as HTMLButtonElement;
+    expect(toggleBtn).not.toBeNull();
+
+    await act(async () => {
+      toggleBtn.click();
+    });
+    await flushPromises();
+
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+    expect(mockChrome.storage.local.set).toHaveBeenCalledWith({ 'dataharbor.theme': 'dark' });
+    expect(textarea.value).toBe('User edited body.');
+    expect(container.textContent).toContain('Theme Test Page');
+    expect(container.textContent).toContain('Edited');
+    expect(container.textContent).toContain('https://example.com/keep');
+    expect(container.querySelector('button[aria-label="Switch to light theme"]')).not.toBeNull();
   });
 });

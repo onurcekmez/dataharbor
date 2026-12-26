@@ -1,21 +1,28 @@
 :root {
+  color-scheme: light;
+
   --dh-bg: #f6f4f0;
   --dh-surface: #ffffff;
   --dh-surface-muted: #eeebe4;
+  --dh-surface-hover: #e7e2d8;
   --dh-border: #d8d2c7;
-  --dh-border-strong: #bdb5a6;
+  --dh-border-strong: #867e72;
   --dh-text: #1c1b18;
-  --dh-text-muted: #5c5850;
+  --dh-text-muted: #56524a;
   --dh-accent: #4338ca;
   --dh-accent-hover: #3730a3;
+  --dh-accent-text: #ffffff;
   --dh-accent-soft: #eef2ff;
   --dh-danger: #b42318;
   --dh-danger-soft: #fef3f2;
-  --dh-warning: #9a5b00;
+  --dh-danger-border: #fecdca;
+  --dh-warning: #8a5000;
   --dh-warning-soft: #fffaeb;
+  --dh-warning-border: #fedf89;
   --dh-success: #067647;
   --dh-success-soft: #ecfdf3;
   --dh-focus: #4f46e5;
+  --dh-input-bg: #ffffff;
 
   --dh-font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --dh-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -26,6 +33,33 @@
   --dh-space-2: 8px;
   --dh-space-3: 12px;
   --dh-space-4: 16px;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --dh-bg: #171714;
+  --dh-surface: #22221f;
+  --dh-surface-muted: #2b2b27;
+  --dh-surface-hover: #34332e;
+  --dh-border: #3c3b35;
+  --dh-border-strong: #757268;
+  --dh-text: #f2f0eb;
+  --dh-text-muted: #b8b3a9;
+  --dh-accent: #6252d8;
+  --dh-accent-hover: #7364e0;
+  --dh-accent-text: #ffffff;
+  --dh-accent-soft: #262247;
+  --dh-danger: #ff9c94;
+  --dh-danger-soft: #3a1f1e;
+  --dh-danger-border: #6a3230;
+  --dh-warning: #f5c96b;
+  --dh-warning-soft: #352c16;
+  --dh-warning-border: #5f4b21;
+  --dh-success: #6ce0a6;
+  --dh-success-soft: #163226;
+  --dh-focus: #8f82f0;
+  --dh-input-bg: #1b1b18;
 }
 
 *,

@@ -18,10 +18,27 @@ export const PageContextTokenSchema = z.object({
 });
 export type PageContextToken = z.infer<typeof PageContextTokenSchema>;
 
+export const CaptureModeSchema = z.enum(['page', 'selection']);
+export type CaptureMode = z.infer<typeof CaptureModeSchema>;
+
+export const CaptureStrategySchema = z.enum([
+  'readability',
+  'main-fallback',
+  'body-fallback',
+  'selection',
+]);
+export type CaptureStrategy = z.infer<typeof CaptureStrategySchema>;
+
 export const GetContextRequestSchema = z.object({
   type: z.literal('GET_ACTIVE_CONTEXT'),
   requestId: z.string().min(1),
   sessionGen: z.number().int().nonnegative(),
+});
+
+export const CaptureTextRequestSchema = z.object({
+  type: z.literal('CAPTURE_TEXT'),
+  mode: CaptureModeSchema,
+  context: PageContextTokenSchema,
 });
 
 export const StartProbeRequestSchema = z.object({
@@ -47,6 +64,7 @@ export const ActionInvokedEventSchema = z.object({
 
 export const RuntimeRequestSchema = z.discriminatedUnion('type', [
   GetContextRequestSchema,
+  CaptureTextRequestSchema,
   StartProbeRequestSchema,
   CancelProbeRequestSchema,
   ProbeCancelledEventSchema,
@@ -76,6 +94,42 @@ export const ActiveContextPayloadSchema = z.object({
   reason: z.string().optional(),
 });
 export type ActiveContextPayload = z.infer<typeof ActiveContextPayloadSchema>;
+
+export const CaptureStatusSchema = z.enum([
+  'captured',
+  'empty-selection',
+  'empty-content',
+  'too-large',
+  'stale-context',
+  'permission-denied',
+  'unsupported-page',
+  'error',
+]);
+export type CaptureStatus = z.infer<typeof CaptureStatusSchema>;
+
+export const CaptureSnapshotSchema = z.object({
+  title: z.string(),
+  text: z.string(),
+  sanitizedUrl: z.string().nullable(),
+  mode: CaptureModeSchema,
+  strategy: CaptureStrategySchema,
+  charCount: z.number().int().nonnegative(),
+  maxChars: z.number().int().positive(),
+  warnings: z.array(z.string()),
+  capturedAt: z.string().min(1),
+});
+export type CaptureSnapshot = z.infer<typeof CaptureSnapshotSchema>;
+
+export const CaptureTextResponseSchema = z.object({
+  ok: z.boolean(),
+  status: CaptureStatusSchema,
+  context: PageContextTokenSchema,
+  snapshot: CaptureSnapshotSchema.optional(),
+  charCount: z.number().int().nonnegative().optional(),
+  maxChars: z.number().int().positive().optional(),
+  message: z.string().optional(),
+});
+export type CaptureTextResponse = z.infer<typeof CaptureTextResponseSchema>;
 
 export const ProbeResultStatusSchema = z.enum([
   'active',

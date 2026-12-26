@@ -6,36 +6,48 @@
   "settings": {
     "language": "Language",
     "english": "English",
-    "turkish": "Türkçe"
+    "turkish": "Türkçe",
+    "switchToDark": "Switch to dark theme",
+    "switchToLight": "Switch to light theme"
   },
   "context": {
     "heading": "Active page",
     "ready": "Ready on current tab",
     "noActiveTab": "No active tab detected",
     "unsupportedPage": "This page cannot be inspected",
-    "unsupportedHint": "Browser internal pages and store pages do not allow extension overlays.",
+    "unsupportedHint": "Browser internal pages and store pages do not allow extension access.",
     "permissionDenied": "Access required for this tab",
     "permissionHint": "Click the DataHarbor toolbar icon while viewing this tab to grant temporary active-tab access.",
-    "stale": "Page changed — previous probe is stale",
-    "staleHint": "Refresh the active page context before starting a new probe.",
+    "stale": "Page changed — previous preview is stale",
+    "staleHint": "Refresh the active page context before capturing again.",
     "originLabel": "Origin",
     "urlLabel": "Page"
   },
-  "probe": {
-    "heading": "Permission & overlay spike",
-    "description": "Tests on-demand Shadow DOM overlay injection using activeTab without permanent all-site scripts.",
-    "start": "Start probe overlay",
-    "cancel": "Cancel overlay",
-    "refresh": "Refresh context",
-    "statusIdle": "Idle",
-    "statusActive": "Overlay active on authorized tab (press Esc on page or Cancel to clear).",
-    "statusCancelled": "Overlay cleared with no persistent page changes.",
-    "statusCancelFailed": "Could not confirm overlay cleanup",
-    "statusError": "Probe failed",
-    "statusStale": "Ignored response from a previous tab or page."
-  },
-  "scope": {
-    "heading": "Slice 1 scope",
-    "note": "Foundation and permission verification only. Extraction modes, templates, and datasets begin in Slice 2."
+  "capture": {
+    "heading": "Quick Capture",
+    "description": "Extract readable text from this page or only your current text selection.",
+    "pageButton": "Capture page text",
+    "selectionButton": "Capture selected text",
+    "refreshButton": "Refresh context",
+    "loading": "Capturing text...",
+    "emptyPreview": "No text captured yet. Choose a capture mode above.",
+    "previewHeading": "Preview",
+    "titleLabel": "Title",
+    "sourceLabel": "Source",
+    "strategyLabel": "Method",
+    "strategyReadability": "Readable article",
+    "strategyMain": "Main region",
+    "strategyBody": "Page body",
+    "strategySelection": "Selected text",
+    "charsLabel": "{{count}} / {{max}} chars",
+    "editedBadge": "Edited",
+    "resetButton": "Reset to original",
+    "textAreaLabel": "Captured text preview",
+    "errorEmptySelection": "No visible text is selected on the page. Select some text and try again.",
+    "errorEmptyContent": "No readable text could be extracted from this page.",
+    "errorTooLarge": "Captured text exceeds the {{max}} character limit ({{count}} characters).",
+    "errorTooLargeNoCount": "Captured text exceeds the {{max}} character limit.",
+    "errorStale": "The page changed during capture. Refresh context and try again.",
+    "errorGeneric": "Capture failed"
   }
 }

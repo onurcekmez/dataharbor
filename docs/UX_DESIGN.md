@@ -4,7 +4,7 @@ Status: proposed, 2026-12-26. Use [PRD.md](PRD.md) for feature scope and [ARCHIT
 
 ## Visual direction
 
-Original, compact developer-quality utility: warm neutral surfaces, dark readable text, one indigo accent, understated borders, simple line icons and clear error/success labels. Light theme first; dark mode is a later enhancement unless explicitly scoped. Use system typography, small design tokens for spacing/type/colors/radius and visible focus. Do not copy an existing product's proprietary UI. Do not add decorative badges, marketing copy or fake metrics to the working interface.
+Original, compact developer-quality utility: warm neutral surfaces, dark readable text, one indigo accent, understated borders, simple line icons and clear error/success labels. Light and dark modes use dedicated semantic design tokens in `src/ui/tokens.css` (warm dark neutrals `#171714` / `#22221F` / `#3C3B35`, text `#F2F0EB` / `#B8B3A9`, indigo accent `#6252D8`, never CSS invert). On first use the UI follows `prefers-color-scheme`; manual toggles persist in `chrome.storage.local` without affecting host pages, active capture state, or selected language. The header places a compact sun/moon icon toggle beside the language selector (no visible "Language" label, localized accessible labels preserved). Use system typography, small design tokens for spacing/type/colors/radius and visible focus. Do not copy an existing product's proprietary UI. Do not add decorative badges, marketing copy or fake metrics to the working interface.
 
 ## Surfaces
 

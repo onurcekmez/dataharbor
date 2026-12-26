@@ -14,14 +14,14 @@ function collectKeys(obj: Record<string, unknown>, prefix = ''): string[] {
 }
 
 describe('runtime EN/TR localization', () => {
-  it('switches between English and Turkish strings at runtime', async () => {
+  it('switches between English and Turkish Quick Capture strings at runtime', async () => {
     await initI18n('en');
-    expect(i18next.t('probe.start')).toBe('Start probe overlay');
-    expect(i18next.t('probe.statusCancelFailed')).toBe('Could not confirm overlay cleanup');
+    expect(i18next.t('capture.pageButton')).toBe('Capture page text');
+    expect(i18next.t('capture.selectionButton')).toBe('Capture selected text');
 
     await i18next.changeLanguage('tr');
-    expect(i18next.t('probe.start')).toBe('Test katmanını başlat');
-    expect(i18next.t('probe.statusCancelFailed')).toBe('Katmanın temizlendiği doğrulanamadı');
+    expect(i18next.t('capture.pageButton')).toBe('Sayfa metnini yakala');
+    expect(i18next.t('capture.selectionButton')).toBe('Seçili metni yakala');
 
     await i18next.changeLanguage('en');
     expect(i18next.t('context.ready')).toBe('Ready on current tab');

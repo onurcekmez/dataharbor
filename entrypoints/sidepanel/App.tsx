@@ -3,20 +3,28 @@ import { useTranslation } from 'react-i18next';
 import {
   ActionInvokedEventSchema,
   ActiveContextPayloadSchema,
-  ProbeCancelledEventSchema,
-  ProbeResponseSchema,
-  checkContextMatch,
+  CaptureTextResponseSchema,
   type ActiveContextPayload,
+  type CaptureMode,
+  type CaptureSnapshot,
+  type CaptureStrategy,
   type Locale,
   type PageContextToken,
 } from '../../src/core/contracts/messages';
 import { i18next, saveLocale } from '../../src/i18n';
+import { applyTheme, saveTheme, type ThemeMode } from '../../src/ui/theme';
 
 interface AppProps {
   initialLocale: Locale;
+  initialTheme?: ThemeMode;
 }
 
-type ProbeUiState = 'idle' | 'active' | 'cancelled' | 'cancel-failed' | 'stale' | 'error';
+interface PreviewState {
+  snapshot: CaptureSnapshot;
+  editedText: string;
+  isEdited: boolean;
+  isStale: boolean;
+}
 
 const SIDEPANEL_PORT_NAME = 'dataharbor-sidepanel';
 
@@ -24,77 +32,41 @@ function nextRequestId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export function App({ initialLocale }: AppProps) {
+export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const { t } = useTranslation();
   const [locale, setLocale] = useState<Locale>(initialLocale);
+  const [theme, setTheme] = useState<ThemeMode>(initialTheme);
   const [context, setContext] = useState<ActiveContextPayload | null>(null);
-  const [isStale, setIsStale] = useState(false);
-  const [probeState, setProbeState] = useState<ProbeUiState>('idle');
-  const [probeDetail, setProbeDetail] = useState<string>('');
+  const [isContextStale, setIsContextStale] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [preview, setPreview] = useState<PreviewState | null>(null);
 
   const sessionGenRef = useRef(0);
   const activeOpIdRef = useRef<string | null>(null);
   const activeTabIdRef = useRef<number | null>(null);
-  const activeTokenRef = useRef<PageContextToken | null>(null);
 
   const invalidateContext = useCallback(() => {
-    const previousToken = activeTokenRef.current;
     sessionGenRef.current += 1;
     activeOpIdRef.current = null;
-    activeTokenRef.current = null;
-    // Never leave the UI locked if a tab switch/navigation interrupts an in-flight call.
     setBusy(false);
-    setIsStale(true);
-    setProbeState((prev) => (prev === 'active' ? 'stale' : prev));
-
-    if (previousToken && chrome.runtime?.sendMessage) {
-      chrome.runtime.sendMessage({ type: 'CANCEL_PROBE', context: previousToken }).catch(() => {
-        // Best-effort cleanup when navigating away or switching tabs.
-      });
-    }
+    setLoading(false);
+    setIsContextStale(true);
+    setPreview((prev) => (prev ? { ...prev, isStale: true } : null));
   }, []);
 
   const refreshContext = useCallback(async () => {
-    const previousToken = activeTokenRef.current;
     const gen = sessionGenRef.current + 1;
     const requestId = nextRequestId('ctx');
     sessionGenRef.current = gen;
     activeOpIdRef.current = requestId;
     setBusy(true);
-    setProbeDetail('');
+    setLoading(false);
+    setErrorMessage(null);
+    setIsContextStale(false);
 
     try {
-      // Clear any active overlay before switching to a refreshed context.
-      if (previousToken) {
-        const cancelRaw = await chrome.runtime.sendMessage({
-          type: 'CANCEL_PROBE',
-          context: previousToken,
-        });
-        if (gen !== sessionGenRef.current || activeOpIdRef.current !== requestId) {
-          return;
-        }
-        const cancelParsed = ProbeResponseSchema.safeParse(cancelRaw);
-        const cleared =
-          cancelParsed.success &&
-          cancelParsed.data.context.requestId === previousToken.requestId &&
-          cancelParsed.data.context.sessionGen === previousToken.sessionGen &&
-          cancelParsed.data.ok &&
-          cancelParsed.data.status === 'cancelled';
-        if (!cleared) {
-          // Keep token and surface failure so the overlay is not silently orphaned.
-          setProbeState('cancel-failed');
-          setProbeDetail(
-            cancelParsed.success
-              ? (cancelParsed.data.message ?? cancelParsed.data.status)
-              : 'invalid-cancel-response',
-          );
-          return;
-        }
-        activeTokenRef.current = null;
-      }
-
-      setIsStale(false);
       const response = await chrome.runtime.sendMessage({
         type: 'GET_ACTIVE_CONTEXT',
         requestId,
@@ -107,28 +79,23 @@ export function App({ initialLocale }: AppProps) {
       if (parsed.success && parsed.data.requestId === requestId && parsed.data.sessionGen === gen) {
         activeTabIdRef.current = parsed.data.tabId;
         setContext(parsed.data);
-        setProbeState(previousToken ? 'cancelled' : 'idle');
       } else {
-        setProbeState('error');
-        setProbeDetail('invalid-context-response');
+        setErrorMessage(t('capture.errorGeneric'));
       }
     } catch (error) {
       if (gen !== sessionGenRef.current || activeOpIdRef.current !== requestId) {
         return;
       }
-      if (previousToken && activeTokenRef.current) {
-        setProbeState('cancel-failed');
-      } else {
-        setProbeState('error');
-      }
-      setProbeDetail(error instanceof Error ? error.message : String(error));
+      setErrorMessage(
+        `${t('capture.errorGeneric')}: ${error instanceof Error ? error.message : String(error)}`,
+      );
     } finally {
       if (gen === sessionGenRef.current && activeOpIdRef.current === requestId) {
         activeOpIdRef.current = null;
         setBusy(false);
       }
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     let port: chrome.runtime.Port | null = null;
@@ -153,32 +120,9 @@ export function App({ initialLocale }: AppProps) {
     };
 
     const handleRuntimeMessage = (raw: unknown) => {
-      // Re-query context when the user clicks the toolbar icon while the panel is already open.
       const invoked = ActionInvokedEventSchema.safeParse(raw);
       if (invoked.success) {
         void refreshContext();
-        return;
-      }
-
-      const parsed = ProbeCancelledEventSchema.safeParse(raw);
-      if (!parsed.success) {
-        return;
-      }
-      const currentToken = activeTokenRef.current;
-      if (!currentToken) {
-        return;
-      }
-      const match = checkContextMatch(currentToken, {
-        tabId: parsed.data.context.tabId,
-        frameId: parsed.data.context.frameId,
-        documentId: parsed.data.context.documentId,
-        pageUrl: parsed.data.context.pageUrl,
-        requestId: parsed.data.context.requestId,
-        sessionGen: parsed.data.context.sessionGen,
-      });
-      if (match.matches) {
-        activeTokenRef.current = null;
-        setProbeState('cancelled');
       }
     };
 
@@ -200,13 +144,20 @@ export function App({ initialLocale }: AppProps) {
     await saveLocale(next);
   };
 
-  const handleStartProbe = async () => {
+  const handleThemeToggle = async () => {
+    const next: ThemeMode = theme === 'dark' ? 'light' : 'dark';
+    setTheme(next);
+    applyTheme(next);
+    await saveTheme(next);
+  };
+
+  const handleCapture = async (mode: CaptureMode) => {
     if (!context || context.status !== 'ready' || context.tabId === null || !context.pageUrl) {
       return;
     }
 
     const gen = sessionGenRef.current;
-    const requestId = nextRequestId('probe');
+    const requestId = nextRequestId('cap');
     const token: PageContextToken = {
       tabId: context.tabId,
       frameId: context.frameId,
@@ -217,27 +168,23 @@ export function App({ initialLocale }: AppProps) {
     };
 
     activeOpIdRef.current = requestId;
-    activeTokenRef.current = token;
     setBusy(true);
-    setProbeDetail('');
+    setLoading(true);
+    setErrorMessage(null);
 
     try {
-      const raw = await chrome.runtime.sendMessage({ type: 'START_PROBE', context: token });
-      const parsed = ProbeResponseSchema.safeParse(raw);
+      const raw = await chrome.runtime.sendMessage({
+        type: 'CAPTURE_TEXT',
+        mode,
+        context: token,
+      });
       if (gen !== sessionGenRef.current || activeOpIdRef.current !== requestId) {
-        // If a late START_PROBE still mounted an overlay after context changed, request cleanup.
-        if (parsed.success && parsed.data.ok && parsed.data.status === 'active') {
-          chrome.runtime.sendMessage({ type: 'CANCEL_PROBE', context: parsed.data.context }).catch(() => {
-            // Document may already be closed or navigated away.
-          });
-        }
         return;
       }
 
+      const parsed = CaptureTextResponseSchema.safeParse(raw);
       if (!parsed.success) {
-        activeTokenRef.current = null;
-        setProbeState('error');
-        setProbeDetail('invalid-probe-response');
+        setErrorMessage(t('capture.errorGeneric'));
         return;
       }
 
@@ -245,86 +192,93 @@ export function App({ initialLocale }: AppProps) {
         return;
       }
 
-      if (parsed.data.status === 'active' && parsed.data.ok) {
-        setProbeState('active');
+      if (parsed.data.ok && parsed.data.status === 'captured' && parsed.data.snapshot) {
+        const snapshot = parsed.data.snapshot;
+        setPreview({
+          snapshot,
+          editedText: snapshot.text,
+          isEdited: false,
+          isStale: false,
+        });
+        return;
+      }
+
+      if (parsed.data.status === 'empty-selection') {
+        setErrorMessage(t('capture.errorEmptySelection'));
+      } else if (parsed.data.status === 'empty-content') {
+        setErrorMessage(t('capture.errorEmptyContent'));
+      } else if (parsed.data.status === 'too-large') {
+        const max = parsed.data.maxChars ?? 100000;
+        if (typeof parsed.data.charCount === 'number') {
+          setErrorMessage(t('capture.errorTooLarge', { count: parsed.data.charCount, max }));
+        } else {
+          setErrorMessage(t('capture.errorTooLargeNoCount', { max }));
+        }
       } else if (parsed.data.status === 'stale-context') {
-        activeTokenRef.current = null;
-        setIsStale(true);
-        setProbeState('stale');
-        setProbeDetail(parsed.data.message ?? '');
+        setIsContextStale(true);
+        setPreview((prev) => (prev ? { ...prev, isStale: true } : null));
+        setErrorMessage(t('capture.errorStale'));
       } else if (parsed.data.status === 'permission-denied') {
-        activeTokenRef.current = null;
         setContext((prev) => (prev ? { ...prev, status: 'permission-denied' } : prev));
-        setProbeState('error');
-        setProbeDetail(parsed.data.message ?? '');
+        setErrorMessage(t('context.permissionDenied'));
       } else {
-        activeTokenRef.current = null;
-        setProbeState('error');
-        setProbeDetail(parsed.data.message ?? '');
+        setErrorMessage(
+          parsed.data.message
+            ? `${t('capture.errorGeneric')}: ${parsed.data.message}`
+            : t('capture.errorGeneric'),
+        );
       }
     } catch (error) {
       if (gen !== sessionGenRef.current || activeOpIdRef.current !== requestId) {
         return;
       }
-      activeTokenRef.current = null;
-      setProbeState('error');
-      setProbeDetail(error instanceof Error ? error.message : String(error));
+      setErrorMessage(
+        `${t('capture.errorGeneric')}: ${error instanceof Error ? error.message : String(error)}`,
+      );
     } finally {
       if (gen === sessionGenRef.current && activeOpIdRef.current === requestId) {
         activeOpIdRef.current = null;
         setBusy(false);
+        setLoading(false);
       }
     }
   };
 
-  const handleCancelProbe = async () => {
-    const token = activeTokenRef.current;
-    if (!token) {
-      return;
-    }
+  const handleEditedTextChange = (value: string) => {
+    setPreview((prev) => {
+      if (!prev) {
+        return null;
+      }
+      return {
+        ...prev,
+        editedText: value,
+        isEdited: value !== prev.snapshot.text,
+      };
+    });
+  };
 
-    const gen = sessionGenRef.current;
-    const cancelOpId = nextRequestId('cancel');
-    activeOpIdRef.current = cancelOpId;
-    setBusy(true);
-    setProbeDetail('');
+  const handleResetText = () => {
+    setPreview((prev) => {
+      if (!prev) {
+        return null;
+      }
+      return {
+        ...prev,
+        editedText: prev.snapshot.text,
+        isEdited: false,
+      };
+    });
+  };
 
-    try {
-      const raw = await chrome.runtime.sendMessage({ type: 'CANCEL_PROBE', context: token });
-      if (gen !== sessionGenRef.current || activeOpIdRef.current !== cancelOpId) {
-        return;
-      }
-
-      const parsed = ProbeResponseSchema.safeParse(raw);
-      if (
-        parsed.success &&
-        parsed.data.context.requestId === token.requestId &&
-        parsed.data.context.sessionGen === token.sessionGen &&
-        parsed.data.ok &&
-        parsed.data.status === 'cancelled'
-      ) {
-        activeTokenRef.current = null;
-        setProbeState('cancelled');
-      } else {
-        setProbeState('cancel-failed');
-        setProbeDetail(parsed.success ? (parsed.data.message ?? parsed.data.status) : 'invalid-cancel-response');
-      }
-    } catch (error) {
-      if (gen !== sessionGenRef.current || activeOpIdRef.current !== cancelOpId) {
-        return;
-      }
-      setProbeState('cancel-failed');
-      setProbeDetail(error instanceof Error ? error.message : String(error));
-    } finally {
-      if (gen === sessionGenRef.current && activeOpIdRef.current === cancelOpId) {
-        activeOpIdRef.current = null;
-        setBusy(false);
-      }
-    }
+  const strategyLabel = (strategy: CaptureStrategy): string => {
+    if (strategy === 'readability') return t('capture.strategyReadability');
+    if (strategy === 'main-fallback') return t('capture.strategyMain');
+    if (strategy === 'selection') return t('capture.strategySelection');
+    return t('capture.strategyBody');
   };
 
   const renderContextStatus = () => {
-    if (isStale) {
+    if (isContextStale) {
       return (
         <>
           <span className="dh-status dh-status-warning">{t('context.stale')}</span>
@@ -354,27 +308,45 @@ export function App({ initialLocale }: AppProps) {
     return <span className="dh-status dh-status-ready">{t('context.ready')}</span>;
   };
 
-  const canStartProbe = !busy && !isStale && context?.status === 'ready';
+  const canCapture = !busy && !isContextStale && context?.status === 'ready';
 
   return (
     <main className="dh-shell">
       <header className="dh-header">
-        <div>
+        <div className="dh-brand">
           <h1 className="dh-title">{t('app.name')}</h1>
           <p className="dh-subtitle">{t('app.subtitle')}</p>
         </div>
-        <label className="dh-lang-select">
-          <span>{t('settings.language')}</span>
+        <div className="dh-header-controls">
+          <button
+            type="button"
+            className="dh-icon-btn"
+            aria-label={theme === 'dark' ? t('settings.switchToLight') : t('settings.switchToDark')}
+            title={theme === 'dark' ? t('settings.switchToLight') : t('settings.switchToDark')}
+            onClick={() => void handleThemeToggle()}
+          >
+            {theme === 'dark' ? (
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              </svg>
+            ) : (
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+              </svg>
+            )}
+          </button>
           <select
             className="dh-select"
             aria-label={t('settings.language')}
+            title={t('settings.language')}
             value={locale}
             onChange={(event) => void handleLanguageChange(event.target.value as Locale)}
           >
             <option value="en">{t('settings.english')}</option>
             <option value="tr">{t('settings.turkish')}</option>
           </select>
-        </label>
+        </div>
       </header>
 
       <section className="dh-card" aria-labelledby="dh-context-heading">
@@ -392,27 +364,27 @@ export function App({ initialLocale }: AppProps) {
         )}
       </section>
 
-      <section className="dh-card" aria-labelledby="dh-probe-heading">
-        <h2 id="dh-probe-heading" className="dh-card-title">
-          {t('probe.heading')}
+      <section className="dh-card" aria-labelledby="dh-capture-heading">
+        <h2 id="dh-capture-heading" className="dh-card-title">
+          {t('capture.heading')}
         </h2>
-        <p className="dh-text-muted">{t('probe.description')}</p>
+        <p className="dh-text-muted">{t('capture.description')}</p>
         <div className="dh-actions">
           <button
             type="button"
             className="dh-btn dh-btn-primary"
-            disabled={!canStartProbe}
-            onClick={() => void handleStartProbe()}
+            disabled={!canCapture}
+            onClick={() => void handleCapture('page')}
           >
-            {t('probe.start')}
+            {t('capture.pageButton')}
           </button>
           <button
             type="button"
             className="dh-btn"
-            disabled={busy || (probeState !== 'active' && probeState !== 'cancel-failed')}
-            onClick={() => void handleCancelProbe()}
+            disabled={!canCapture}
+            onClick={() => void handleCapture('selection')}
           >
-            {t('probe.cancel')}
+            {t('capture.selectionButton')}
           </button>
           <button
             type="button"
@@ -420,25 +392,77 @@ export function App({ initialLocale }: AppProps) {
             disabled={busy}
             onClick={() => void refreshContext()}
           >
-            {t('probe.refresh')}
+            {t('capture.refreshButton')}
           </button>
         </div>
-        <p className="dh-text-muted" role="status">
-          {probeState === 'idle' && t('probe.statusIdle')}
-          {probeState === 'active' && t('probe.statusActive')}
-          {probeState === 'cancelled' && t('probe.statusCancelled')}
-          {probeState === 'cancel-failed' &&
-            `${t('probe.statusCancelFailed')}${probeDetail ? `: ${probeDetail}` : ''}`}
-          {probeState === 'stale' && t('probe.statusStale')}
-          {probeState === 'error' && `${t('probe.statusError')}${probeDetail ? `: ${probeDetail}` : ''}`}
-        </p>
+        {loading && (
+          <p className="dh-text-muted" role="status">
+            {t('capture.loading')}
+          </p>
+        )}
+        {errorMessage && (
+          <p className="dh-alert dh-alert-error" role="alert">
+            {errorMessage}
+          </p>
+        )}
       </section>
 
-      <section className="dh-card" aria-labelledby="dh-scope-heading">
-        <h2 id="dh-scope-heading" className="dh-card-title">
-          {t('scope.heading')}
-        </h2>
-        <p className="dh-text-muted">{t('scope.note')}</p>
+      <section className="dh-card" aria-labelledby="dh-preview-heading">
+        <div className="dh-card-header">
+          <h2 id="dh-preview-heading" className="dh-card-title">
+            {t('capture.previewHeading')}
+          </h2>
+          {preview?.isEdited && (
+            <span className="dh-status dh-status-warning">{t('capture.editedBadge')}</span>
+          )}
+        </div>
+
+        {!preview && <p className="dh-text-muted">{t('capture.emptyPreview')}</p>}
+
+        {preview && (
+          <>
+            {preview.isStale && (
+              <p className="dh-alert dh-alert-warning" role="status">
+                {t('context.stale')}
+              </p>
+            )}
+            <dl className="dh-meta">
+              <dt>{t('capture.titleLabel')}</dt>
+              <dd className="dh-meta-plain">{preview.snapshot.title || '—'}</dd>
+              {preview.snapshot.sanitizedUrl && (
+                <>
+                  <dt>{t('capture.sourceLabel')}</dt>
+                  <dd>{preview.snapshot.sanitizedUrl}</dd>
+                </>
+              )}
+              <dt>{t('capture.strategyLabel')}</dt>
+              <dd className="dh-meta-plain">{strategyLabel(preview.snapshot.strategy)}</dd>
+            </dl>
+            <textarea
+              className="dh-textarea"
+              aria-label={t('capture.textAreaLabel')}
+              value={preview.editedText}
+              onChange={(event) => handleEditedTextChange(event.target.value)}
+            />
+            <div className="dh-preview-footer">
+              <span className="dh-text-muted">
+                {t('capture.charsLabel', {
+                  count: preview.editedText.length,
+                  max: preview.snapshot.maxChars,
+                })}
+              </span>
+              {preview.isEdited && (
+                <button
+                  type="button"
+                  className="dh-btn dh-btn-small"
+                  onClick={handleResetText}
+                >
+                  {t('capture.resetButton')}
+                </button>
+              )}
+            </div>
+          </>
+        )}
       </section>
     </main>
   );

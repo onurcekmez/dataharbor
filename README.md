@@ -2,25 +2,28 @@
 
 A free, open-source (MIT), local-first, visual no-code browser extension for extracting structured web data from user-authorized pages.
 
-> **Status:** Early development (**Slice 1 complete** — MV3 foundation and permission spike). Extraction modes, templates, datasets, and exports are not yet implemented. See [docs/PROJECT_STATE.md](docs/PROJECT_STATE.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status:** Early development. Readable page text capture, selected text capture, editable preview, and persistent light/dark themes are implemented. Storage persistence, exports, field/list extraction, and templates are not yet implemented. See [docs/PROJECT_STATE.md](docs/PROJECT_STATE.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
 
-## Current capabilities (Slice 1)
+## Current capabilities
 
 - Desktop Chrome **Manifest V3** extension built with **WXT**, **React**, and **TypeScript**
 - Minimal permissions only: `activeTab`, `scripting`, `sidePanel`, and `storage` (no `tabs`, `host_permissions`, or automatic all-site content scripts)
-- Explicit toolbar-click authorization (`chrome.action.onClicked` + `chrome.sidePanel.open`) with runtime `documentId` / URL / session context validation
-- On-demand, Shadow DOM-isolated probe overlay with ownership checks and cleanup on `Escape`, Cancel, Refresh Context, navigation, and panel close
+- Explicit toolbar-click authorization (`chrome.action.onClicked` + `chrome.sidePanel.open`) with runtime `documentId`, URL, and session context validation
+- **Quick Capture — Page Text:** extracts readable article content via `@mozilla/readability` (with `main`/body fallback) on a detached clone while preserving paragraphs, headings, lists, and table structure
+- **Quick Capture — Selected Text:** captures only the visible text inside the user's current selection and reports an explicit error when empty
+- Live DOM visibility and privacy filtering: excludes CSS-hidden elements (`display: none`, `visibility: hidden/collapse`, `content-visibility: hidden`, `opacity: 0`), non-summary descendants of closed `<details>`, form inputs/passwords, `contenteditable` fields, scripts, and styles
+- Editable plain-text preview with sanitized source URL, `Edited` indicator, reset-to-original control, `100,000`-character limit, and stale-context protection across tab switches and navigations
+- Persistent **Light** and **Dark** themes using semantic design tokens (follows OS preference on first use)
 - Runtime **English** (default) and **Turkish** UI localization (`i18next` / `react-i18next`)
-- Zod-validated extension messaging contracts
 - Automated checks via ESLint, TypeScript, Vitest (`jsdom`), Playwright (isolated Chromium), and GitHub Actions CI
 
 ## Planned scope (not yet implemented)
 
-- **Text / Quick Capture** (Slice 2)
-- **Field extraction and reusable templates** (Slice 3)
-- **List extraction** (Slice 4)
-- **Dataset management, deduplication, and CSV/JSON/Markdown/AI-ready exports** (Slice 5)
-- **Selected open tabs, run history, dashboard, and XLSX evaluation** (Slice 6 / P1)
+- Local dataset persistence and JSON/Markdown export
+- Visual field extraction and reusable templates
+- Repeating list extraction
+- Dataset management, deduplication, safe CSV, and AI-ready Markdown exports
+- Selected open tabs, run history, full-page dashboard, and XLSX evaluation
 
 See [docs/PRD.md](docs/PRD.md) for full requirements and acceptance criteria.
 
@@ -50,10 +53,10 @@ To test the built extension manually in Chrome, open `chrome://extensions`, enab
 - [docs/PROJECT_STATE.md](docs/PROJECT_STATE.md) — current phase and verified baseline
 - [docs/PRD.md](docs/PRD.md) — product requirements and scope
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — MV3 boundaries, permissions, and data contracts
-- [docs/UX_DESIGN.md](docs/UX_DESIGN.md) — visual direction and interaction states
-- [docs/ROADMAP.md](docs/ROADMAP.md) — delivery slices and exit checks
+- [docs/UX_DESIGN.md](docs/UX_DESIGN.md) — visual direction, themes, and interaction states
+- [docs/ROADMAP.md](docs/ROADMAP.md) — delivery roadmap and exit checks
 - [docs/DEVELOPMENT_LOG.md](docs/DEVELOPMENT_LOG.md) — verified milestone log
-- [CONTRIBUTING.md](CONTRIBUTING.md) — contribution guidelines
+- [CONTRIBUTING.md](CONTRIBUTING.md) — contribution and commit standards
 - [AGENTS.md](AGENTS.md) — shared agent instructions
 
 ## License

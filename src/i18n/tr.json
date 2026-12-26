@@ -6,36 +6,48 @@
   "settings": {
     "language": "Dil",
     "english": "English",
-    "turkish": "Türkçe"
+    "turkish": "Türkçe",
+    "switchToDark": "Koyu temaya geç",
+    "switchToLight": "Açık temaya geç"
   },
   "context": {
     "heading": "Aktif sayfa",
     "ready": "Geçerli sekme hazır",
     "noActiveTab": "Aktif sekme bulunamadı",
     "unsupportedPage": "Bu sayfa incelenemiyor",
-    "unsupportedHint": "Tarayıcı dahili sayfaları ve mağaza sayfaları eklenti katmanına izin vermez.",
+    "unsupportedHint": "Tarayıcı dahili sayfaları ve mağaza sayfaları eklenti erişimine izin vermez.",
     "permissionDenied": "Bu sekme için izin gerekli",
     "permissionHint": "Geçici activeTab izni vermek için bu sekmedeyken araç çubuğundaki DataHarbor simgesine tıklayın.",
-    "stale": "Sayfa değişti — önceki deneme geçersiz",
-    "staleHint": "Yeni bir deneme başlatmadan önce aktif sayfa bağlamını yenileyin.",
+    "stale": "Sayfa değişti — önceki önizleme geçersiz",
+    "staleHint": "Yeniden metin çıkarmadan önce aktif sayfa bağlamını yenileyin.",
     "originLabel": "Kaynak",
     "urlLabel": "Sayfa"
   },
-  "probe": {
-    "heading": "İzin ve katman doğrulaması",
-    "description": "Kalıcı tüm-site betiği olmadan activeTab ile isteğe bağlı Shadow DOM katman enjeksiyonunu test eder.",
-    "start": "Test katmanını başlat",
-    "cancel": "Katmanı kapat",
-    "refresh": "Bağlamı yenile",
-    "statusIdle": "Hazır",
-    "statusActive": "Katman yetkili sekmede aktif (temizlemek için sayfada Esc veya Kapat kullanın).",
-    "statusCancelled": "Katman sayfada kalıcı iz bırakmadan temizlendi.",
-    "statusCancelFailed": "Katmanın temizlendiği doğrulanamadı",
-    "statusError": "Deneme başarısız oldu",
-    "statusStale": "Önceki sekme veya sayfadan gelen yanıt yoksayıldı."
-  },
-  "scope": {
-    "heading": "Slice 1 kapsamı",
-    "note": "Yalnızca temel altyapı ve izin doğrulaması içerir. Veri çıkarma modları, şablonlar ve veri setleri Slice 2'de başlar."
+  "capture": {
+    "heading": "Hızlı Metin Yakalama",
+    "description": "Bu sayfanın okunabilir metnini veya yalnızca seçili metni çıkarın.",
+    "pageButton": "Sayfa metnini yakala",
+    "selectionButton": "Seçili metni yakala",
+    "refreshButton": "Bağlamı yenile",
+    "loading": "Metin yakalanıyor...",
+    "emptyPreview": "Henüz metin yakalanmadı. Yukarıdan bir yakalama seçeneği belirleyin.",
+    "previewHeading": "Önizleme",
+    "titleLabel": "Başlık",
+    "sourceLabel": "Kaynak",
+    "strategyLabel": "Yöntem",
+    "strategyReadability": "Okunabilir makale",
+    "strategyMain": "Ana bölge",
+    "strategyBody": "Sayfa gövdesi",
+    "strategySelection": "Seçili metin",
+    "charsLabel": "{{count}} / {{max}} karakter",
+    "editedBadge": "Düzenlendi",
+    "resetButton": "Orijinale döndür",
+    "textAreaLabel": "Yakalanan metin önizlemesi",
+    "errorEmptySelection": "Sayfada görünür bir metin seçilmedi. Metin seçip tekrar deneyin.",
+    "errorEmptyContent": "Bu sayfadan okunabilir metin çıkarılamadı.",
+    "errorTooLarge": "Yakalanan metin {{max}} karakter sınırını aşıyor ({{count}} karakter).",
+    "errorTooLargeNoCount": "Yakalanan metin {{max}} karakter sınırını aşıyor.",
+    "errorStale": "Yakalama sırasında sayfa değişti. Bağlamı yenileyip tekrar deneyin.",
+    "errorGeneric": "Metin yakalama başarısız oldu"
   }
 }

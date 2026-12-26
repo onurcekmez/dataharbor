@@ -44,7 +44,7 @@ test('built manifest enforces minimal permissions and no automatic all-site cont
   expect(manifest.content_scripts ?? []).toEqual([]);
 });
 
-test('extension loads in isolated Chromium profile, handles runtime EN/TR switch, and makes no external requests', async () => {
+test('extension loads in isolated Chromium profile, renders Quick Capture EN/TR UI, and makes no external requests', async () => {
   const server = await startFixtureServer();
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-'));
   const externalRequests: string[] = [];
@@ -76,8 +76,8 @@ test('extension loads in isolated Chromium profile, handles runtime EN/TR switch
     await fixturePage.goto(`${server.url}/page-a`);
     await expect(fixturePage.locator('#dataharbor-probe-overlay-host')).toHaveCount(0);
 
-    // Note: Opening sidepanel.html directly validates UI, i18n, and messaging contracts,
-    // NOT a real toolbar-icon activeTab gesture (which requires a headed Chrome smoke check).
+    // Note: Opening sidepanel.html directly validates Quick Capture UI, i18n, and zero external requests,
+    // NOT a real toolbar-icon activeTab gesture (which requires a native Chrome smoke check).
     const panelPage = await context.newPage();
     panelPage.on('request', (req) => {
       const reqUrl = req.url();
@@ -88,20 +88,110 @@ test('extension loads in isolated Chromium profile, handles runtime EN/TR switch
 
     await panelPage.goto(`chrome-extension://${extensionId}/sidepanel.html`);
     await expect(panelPage.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
-    await expect(panelPage.getByRole('button', { name: 'Start probe overlay' })).toBeVisible();
+    await expect(panelPage.getByRole('button', { name: 'Capture page text' })).toBeVisible();
+    await expect(panelPage.getByRole('button', { name: 'Capture selected text' })).toBeVisible();
+    await expect(panelPage.getByText('Start probe overlay')).toHaveCount(0);
 
     // Runtime switch to Turkish and back to English.
     await panelPage.getByLabel('Language').selectOption('tr');
-    await expect(panelPage.getByRole('button', { name: 'Test katmanını başlat' })).toBeVisible();
+    await expect(panelPage.getByRole('button', { name: 'Sayfa metnini yakala' })).toBeVisible();
     await panelPage.getByLabel('Dil').selectOption('en');
-    await expect(panelPage.getByRole('button', { name: 'Start probe overlay' })).toBeVisible();
+    await expect(panelPage.getByRole('button', { name: 'Capture page text' })).toBeVisible();
 
-    // No automatic content script injected into fixture page.
-    await expect(fixturePage.locator('#dataharbor-probe-overlay-host')).toHaveCount(0);
+    // Theme toggle changes data-theme and persists across panel reload without touching fixture page.
+    const beforeToggle = await panelPage.evaluate(() => document.documentElement.getAttribute('data-theme'));
+    await panelPage.getByRole('button', { name: /Switch to (dark|light) theme/i }).click();
+    const afterToggle = await panelPage.evaluate(() => document.documentElement.getAttribute('data-theme'));
+    expect(['light', 'dark']).toContain(afterToggle);
+    expect(afterToggle).not.toBe(beforeToggle);
+
+    await panelPage.reload();
+    await expect(panelPage.getByRole('button', { name: 'Capture page text' })).toBeVisible();
+    const afterReload = await panelPage.evaluate(() => document.documentElement.getAttribute('data-theme'));
+    expect(afterReload).toBe(afterToggle);
+
     expect(externalRequests).toEqual([]);
   } finally {
     await context.close();
     await server.close();
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});
+
+test('content-capture filters CSS-hidden, content-visibility:hidden, and closed details in real Chromium DOM', async () => {
+  const captureBundle = fs.readFileSync(path.join(EXTENSION_DIR, 'content-capture.js'), 'utf8');
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-dom-'));
+  const context = await chromium.launchPersistentContext(userDataDir, {
+    channel: 'chromium',
+    headless: true,
+  });
+
+  try {
+    const page = await context.newPage();
+    await page.setContent(`
+      <!doctype html>
+      <html>
+        <head>
+          <style>
+            .hidden-class { display: none; }
+            .collapsed-class { visibility: collapse; }
+            .cv-hidden { content-visibility: hidden; }
+          </style>
+        </head>
+        <body>
+          <main id="target">
+            <p>Visible heading paragraph.</p>
+            <p class="hidden-class">REAL_CHROME_CSS_HIDDEN</p>
+            <p class="collapsed-class">REAL_CHROME_COLLAPSED</p>
+            <div class="cv-hidden">REAL_CHROME_CV_HIDDEN</div>
+            <details>
+              <summary>Visible Details Summary</summary>
+              <p>REAL_CHROME_CLOSED_DETAILS</p>
+            </details>
+          </main>
+        </body>
+      </html>
+    `);
+
+    await page.addScriptTag({ content: captureBundle });
+
+    const pageCapture = await page.evaluate(() => {
+      const api = (globalThis as Record<string, unknown>).__DATAHARBOR_CAPTURE__ as {
+        capture: (mode: string, ctx: { pageUrl: string }) => { ok: boolean; snapshot?: { text: string } };
+      };
+      return api.capture('page', { pageUrl: window.location.href });
+    });
+
+    expect(pageCapture.ok).toBe(true);
+    expect(pageCapture.snapshot?.text).toContain('Visible heading paragraph.');
+    expect(pageCapture.snapshot?.text).toContain('Visible Details Summary');
+    expect(pageCapture.snapshot?.text).not.toContain('REAL_CHROME_CSS_HIDDEN');
+    expect(pageCapture.snapshot?.text).not.toContain('REAL_CHROME_COLLAPSED');
+    expect(pageCapture.snapshot?.text).not.toContain('REAL_CHROME_CV_HIDDEN');
+    expect(pageCapture.snapshot?.text).not.toContain('REAL_CHROME_CLOSED_DETAILS');
+
+    const selectionCapture = await page.evaluate(() => {
+      const target = document.getElementById('target')!;
+      const range = document.createRange();
+      range.selectNodeContents(target);
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      const api = (globalThis as Record<string, unknown>).__DATAHARBOR_CAPTURE__ as {
+        capture: (mode: string, ctx: { pageUrl: string }) => { ok: boolean; snapshot?: { text: string } };
+      };
+      return api.capture('selection', { pageUrl: window.location.href });
+    });
+
+    expect(selectionCapture.ok).toBe(true);
+    expect(selectionCapture.snapshot?.text).toContain('Visible heading paragraph.');
+    expect(selectionCapture.snapshot?.text).toContain('Visible Details Summary');
+    expect(selectionCapture.snapshot?.text).not.toContain('REAL_CHROME_CSS_HIDDEN');
+    expect(selectionCapture.snapshot?.text).not.toContain('REAL_CHROME_COLLAPSED');
+    expect(selectionCapture.snapshot?.text).not.toContain('REAL_CHROME_CV_HIDDEN');
+    expect(selectionCapture.snapshot?.text).not.toContain('REAL_CHROME_CLOSED_DETAILS');
+  } finally {
+    await context.close();
     fs.rmSync(userDataDir, { recursive: true, force: true });
   }
 });
