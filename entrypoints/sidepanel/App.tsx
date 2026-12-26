@@ -4,6 +4,9 @@ import {
   ActionInvokedEventSchema,
   ActiveContextPayloadSchema,
   CaptureTextResponseSchema,
+  ElementSelectedEventSchema,
+  SelectionCancelledEventSchema,
+  checkContextMatch,
   type ActiveContextPayload,
   type CaptureMode,
   type CaptureSnapshot,
@@ -11,6 +14,10 @@ import {
   type Locale,
   type PageContextToken,
 } from '../../src/core/contracts/messages';
+import {
+  SelectionActionResponseSchema,
+  SelectorValidationResponseSchema,
+} from '../../src/core/contracts/selection';
 import {
   ListDatasetsResponseSchema,
   MAX_DATASET_NAME_CHARS,
@@ -23,6 +30,7 @@ import {
 import { i18next, saveLocale } from '../../src/i18n';
 import { applyTheme, saveTheme, type ThemeMode } from '../../src/ui/theme';
 import { DatasetsView } from '../../src/ui/DatasetsView';
+import { FieldPickerView, type SelectedElementState } from '../../src/ui/FieldPickerView';
 
 interface AppProps {
   initialLocale: Locale;
@@ -30,6 +38,7 @@ interface AppProps {
 }
 
 type PanelTab = 'extract' | 'datasets';
+type ExtractMode = 'text' | 'fields';
 
 interface PreviewState {
   snapshot: CaptureSnapshot;
@@ -60,8 +69,17 @@ function makeContentSignature(text: string, targetKey: string): string {
 export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState<PanelTab>('extract');
+  const [extractMode, setExtractMode] = useState<ExtractMode>('text');
   const [locale, setLocale] = useState<Locale>(initialLocale);
   const [theme, setTheme] = useState<ThemeMode>(initialTheme);
+
+  const [selecting, setSelecting] = useState(false);
+  const [pickerBusy, setPickerBusy] = useState(false);
+  const [validatingSelector, setValidatingSelector] = useState(false);
+  const [selectedElement, setSelectedElement] = useState<SelectedElementState | null>(null);
+  const [pickerError, setPickerError] = useState<string | null>(null);
+  const [pickerStatus, setPickerStatus] = useState<string | null>(null);
+  const [selectionCancelFailed, setSelectionCancelFailed] = useState(false);
 
   const [context, setContext] = useState<ActiveContextPayload | null>(null);
   const [isContextStale, setIsContextStale] = useState(false);
@@ -87,6 +105,14 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const activeOpIdRef = useRef<string | null>(null);
   const activeTabIdRef = useRef<number | null>(null);
   const previewEpochRef = useRef(0);
+  const activeSelectionTokenRef = useRef<PageContextToken | null>(null);
+  const selectionEpochRef = useRef(0);
+  const validationOpIdRef = useRef<string | null>(null);
+  const activeViewRef = useRef<{ tab: PanelTab; mode: ExtractMode }>({
+    tab: 'extract',
+    mode: 'text',
+  });
+  activeViewRef.current = { tab: activeTab, mode: extractMode };
 
   const refreshDatasets = useCallback(async () => {
     setDatasetsLoading(true);
@@ -107,15 +133,55 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   }, [t]);
 
   const invalidateContext = useCallback(() => {
+    const selectionToken = activeSelectionTokenRef.current;
+    activeSelectionTokenRef.current = null;
     sessionGenRef.current += 1;
     activeOpIdRef.current = null;
     setBusy(false);
     setLoading(false);
+    setSelecting(false);
+    setPickerBusy(false);
+    setValidatingSelector(false);
     setIsContextStale(true);
     setPreview((prev) => (prev ? { ...prev, isStale: true, staleConfirmed: false } : null));
+    setSelectedElement((prev) => (prev ? { ...prev, isStale: true } : null));
+
+    if (selectionToken && chrome.runtime?.sendMessage) {
+      chrome.runtime
+        .sendMessage({ type: 'CANCEL_SELECTION', context: selectionToken })
+        .catch(() => undefined);
+    }
   }, []);
 
   const refreshContext = useCallback(async () => {
+    const previousSelection = activeSelectionTokenRef.current;
+    if (previousSelection && chrome.runtime?.sendMessage) {
+      try {
+        const cancelRaw = await chrome.runtime.sendMessage({
+          type: 'CANCEL_SELECTION',
+          context: previousSelection,
+        });
+        const cancelParsed = SelectionActionResponseSchema.safeParse(cancelRaw);
+        const cleared =
+          cancelParsed.success && cancelParsed.data.ok && cancelParsed.data.status === 'cancelled';
+        if (!cleared) {
+          setSelectionCancelFailed(true);
+          setPickerError(t('fields.cancelFailed'));
+          return;
+        }
+        activeSelectionTokenRef.current = null;
+        setSelectionCancelFailed(false);
+      } catch {
+        setSelectionCancelFailed(true);
+        setPickerError(t('fields.cancelFailed'));
+        return;
+      }
+    }
+    setSelecting(false);
+    setPickerBusy(false);
+    setPickerError(null);
+    setPickerStatus(null);
+
     const gen = sessionGenRef.current + 1;
     const requestId = nextId('ctx');
     sessionGenRef.current = gen;
@@ -179,10 +245,73 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       }
     };
 
-    const handleRuntimeMessage = (raw: unknown) => {
+    const handleRuntimeMessage = (raw: unknown, sender?: chrome.runtime.MessageSender) => {
       const invoked = ActionInvokedEventSchema.safeParse(raw);
       if (invoked.success) {
         void refreshContext();
+        return;
+      }
+
+      const activeToken = activeSelectionTokenRef.current;
+      if (!activeToken) {
+        return;
+      }
+
+      const selectedEvent = ElementSelectedEventSchema.safeParse(raw);
+      if (selectedEvent.success) {
+        const senderMatches =
+          (!chrome.runtime?.id || sender?.id === chrome.runtime.id) &&
+          sender?.tab?.id === activeToken.tabId;
+        const contextMatch = checkContextMatch(activeToken, {
+          tabId: sender?.tab?.id ?? -1,
+          frameId: sender?.frameId ?? 0,
+          documentId: (sender as { documentId?: string } | undefined)?.documentId,
+          pageUrl: selectedEvent.data.context.pageUrl,
+          requestId: selectedEvent.data.context.requestId,
+          sessionGen: selectedEvent.data.context.sessionGen,
+        });
+        if (senderMatches && contextMatch.matches) {
+          activeSelectionTokenRef.current = null;
+          selectionEpochRef.current += 1;
+          validationOpIdRef.current = null;
+          setSelecting(false);
+          setPickerBusy(false);
+          setValidatingSelector(false);
+          setPickerError(null);
+          setPickerStatus(null);
+          setSelectedElement({
+            preview: selectedEvent.data.preview,
+            sourceContext: selectedEvent.data.context,
+            isStale: false,
+          });
+        }
+        return;
+      }
+
+      const cancelledEvent = SelectionCancelledEventSchema.safeParse(raw);
+      if (cancelledEvent.success) {
+        const senderMatches =
+          (!chrome.runtime?.id || sender?.id === chrome.runtime.id) &&
+          sender?.tab?.id === activeToken.tabId;
+        const contextMatch = checkContextMatch(activeToken, {
+          tabId: sender?.tab?.id ?? -1,
+          frameId: sender?.frameId ?? 0,
+          documentId: (sender as { documentId?: string } | undefined)?.documentId,
+          pageUrl: cancelledEvent.data.context.pageUrl,
+          requestId: cancelledEvent.data.context.requestId,
+          sessionGen: cancelledEvent.data.context.sessionGen,
+        });
+        if (senderMatches && contextMatch.matches) {
+          activeSelectionTokenRef.current = null;
+          setSelectionCancelFailed(false);
+          setSelecting(false);
+          setPickerBusy(false);
+          setPickerStatus(
+            cancelledEvent.data.reason === 'lease-expired'
+              ? t('fields.leaseExpiredStatus')
+              : t('fields.cancelledStatus'),
+          );
+        }
       }
     };
 
@@ -508,6 +637,251 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     }
   };
 
+  const handleStartSelection = async () => {
+    if (
+      pickerBusy ||
+      saving ||
+      loading ||
+      preview?.pendingSave ||
+      !context ||
+      context.status !== 'ready' ||
+      context.tabId === null ||
+      !context.pageUrl
+    ) {
+      return;
+    }
+
+    const gen = sessionGenRef.current;
+    const requestId = nextId('sel');
+    const token: PageContextToken = {
+      tabId: context.tabId,
+      frameId: context.frameId,
+      documentId: context.documentId,
+      pageUrl: context.pageUrl,
+      requestId,
+      sessionGen: gen,
+    };
+
+    activeSelectionTokenRef.current = token;
+    setSelectionCancelFailed(false);
+    setPickerBusy(true);
+    setPickerError(null);
+    setPickerStatus(null);
+
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'START_SELECTION',
+        context: token,
+        messages: {
+          instruction: t('fields.pickerInstruction'),
+          cancel: t('fields.pickerCancel'),
+          selectSpecific: t('fields.pickerSelectSpecific'),
+          unsupportedTarget: t('fields.pickerUnsupported'),
+          shadowRootUnsupported: t('fields.pickerShadowUnsupported'),
+          excludedTarget: t('fields.pickerExcluded'),
+        },
+      });
+      const parsed = SelectionActionResponseSchema.safeParse(raw);
+      const viewLeftFields =
+        activeViewRef.current.tab !== 'extract' || activeViewRef.current.mode !== 'fields';
+      if (
+        viewLeftFields ||
+        activeSelectionTokenRef.current?.requestId !== requestId ||
+        gen !== sessionGenRef.current
+      ) {
+        // Clean up immediately if a late START_SELECTION succeeded after context or view changed.
+        if (parsed.success && parsed.data.ok && parsed.data.status === 'active') {
+          chrome.runtime.sendMessage({ type: 'CANCEL_SELECTION', context: token }).catch(() => undefined);
+        }
+        return;
+      }
+      if (parsed.success && parsed.data.ok && parsed.data.status === 'active') {
+        setSelecting(true);
+      } else {
+        activeSelectionTokenRef.current = null;
+        setSelecting(false);
+        if (parsed.success && parsed.data.status === 'stale-context') {
+          setIsContextStale(true);
+          setPickerError(t('fields.errorStale'));
+        } else if (parsed.success && parsed.data.status === 'permission-denied') {
+          setContext((prev) => (prev ? { ...prev, status: 'permission-denied' } : prev));
+          setPickerError(t('context.permissionDenied'));
+        } else {
+          setPickerError(t('fields.errorGeneric'));
+        }
+      }
+    } catch {
+      if (activeSelectionTokenRef.current?.requestId === requestId) {
+        activeSelectionTokenRef.current = null;
+        setSelecting(false);
+        setPickerError(t('fields.errorGeneric'));
+      }
+    } finally {
+      if (gen === sessionGenRef.current) {
+        setPickerBusy(false);
+      }
+    }
+  };
+
+  const handleCancelSelection = async (): Promise<boolean> => {
+    const token = activeSelectionTokenRef.current;
+    if (!token) {
+      setSelecting(false);
+      return true;
+    }
+    setPickerBusy(true);
+    setPickerError(null);
+    try {
+      const raw = await chrome.runtime.sendMessage({ type: 'CANCEL_SELECTION', context: token });
+      const parsed = SelectionActionResponseSchema.safeParse(raw);
+      const cleared = parsed.success && parsed.data.ok && parsed.data.status === 'cancelled';
+      if (cleared) {
+        if (activeSelectionTokenRef.current?.requestId === token.requestId) {
+          activeSelectionTokenRef.current = null;
+        }
+        setSelectionCancelFailed(false);
+        setSelecting(false);
+        setPickerStatus(t('fields.cancelledStatus'));
+        return true;
+      }
+      setSelectionCancelFailed(true);
+      setPickerError(t('fields.cancelFailed'));
+      return false;
+    } catch {
+      setSelectionCancelFailed(true);
+      setPickerError(t('fields.cancelFailed'));
+      return false;
+    } finally {
+      setPickerBusy(false);
+    }
+  };
+
+  const handleValidateSelector = async () => {
+    if (
+      !selectedElement ||
+      selectedElement.isStale ||
+      !selectedElement.preview.selector ||
+      !context ||
+      context.status !== 'ready' ||
+      context.tabId === null ||
+      !context.pageUrl
+    ) {
+      return;
+    }
+
+    // Bind validation strictly to the original selected document/context, never a different page.
+    const originalMatch = checkContextMatch(selectedElement.sourceContext, {
+      tabId: context.tabId,
+      frameId: context.frameId,
+      documentId: context.documentId,
+      pageUrl: context.pageUrl,
+    });
+    if (!originalMatch.matches) {
+      setSelectedElement((prev) => (prev ? { ...prev, isStale: true } : null));
+      setPickerError(t('fields.errorStale'));
+      return;
+    }
+
+    const gen = sessionGenRef.current;
+    const epochAtStart = selectionEpochRef.current;
+    const opId = nextId('val');
+    validationOpIdRef.current = opId;
+
+    setValidatingSelector(true);
+    setPickerError(null);
+    setPickerStatus(null);
+
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'VALIDATE_SELECTOR',
+        selector: selectedElement.preview.selector,
+        selectionRefId: selectedElement.preview.selectionRefId,
+        context: selectedElement.sourceContext,
+      });
+      // Ignore stale validation responses if context or selected element changed mid-flight.
+      if (
+        gen !== sessionGenRef.current ||
+        epochAtStart !== selectionEpochRef.current ||
+        validationOpIdRef.current !== opId
+      ) {
+        return;
+      }
+      const parsed = SelectorValidationResponseSchema.safeParse(raw);
+      if (!parsed.success || !parsed.data.ok) {
+        if (parsed.success && parsed.data.status === 'stale-context') {
+          setIsContextStale(true);
+          setSelectedElement((prev) => (prev ? { ...prev, isStale: true } : null));
+          setPickerError(t('fields.errorStale'));
+        } else {
+          setPickerError(t('fields.errorGeneric'));
+        }
+        return;
+      }
+      setSelectedElement((prev) => {
+        if (!prev) return null;
+        const nextStatus = parsed.data.selectorStatus ?? prev.preview.status;
+        const incomingWarnings = parsed.data.warnings ?? [];
+        const preservedWarnings = new Set<string>(incomingWarnings);
+        // Preserve fragile-selector and preview-level URL warnings across re-validation.
+        for (const w of prev.preview.warnings) {
+          if (
+            w === 'fragile-selector' ||
+            w === 'unsafe-link-skipped' ||
+            w === 'unsafe-image-skipped' ||
+            w === 'multiple-links-skipped' ||
+            w === 'multiple-images-skipped'
+          ) {
+            preservedWarnings.add(w);
+          }
+        }
+        return {
+          ...prev,
+          isStale: false,
+          preview: {
+            ...prev.preview,
+            status: nextStatus,
+            matchCount: parsed.data.matchCount ?? prev.preview.matchCount,
+            matchesTarget: parsed.data.matchesTarget ?? nextStatus === 'unique',
+            warnings: Array.from(preservedWarnings),
+          },
+        };
+      });
+      setPickerStatus(t('fields.validatedStatus'));
+    } catch {
+      if (gen === sessionGenRef.current && validationOpIdRef.current === opId) {
+        setPickerError(t('fields.errorGeneric'));
+      }
+    } finally {
+      if (gen === sessionGenRef.current && validationOpIdRef.current === opId) {
+        validationOpIdRef.current = null;
+        setValidatingSelector(false);
+      }
+    }
+  };
+
+  const handleModeSwitch = (nextMode: ExtractMode) => {
+    if (nextMode === extractMode || saveLocked) {
+      return;
+    }
+    if (activeSelectionTokenRef.current) {
+      void handleCancelSelection();
+    }
+    setExtractMode(nextMode);
+  };
+
+  const handleTabSwitch = (nextTab: PanelTab) => {
+    if (nextTab === activeTab) {
+      return;
+    }
+    if (activeSelectionTokenRef.current) {
+      void handleCancelSelection();
+    }
+    setActiveTab(nextTab);
+    if (nextTab === 'datasets') {
+      void refreshDatasets();
+    }
+  };
+
   const strategyLabel = (strategy: CaptureStrategy): string => {
     if (strategy === 'readability') return t('capture.strategyReadability');
     if (strategy === 'main-fallback') return t('capture.strategyMain');
@@ -600,7 +974,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           type="button"
           className={`dh-tab ${activeTab === 'extract' ? 'dh-tab-active' : ''}`}
           aria-pressed={activeTab === 'extract'}
-          onClick={() => setActiveTab('extract')}
+          onClick={() => handleTabSwitch('extract')}
         >
           {t('nav.extract')}
         </button>
@@ -608,16 +982,50 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           type="button"
           className={`dh-tab ${activeTab === 'datasets' ? 'dh-tab-active' : ''}`}
           aria-pressed={activeTab === 'datasets'}
-          onClick={() => {
-            setActiveTab('datasets');
-            void refreshDatasets();
-          }}
+          onClick={() => handleTabSwitch('datasets')}
         >
           {t('nav.datasets')}
         </button>
       </nav>
 
+      {selectionCancelFailed && (
+        <div className="dh-card" role="alert">
+          <p className="dh-alert dh-alert-error">{t('fields.cancelFailed')}</p>
+          <div className="dh-actions">
+            <button
+              type="button"
+              className="dh-btn dh-btn-small"
+              disabled={pickerBusy}
+              onClick={() => void handleCancelSelection()}
+            >
+              {t('fields.cancelButton')}
+            </button>
+          </div>
+        </div>
+      )}
+
       <div hidden={activeTab !== 'extract'} style={{ display: activeTab === 'extract' ? 'contents' : 'none' }}>
+        <div className="dh-mode-switch" role="group" aria-label={t('nav.extract')}>
+          <button
+            type="button"
+            className={`dh-mode-btn ${extractMode === 'text' ? 'dh-mode-btn-active' : ''}`}
+            aria-pressed={extractMode === 'text'}
+            disabled={saveLocked}
+            onClick={() => handleModeSwitch('text')}
+          >
+            {t('nav.modeText')}
+          </button>
+          <button
+            type="button"
+            className={`dh-mode-btn ${extractMode === 'fields' ? 'dh-mode-btn-active' : ''}`}
+            aria-pressed={extractMode === 'fields'}
+            disabled={saveLocked}
+            onClick={() => handleModeSwitch('fields')}
+          >
+            {t('nav.modeFields')}
+          </button>
+        </div>
+
         <section className="dh-card" aria-labelledby="dh-context-heading">
           <h2 id="dh-context-heading" className="dh-card-title">
             {t('context.heading')}
@@ -633,6 +1041,22 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           )}
         </section>
 
+        {extractMode === 'fields' && (
+          <FieldPickerView
+            canInteract={!isContextStale && context?.status === 'ready' && !saveLocked}
+            selecting={selecting}
+            busy={pickerBusy || busy}
+            validating={validatingSelector}
+            selected={selectedElement}
+            errorMessage={pickerError}
+            statusMessage={pickerStatus}
+            onStartSelection={() => void handleStartSelection()}
+            onCancelSelection={() => void handleCancelSelection()}
+            onValidateSelector={() => void handleValidateSelector()}
+          />
+        )}
+
+        <div hidden={extractMode !== 'text'} style={{ display: extractMode === 'text' ? 'contents' : 'none' }}>
         <section className="dh-card" aria-labelledby="dh-capture-heading">
           <h2 id="dh-capture-heading" className="dh-card-title">
             {t('capture.heading')}
@@ -840,6 +1264,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             )}
           </section>
         )}
+        </div>
       </div>
 
       {activeTab === 'datasets' && (

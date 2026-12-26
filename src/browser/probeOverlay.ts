@@ -1,4 +1,5 @@
 import type { PageContextToken } from '../core/contracts/messages';
+import { createOwnedHost, isMatchingOverlayToken, removeOwnedHost } from './overlayLifecycle';
 
 export const OVERLAY_HOST_ID = 'dataharbor-probe-overlay-host';
 
@@ -35,12 +36,7 @@ export function createProbeController(
 
   const removeOwnedOverlay = (): boolean => {
     detachListeners();
-    let removed = false;
-    // Remove only the exact DOM node created and owned by this controller.
-    if (ownedHost && ownedHost.isConnected && ownedHost.getAttribute('data-dataharbor-owned') === 'true') {
-      ownedHost.remove();
-      removed = true;
-    }
+    const removed = removeOwnedHost(ownedHost);
     ownedHost = null;
     activeToken = null;
     return removed;
@@ -59,12 +55,7 @@ export function createProbeController(
       removeOwnedOverlay();
       activeToken = token;
 
-      const host = document.createElement('div');
-      host.id = OVERLAY_HOST_ID;
-      host.setAttribute('data-dataharbor-owned', 'true');
-      host.setAttribute('data-dataharbor-request-id', token.requestId);
-
-      const shadow = host.attachShadow({ mode: 'open' });
+      const { host, shadow } = createOwnedHost(OVERLAY_HOST_ID, token);
       const style = document.createElement('style');
       style.textContent = `
         :host {
@@ -159,14 +150,8 @@ export function createProbeController(
       return { ok: true, overlayId: OVERLAY_HOST_ID };
     },
     unmount(expectedToken) {
-      if (expectedToken && activeToken) {
-        if (
-          (expectedToken.requestId !== undefined && expectedToken.requestId !== activeToken.requestId) ||
-          (expectedToken.sessionGen !== undefined && expectedToken.sessionGen !== activeToken.sessionGen) ||
-          (expectedToken.documentId !== undefined && expectedToken.documentId !== activeToken.documentId)
-        ) {
-          return { ok: false, removed: false, reason: 'token-mismatch' };
-        }
+      if (!isMatchingOverlayToken(activeToken, expectedToken)) {
+        return { ok: false, removed: false, reason: 'token-mismatch' };
       }
       const removed = removeOwnedOverlay();
       return { ok: true, removed };

@@ -2,7 +2,7 @@
 
 A free, open-source (MIT), local-first, visual no-code browser extension for extracting structured web data from user-authorized pages.
 
-> **Status:** Early development. Readable page text capture, selected text capture, editable preview, local dataset persistence, JSON/Markdown exports, and persistent light/dark themes are implemented. Field extraction, list extraction, templates, and advanced exports are not yet implemented. See [docs/PROJECT_STATE.md](docs/PROJECT_STATE.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status:** Early development. Readable page text capture, selected text capture, editable preview, local dataset persistence, JSON/Markdown exports, visual element picking with CSS selector generation and validation, and persistent light/dark themes are implemented. Structured field extraction, list extraction, templates, and advanced exports are not yet implemented. See [docs/PROJECT_STATE.md](docs/PROJECT_STATE.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Current capabilities
 
@@ -17,13 +17,15 @@ A free, open-source (MIT), local-first, visual no-code browser extension for ext
 - **Reviewed text saving:** saves only the approved preview text with explicit stale-preview confirmation and safe retry identity; switching between `Extract` and `Datasets` preserves unsaved previews
 - **Saved dataset inspection:** browse saved datasets and records independently of active-tab permissions
 - **JSON and Markdown exports:** copy or download dataset/record exports with explicit scope labels, schema version, safe Markdown metadata escaping, and dynamic text fencing (internal operation metadata is omitted)
+- **Visual element picker (`Extract` → `Fields`):** on-demand Shadow DOM highlight overlay with localized EN/TR banner, click/submit suppression, scroll/resize geometry updates, Escape/Cancel cleanup, bounded `SIDE_PANEL` lease cleanup across service worker idle termination, and single-session `chrome.storage.session` tracking
+- **CSS selector generation and validation:** zero-dependency deterministic selector engine with CSS escaping, dynamic-class and suspicious-value filtering, live uniqueness verification (no silent first-match), fragile-selector warnings, ephemeral target identity checks (`removed`/`hidden`/`replaced`), and privacy-filtered element previews (sanitized HTTP/HTTPS URLs only; hidden and editable content excluded)
 - Persistent **Light** and **Dark** themes using semantic design tokens (follows OS preference on first use)
 - Runtime **English** (default) and **Turkish** UI localization (`i18next` / `react-i18next`)
 - Automated checks via ESLint, TypeScript, Vitest (`jsdom` + `fake-indexeddb`), Playwright (isolated Chromium), and GitHub Actions CI
 
 ## Planned scope (not yet implemented)
 
-- Visual field extraction and reusable templates
+- Structured field extraction and reusable templates
 - Repeating list extraction
 - Dataset editing, deduplication, safe CSV, and AI-ready Markdown exports
 - Selected open tabs, run history, full-page dashboard, and XLSX evaluation

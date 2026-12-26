@@ -130,10 +130,10 @@ describe('Quick Capture side panel UI', () => {
     });
     await flushPromises();
 
-    // No non-working Save / Fields / List buttons or debug probe UI.
+    // No non-working Save / List / Save template buttons or debug probe UI.
     expect(container.textContent).not.toContain('Start probe overlay');
-    expect(container.textContent).not.toContain('Save');
-    expect(container.textContent).not.toContain('Fields');
+    expect(container.textContent).not.toContain('Save template');
+    expect(container.textContent).not.toContain('List');
 
     await act(async () => {
       getButton('Capture page text').click();
@@ -868,5 +868,283 @@ describe('Quick Capture side panel UI', () => {
     });
     await flushPromises();
     expect(getButton('Save record').disabled).toBe(false);
+  });
+
+  it('switches to Fields mode, ignores mismatched ELEMENT_SELECTED events, and renders validated selection', async () => {
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 11,
+            frameId: 0,
+            documentId: 'doc-11',
+            pageUrl: 'https://example.com/job',
+            sanitizedUrl: 'https://example.com/job',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'START_SELECTION') {
+          return Promise.resolve({ ok: true, status: 'active' });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('Fields').click();
+    });
+    expect(container.textContent).toContain('Visual element selection');
+
+    await act(async () => {
+      getButton('Start element selection').click();
+    });
+    await flushPromises();
+
+    const startCall = mockChrome.runtime.sendMessage.mock.calls.find(
+      (call) => (call[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const activeToken = (startCall?.[0] as { context: Record<string, unknown> }).context;
+
+    // Stale/mismatched selection event from a wrong tab must be ignored.
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: { ...activeToken, requestId: 'wrong-req' },
+            preview: {
+              selector: '#wrong',
+              strategy: 'id',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'div',
+              textPreview: 'WRONG_EVENT_TEXT',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error test mock accepts sender second arg
+          { tab: { id: 999 }, frameId: 0 },
+        ),
+      );
+    });
+    expect(container.textContent).not.toContain('WRONG_EVENT_TEXT');
+
+    // Valid event matching active token and tab updates preview.
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: activeToken,
+            preview: {
+              selector: 'h1[data-testid="job-title"]',
+              strategy: 'attribute',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'h1',
+              textPreview: 'Senior Frontend Engineer',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error test mock accepts sender second arg
+          { tab: { id: 11 }, frameId: 0, documentId: 'doc-11' },
+        ),
+      );
+    });
+    expect(container.textContent).toContain('h1[data-testid="job-title"]');
+    expect(container.textContent).toContain('1 match (unique)');
+    expect(container.textContent).toContain('Senior Frontend Engineer');
+  });
+
+  it('cancels active selection on Datasets switch, surfaces cancel failures, and cleans up late START_SELECTION', async () => {
+    let cancelOk = false;
+    let resolveStart: ((val: unknown) => void) | null = null;
+    const cancelCalls: Array<{ type: string; context?: unknown }> = [];
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; context?: unknown }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 12,
+            frameId: 0,
+            documentId: 'doc-12',
+            pageUrl: 'https://example.com/fields',
+            sanitizedUrl: 'https://example.com/fields',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'START_SELECTION') {
+          return new Promise((resolve) => {
+            resolveStart = resolve;
+          });
+        }
+        if (msg.type === 'CANCEL_SELECTION') {
+          cancelCalls.push(msg);
+          return Promise.resolve(cancelOk ? { ok: true, status: 'cancelled' } : { ok: false, status: 'error' });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('Fields').click();
+    });
+    act(() => {
+      getButton('Start element selection').click();
+    });
+
+    // Switch to Datasets while START_SELECTION is still in flight -> sends CANCEL_SELECTION.
+    await act(async () => {
+      getButton('Datasets').click();
+    });
+    await flushPromises();
+    await flushPromises();
+    expect(cancelCalls.length).toBeGreaterThanOrEqual(1);
+
+    // Failed cancel must remain visible even while viewing Datasets, with a working retry control.
+    expect(container.textContent).toContain('Could not cancel selection overlay');
+    expect(getButton('Cancel selection')).toBeTruthy();
+
+    act(() => {
+      getButton('Extract').click();
+    });
+    expect(container.textContent).not.toContain('Selection cancelled.');
+    expect(container.textContent).toContain('Could not cancel selection overlay');
+
+    // Late START_SELECTION resolving active after tab switch must trigger immediate cleanup.
+    cancelOk = true;
+    const beforeLate = cancelCalls.length;
+    act(() => {
+      activatedListeners.forEach((cb) => cb());
+    });
+    await act(async () => {
+      resolveStart?.({ ok: true, status: 'active' });
+    });
+    await flushPromises();
+    expect(cancelCalls.length).toBeGreaterThan(beforeLate);
+  });
+
+  it('preserves fragile-selector warning across re-validation and ignores stale validation responses', async () => {
+    let resolveValidation: ((val: unknown) => void) | null = null;
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 13,
+            frameId: 0,
+            documentId: 'doc-13',
+            pageUrl: 'https://example.com/fragile',
+            sanitizedUrl: 'https://example.com/fragile',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'START_SELECTION') {
+          return Promise.resolve({ ok: true, status: 'active' });
+        }
+        if (msg.type === 'VALIDATE_SELECTOR') {
+          return new Promise((resolve) => {
+            resolveValidation = resolve;
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('Fields').click();
+    });
+    await act(async () => {
+      getButton('Start element selection').click();
+    });
+    await flushPromises();
+
+    const startCall = mockChrome.runtime.sendMessage.mock.calls.find(
+      (call) => (call[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const activeToken = (startCall?.[0] as { context: Record<string, unknown> }).context;
+
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: activeToken,
+            preview: {
+              selectionRefId: 'ref_1',
+              selector: 'ul > li:nth-of-type(1)',
+              strategy: 'nth-of-type',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'li',
+              textPreview: 'First skill',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: ['fragile-selector'],
+            },
+          },
+          // @ts-expect-error test mock accepts sender second arg
+          { tab: { id: 13 }, frameId: 0, documentId: 'doc-13' },
+        ),
+      );
+    });
+
+    act(() => {
+      getButton('Validate selector').click();
+    });
+
+    await act(async () => {
+      resolveValidation?.({
+        ok: true,
+        status: 'validated',
+        selector: 'ul > li:nth-of-type(1)',
+        selectorStatus: 'unique',
+        matchCount: 1,
+        matchesTarget: true,
+        warnings: [],
+      });
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Structural fallback used');
   });
 });

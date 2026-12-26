@@ -267,3 +267,174 @@ test('IndexedDB records persist across panel reload and full Chromium context re
     fs.rmSync(userDataDir, { recursive: true, force: true });
   }
 });
+
+test('content-picker highlights, tracks scroll geometry, suppresses link navigation, and cleans up in real Chromium DOM', async () => {
+  const pickerBundle = fs.readFileSync(path.join(EXTENSION_DIR, 'content-picker.js'), 'utf8');
+  const productHtml = fs.readFileSync(path.resolve(process.cwd(), 'tests/fixtures/product-detail.html'), 'utf8');
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-picker-'));
+  const context = await chromium.launchPersistentContext(userDataDir, {
+    channel: 'chromium',
+    headless: true,
+  });
+
+  try {
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 900, height: 600 });
+    await page.setContent(productHtml);
+    await page.addScriptTag({ content: pickerBundle });
+
+    const beforeRect = await page.evaluate(() => {
+      const api = (globalThis as Record<string, unknown>).__DATAHARBOR_PICKER__ as {
+        mount: (token: unknown) => { ok: boolean };
+        getHighlightedRect: () => { top: number; left: number; width: number; height: number } | null;
+      };
+      api.mount({
+        tabId: 1,
+        frameId: 0,
+        documentId: 'doc-1',
+        pageUrl: window.location.href,
+        requestId: 'pw-sel-1',
+        sessionGen: 1,
+      });
+      const target = document.getElementById('prod:title.v2')!;
+      const r = target.getBoundingClientRect();
+      target.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: r.left + 4, clientY: r.top + 4 }));
+      return api.getHighlightedRect();
+    });
+
+    expect(beforeRect).not.toBeNull();
+    expect(beforeRect!.width).toBeGreaterThan(0);
+
+    // Scroll down and verify highlight rect updates to follow viewport coordinates.
+    const afterScrollRect = await page.evaluate(async () => {
+      window.scrollTo(0, 200);
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const api = (globalThis as Record<string, unknown>).__DATAHARBOR_PICKER__ as {
+        getHighlightedRect: () => { top: number } | null;
+      };
+      return api.getHighlightedRect();
+    });
+    expect(afterScrollRect).not.toBeNull();
+    expect(afterScrollRect!.top).toBeLessThan(beforeRect!.top);
+
+    // Escape removes picker overlay cleanly from the host DOM.
+    await page.keyboard.press('Escape');
+    const hostCount = await page.locator('#dataharbor-picker-overlay-host').count();
+    expect(hostCount).toBe(0);
+  } finally {
+    await context.close();
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});
+
+test('background executes START_SELECTION and CANCEL_SELECTION through chrome.scripting.executeScript without unserializable undefined args', async () => {
+  const server = await startFixtureServer();
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-bg-args-'));
+  // Copy the built extension into a temp dir strictly for this test to grant localhost host permission
+  // so Playwright can exercise real background executeScript without modifying the production manifest.
+  const testExtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-ext-'));
+  fs.cpSync(EXTENSION_DIR, testExtDir, { recursive: true });
+  const testManifestPath = path.join(testExtDir, 'manifest.json');
+  const testManifest = JSON.parse(fs.readFileSync(testManifestPath, 'utf8')) as {
+    host_permissions?: string[];
+  };
+  testManifest.host_permissions = [`${server.url}/*`];
+  fs.writeFileSync(testManifestPath, JSON.stringify(testManifest));
+
+  const context = await chromium.launchPersistentContext(userDataDir, {
+    channel: 'chromium',
+    headless: true,
+    args: [
+      `--disable-extensions-except=${testExtDir}`,
+      `--load-extension=${testExtDir}`,
+    ],
+  });
+
+  try {
+    let [sw] = context.serviceWorkers();
+    if (!sw) {
+      sw = await context.waitForEvent('serviceworker');
+    }
+    const extensionId = new URL(sw.url()).host;
+
+    const fixturePage = await context.newPage();
+    await fixturePage.goto(`${server.url}/picker-flow`);
+    await fixturePage.bringToFront();
+
+    const panel = await context.newPage();
+    await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+
+    const tabId = await sw.evaluate(async (targetUrl: string) => {
+      const tabs = await chrome.tabs.query({ url: targetUrl });
+      return tabs[0]?.id ?? -1;
+    }, `${server.url}/picker-flow`);
+    expect(tabId).toBeGreaterThan(-1);
+
+    // Ensure fixture tab is active so background tab.active guard passes.
+    await sw.evaluate(async (id: number) => {
+      await chrome.tabs.update(id, { active: true });
+    }, tabId);
+
+    const token = {
+      tabId,
+      frameId: 0,
+      pageUrl: `${server.url}/picker-flow`,
+      requestId: 'e2e-sel-1',
+      sessionGen: 1,
+    };
+
+    const startRes = await panel.evaluate(async (ctx) => {
+      return chrome.runtime.sendMessage({
+        type: 'START_SELECTION',
+        context: ctx,
+        messages: {
+          instruction: 'Select element',
+          cancel: 'Cancel',
+          selectSpecific: 'Pick specific element',
+          unsupportedTarget: 'Unsupported',
+          shadowRootUnsupported: 'Shadow unsupported',
+          excludedTarget: 'Excluded',
+        },
+      });
+    }, token);
+    expect(startRes, JSON.stringify(startRes)).toMatchObject({ ok: true, status: 'active' });
+    await expect(fixturePage.locator('#dataharbor-picker-overlay-host')).toHaveCount(1);
+
+    // CANCEL_SELECTION omits `messages`; background must serialize `null` instead of `undefined`.
+    const cancelRes = await panel.evaluate(async (ctx) => {
+      return chrome.runtime.sendMessage({
+        type: 'CANCEL_SELECTION',
+        context: ctx,
+      });
+    }, token);
+    expect(cancelRes, JSON.stringify(cancelRes)).toMatchObject({ ok: true, status: 'cancelled' });
+    await expect(fixturePage.locator('#dataharbor-picker-overlay-host')).toHaveCount(0);
+
+    // Start a second selection with no native SIDE_PANEL context open; bounded lease check must
+    // report panel-closed via chrome.runtime.getContexts and clear storage.session token.
+    const token2 = { ...token, requestId: 'e2e-sel-lease-2' };
+    const startRes2 = await panel.evaluate(async (ctx) => {
+      return chrome.runtime.sendMessage({
+        type: 'START_SELECTION',
+        context: ctx,
+      });
+    }, token2);
+    expect(startRes2, JSON.stringify(startRes2)).toMatchObject({ ok: true, status: 'active' });
+    await expect(fixturePage.locator('#dataharbor-picker-overlay-host')).toHaveCount(1);
+
+    // Wait for one bounded lease interval (5s) -> content-picker wakes SW -> getContexts([]) -> self-cleanup.
+    await expect(fixturePage.locator('#dataharbor-picker-overlay-host')).toHaveCount(0, {
+      timeout: 8000,
+    });
+
+    // Guard against regressing to unreliable windowIds filtering on global Chrome side panels.
+    const bgSource = fs.readFileSync(path.resolve(process.cwd(), 'entrypoints/background.ts'), 'utf8');
+    expect(bgSource).toContain("contextTypes: ['SIDE_PANEL'], documentIds: [storedSession.panelDocumentId]");
+    expect(bgSource).not.toContain('windowIds:');
+  } finally {
+    await context.close();
+    await server.close();
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+    fs.rmSync(testExtDir, { recursive: true, force: true });
+  }
+});

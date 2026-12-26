@@ -7,6 +7,8 @@ import {
   type CaptureMode,
   type CaptureStrategy,
 } from './storage';
+import { PickerMessagesSchema, SelectionPreviewSchema } from './selection';
+import { MAX_SELECTOR_LENGTH } from '../extraction/selectorEngine';
 
 export { CaptureModeSchema, CaptureStrategySchema, sanitizePageUrl };
 export type { CaptureMode, CaptureStrategy };
@@ -76,12 +78,55 @@ export const ListRecordsRequestSchema = z.object({
   datasetId: z.string().min(1),
 });
 
+export const StartSelectionRequestSchema = z.object({
+  type: z.literal('START_SELECTION'),
+  context: PageContextTokenSchema,
+  messages: PickerMessagesSchema.optional(),
+});
+
+export const CancelSelectionRequestSchema = z.object({
+  type: z.literal('CANCEL_SELECTION'),
+  context: PageContextTokenSchema,
+});
+
+export const ValidateSelectorRequestSchema = z.object({
+  type: z.literal('VALIDATE_SELECTOR'),
+  selector: z.string().max(MAX_SELECTOR_LENGTH),
+  selectionRefId: z.string().min(1).max(128).optional(),
+  context: PageContextTokenSchema,
+});
+
+export const ElementSelectedEventSchema = z.object({
+  type: z.literal('ELEMENT_SELECTED'),
+  context: PageContextTokenSchema,
+  preview: SelectionPreviewSchema,
+});
+
+export const SelectionCancelledEventSchema = z.object({
+  type: z.literal('SELECTION_CANCELLED'),
+  context: PageContextTokenSchema,
+  reason: z
+    .enum(['escape', 'cancel', 'navigation', 'unsupported-target', 'panel-closed', 'lease-expired'])
+    .optional(),
+});
+
+export const CheckSelectionLeaseRequestSchema = z.object({
+  type: z.literal('CHECK_SELECTION_LEASE'),
+  context: PageContextTokenSchema,
+});
+
 export const RuntimeRequestSchema = z.discriminatedUnion('type', [
   GetContextRequestSchema,
   CaptureTextRequestSchema,
   SaveTextRecordRequestSchema,
   ListDatasetsRequestSchema,
   ListRecordsRequestSchema,
+  StartSelectionRequestSchema,
+  CancelSelectionRequestSchema,
+  ValidateSelectorRequestSchema,
+  CheckSelectionLeaseRequestSchema,
+  ElementSelectedEventSchema,
+  SelectionCancelledEventSchema,
   StartProbeRequestSchema,
   CancelProbeRequestSchema,
   ProbeCancelledEventSchema,

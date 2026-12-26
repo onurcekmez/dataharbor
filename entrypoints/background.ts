@@ -15,12 +15,54 @@ import {
   ListRecordsResponseSchema,
   SaveTextRecordResponseSchema,
 } from '../src/core/contracts/storage';
+import {
+  SelectionActionResponseSchema,
+  SelectorValidationResponseSchema,
+  type PickerMessages,
+  type SelectionActionResponse,
+  type SelectorValidationResponse,
+} from '../src/core/contracts/selection';
 import { listDatasets, listRecordsByDataset, saveTextRecord } from '../src/storage/repository';
 import { classifyTabUrl } from '../src/browser/permissions';
 import { OVERLAY_HOST_ID } from '../src/browser/probeOverlay';
 
 const SIDEPANEL_PORT_NAME = 'dataharbor-sidepanel';
 const ACTION_INVOKED_EVENT = 'ACTION_INVOKED_ON_TAB';
+const ACTIVE_SELECTION_SESSION_KEY = 'dataharbor.activeSelectionSession';
+
+interface ActiveSelectionSession {
+  token: PageContextToken;
+  panelDocumentId: string | null;
+}
+
+async function loadActiveSelectionSession(): Promise<ActiveSelectionSession | null> {
+  try {
+    if (chrome.storage?.session) {
+      const data = await chrome.storage.session.get(ACTIVE_SELECTION_SESSION_KEY);
+      const raw = data[ACTIVE_SELECTION_SESSION_KEY] as ActiveSelectionSession | undefined;
+      if (raw && raw.token) {
+        return raw;
+      }
+    }
+  } catch {
+    // Ignore storage.session unavailability.
+  }
+  return null;
+}
+
+async function saveActiveSelectionSession(session: ActiveSelectionSession | null): Promise<void> {
+  try {
+    if (chrome.storage?.session) {
+      if (session) {
+        await chrome.storage.session.set({ [ACTIVE_SELECTION_SESSION_KEY]: session });
+      } else {
+        await chrome.storage.session.remove(ACTIVE_SELECTION_SESSION_KEY);
+      }
+    }
+  } catch {
+    // Ignore storage.session unavailability.
+  }
+}
 
 function isRestrictedTabUrl(rawUrl: string | undefined): boolean {
   if (!rawUrl) {
@@ -37,6 +79,28 @@ interface ProbeActionPayload {
 type InjectionTarget =
   | { tabId: number; documentIds: [string] }
   | { tabId: number; frameIds: [number] };
+
+/**
+ * Ensures token objects passed to chrome.scripting.executeScript contain no `undefined`
+ * property values, which Chrome rejects as "Value is unserializable".
+ */
+function toSerializableContext(context: PageContextToken): {
+  tabId: number;
+  frameId: number;
+  documentId: string | null;
+  pageUrl: string;
+  requestId: string;
+  sessionGen: number;
+} {
+  return {
+    tabId: context.tabId,
+    frameId: context.frameId,
+    documentId: context.documentId ?? null,
+    pageUrl: context.pageUrl,
+    requestId: context.requestId,
+    sessionGen: context.sessionGen,
+  };
+}
 
 function buildInjectionTarget(context: PageContextToken): InjectionTarget {
   if (context.documentId) {
@@ -192,7 +256,19 @@ async function runProbeOnTab(payload: ProbeActionPayload): Promise<ProbeResponse
 
     const [dispatch] = await chrome.scripting.executeScript({
       target,
-      func: (hostId: string, op: 'mount' | 'unmount', ctx: PageContextToken) => {
+      func: (
+        hostId: string,
+        op: 'mount' | 'unmount',
+        ctx: ReturnType<typeof toSerializableContext>,
+      ) => {
+        const normalizedCtx: PageContextToken = {
+          tabId: ctx.tabId,
+          frameId: ctx.frameId,
+          documentId: ctx.documentId ?? undefined,
+          pageUrl: ctx.pageUrl,
+          requestId: ctx.requestId,
+          sessionGen: ctx.sessionGen,
+        };
         const api = (globalThis as Record<string, unknown>).__DATAHARBOR_PROBE__ as
           | {
               mount: (token: PageContextToken) => { ok: boolean; overlayId: string };
@@ -208,23 +284,23 @@ async function runProbeOnTab(payload: ProbeActionPayload): Promise<ProbeResponse
         }
         if (op === 'mount') {
           // Verify actual in-page URL at injection time before creating any overlay DOM.
-          if (window.location.href !== ctx.pageUrl) {
+          if (window.location.href !== normalizedCtx.pageUrl) {
             return { ok: false, status: 'stale-context' as const, message: 'url-changed' };
           }
-          const mounted = api.mount(ctx);
+          const mounted = api.mount(normalizedCtx);
           return { ok: mounted.ok, status: 'active' as const, overlayId: mounted.overlayId || hostId };
         }
         const result = api.unmount({
-          requestId: ctx.requestId,
-          sessionGen: ctx.sessionGen,
-          documentId: ctx.documentId,
+          requestId: normalizedCtx.requestId,
+          sessionGen: normalizedCtx.sessionGen,
+          documentId: normalizedCtx.documentId,
         });
         if (!result.ok) {
           return { ok: false, status: 'stale-context' as const, message: result.reason ?? 'token-mismatch' };
         }
         return { ok: true, status: 'cancelled' as const };
       },
-      args: [OVERLAY_HOST_ID, action, context],
+      args: [OVERLAY_HOST_ID, action, toSerializableContext(context)],
     });
 
     const value = dispatch?.result;
@@ -252,17 +328,17 @@ async function runProbeOnTab(payload: ProbeActionPayload): Promise<ProbeResponse
         await chrome.scripting
           .executeScript({
             target,
-            func: (ctx: PageContextToken) => {
+            func: (ctx: ReturnType<typeof toSerializableContext>) => {
               const api = (globalThis as Record<string, unknown>).__DATAHARBOR_PROBE__ as
                 | { unmount: (expected?: { requestId?: string; sessionGen?: number; documentId?: string }) => unknown }
                 | undefined;
               api?.unmount({
                 requestId: ctx.requestId,
                 sessionGen: ctx.sessionGen,
-                documentId: ctx.documentId,
+                documentId: ctx.documentId ?? undefined,
               });
             },
-            args: [context],
+            args: [toSerializableContext(context)],
           })
           .catch(() => {
             // Document may already be torn down.
@@ -376,16 +452,23 @@ async function runTextCaptureOnTab(
 
     const [dispatch] = await chrome.scripting.executeScript({
       target,
-      func: (captureMode: CaptureMode, ctx: PageContextToken) => {
+      func: (captureMode: CaptureMode, ctx: ReturnType<typeof toSerializableContext>) => {
         const api = (globalThis as Record<string, unknown>).__DATAHARBOR_CAPTURE__ as
           | { capture: (m: CaptureMode, c: PageContextToken) => Record<string, unknown> }
           | undefined;
         if (!api) {
           return { ok: false, status: 'error', message: 'capture-not-ready' };
         }
-        return api.capture(captureMode, ctx);
+        return api.capture(captureMode, {
+          tabId: ctx.tabId,
+          frameId: ctx.frameId,
+          documentId: ctx.documentId ?? undefined,
+          pageUrl: ctx.pageUrl,
+          requestId: ctx.requestId,
+          sessionGen: ctx.sessionGen,
+        });
       },
-      args: [mode, context],
+      args: [mode, toSerializableContext(context)],
     });
 
     const rawResult = dispatch?.result;
@@ -436,9 +519,351 @@ async function runTextCaptureOnTab(
   }
 }
 
+async function runPickerOnTab(
+  action: 'mount' | 'unmount',
+  context: PageContextToken,
+  messages?: PickerMessages,
+): Promise<SelectionActionResponse> {
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(context.tabId);
+  } catch {
+    return SelectionActionResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      message: 'tab-changed',
+    });
+  }
+
+  if (action === 'mount' && !tab.active) {
+    return SelectionActionResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      message: 'tab-not-active',
+    });
+  }
+
+  const check = classifyTabUrl(tab.url);
+  if (!check.supported) {
+    return SelectionActionResponseSchema.parse({
+      ok: false,
+      status: check.reason === 'permission-missing' ? 'permission-denied' : 'unsupported-page',
+      message: check.reason,
+    });
+  }
+
+  const currentPageUrl = tab.url ?? '';
+  if (action === 'mount') {
+    const urlCheck = checkContextMatch(context, {
+      tabId: tab.id ?? -1,
+      frameId: context.frameId,
+      documentId: context.documentId,
+      pageUrl: currentPageUrl,
+    });
+    if (!urlCheck.matches) {
+      return SelectionActionResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        message: urlCheck.reason,
+      });
+    }
+  }
+
+  try {
+    const target = buildInjectionTarget(context);
+
+    if (action === 'mount') {
+      const injected = await chrome.scripting.executeScript({
+        target,
+        files: ['content-picker.js'],
+      });
+      const firstInjection = injected[0] as
+        | (chrome.scripting.InjectionResult<unknown> & { documentId?: string })
+        | undefined;
+
+      const docCheck = checkContextMatch(context, {
+        tabId: tab.id ?? -1,
+        frameId: firstInjection?.frameId ?? context.frameId,
+        documentId: firstInjection?.documentId,
+        pageUrl: currentPageUrl,
+      });
+      if (!docCheck.matches) {
+        return SelectionActionResponseSchema.parse({
+          ok: false,
+          status: 'stale-context',
+          message: docCheck.reason,
+        });
+      }
+    }
+
+    const [dispatch] = await chrome.scripting.executeScript({
+      target,
+      func: (
+        op: 'mount' | 'unmount',
+        ctx: ReturnType<typeof toSerializableContext>,
+        pickerMsgs: PickerMessages | null,
+      ) => {
+        const normalizedCtx: PageContextToken = {
+          tabId: ctx.tabId,
+          frameId: ctx.frameId,
+          documentId: ctx.documentId ?? undefined,
+          pageUrl: ctx.pageUrl,
+          requestId: ctx.requestId,
+          sessionGen: ctx.sessionGen,
+        };
+        const api = (globalThis as Record<string, unknown>).__DATAHARBOR_PICKER__ as
+          | {
+              mount: (token: PageContextToken, msgs?: PickerMessages) => { ok: boolean; overlayId: string };
+              unmount: (expected?: { requestId?: string; sessionGen?: number; documentId?: string }) => {
+                ok: boolean;
+                removed: boolean;
+                reason?: string;
+              };
+            }
+          | undefined;
+        if (!api) {
+          return { ok: false, status: 'error' as const, message: 'picker-not-ready' };
+        }
+        if (op === 'mount') {
+          if (window.location.href !== normalizedCtx.pageUrl) {
+            return { ok: false, status: 'stale-context' as const, message: 'url-changed' };
+          }
+          const mounted = api.mount(normalizedCtx, pickerMsgs ?? undefined);
+          return { ok: mounted.ok, status: 'active' as const };
+        }
+        const result = api.unmount({
+          requestId: normalizedCtx.requestId,
+          sessionGen: normalizedCtx.sessionGen,
+          documentId: normalizedCtx.documentId,
+        });
+        if (!result.ok) {
+          return { ok: false, status: 'stale-context' as const, message: result.reason ?? 'token-mismatch' };
+        }
+        return { ok: true, status: 'cancelled' as const };
+      },
+      args: [action, toSerializableContext(context), messages ?? null],
+    });
+
+    const value = dispatch?.result;
+    if (!value) {
+      return SelectionActionResponseSchema.parse({
+        ok: false,
+        status: 'error',
+        message: 'empty-picker-result',
+      });
+    }
+
+    if (action === 'mount' && value.ok && value.status === 'active') {
+      const postTab = await chrome.tabs.get(context.tabId).catch(() => null);
+      const postCheck = postTab
+        ? checkContextMatch(context, {
+            tabId: postTab.id ?? -1,
+            frameId: context.frameId,
+            documentId: context.documentId,
+            pageUrl: postTab.url ?? '',
+          })
+        : { matches: false as const, reason: 'tab-changed' as const };
+      if (!postTab || !postTab.active || !postCheck.matches) {
+        await chrome.scripting
+          .executeScript({
+            target,
+            func: (ctx: ReturnType<typeof toSerializableContext>) => {
+              const api = (globalThis as Record<string, unknown>).__DATAHARBOR_PICKER__ as
+                | { unmount: (expected?: { requestId?: string; sessionGen?: number; documentId?: string }) => unknown }
+                | undefined;
+              api?.unmount({
+                requestId: ctx.requestId,
+                sessionGen: ctx.sessionGen,
+                documentId: ctx.documentId ?? undefined,
+              });
+            },
+            args: [toSerializableContext(context)],
+          })
+          .catch(() => {
+            // Document may already be closed.
+          });
+        return SelectionActionResponseSchema.parse({
+          ok: false,
+          status: 'stale-context',
+          message: !postTab || !postTab.active ? 'tab-changed' : postCheck.matches ? 'tab-changed' : postCheck.reason,
+        });
+      }
+    }
+
+    return SelectionActionResponseSchema.parse(value);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const isPermission =
+      msg.includes('Cannot access contents') ||
+      msg.includes('Extensions manifest must request permission') ||
+      msg.includes('Missing host permission');
+    return SelectionActionResponseSchema.parse({
+      ok: false,
+      status: isPermission ? 'permission-denied' : 'error',
+      message: msg,
+    });
+  }
+}
+
+async function validateSelectorOnTab(
+  selector: string,
+  selectionRefId: string | undefined,
+  context: PageContextToken,
+): Promise<SelectorValidationResponse> {
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(context.tabId);
+  } catch {
+    return SelectorValidationResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      selector,
+      message: 'tab-changed',
+    });
+  }
+
+  if (!tab.active) {
+    return SelectorValidationResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      selector,
+      message: 'tab-not-active',
+    });
+  }
+
+  const check = classifyTabUrl(tab.url);
+  if (!check.supported) {
+    return SelectorValidationResponseSchema.parse({
+      ok: false,
+      status: check.reason === 'permission-missing' ? 'permission-denied' : 'unsupported-page',
+      selector,
+      message: check.reason,
+    });
+  }
+
+  const urlCheck = checkContextMatch(context, {
+    tabId: tab.id ?? -1,
+    frameId: context.frameId,
+    documentId: context.documentId,
+    pageUrl: tab.url ?? '',
+  });
+  if (!urlCheck.matches) {
+    return SelectorValidationResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      selector,
+      message: urlCheck.reason,
+    });
+  }
+
+  try {
+    const target = buildInjectionTarget(context);
+    const [res] = await chrome.scripting.executeScript({
+      target,
+      func: (sel: string, refId: string | null, expectedUrl: string) => {
+        if (window.location.href !== expectedUrl) {
+          return { status: 'stale-context' as const, message: 'url-changed' };
+        }
+        const api = (globalThis as Record<string, unknown>).__DATAHARBOR_PICKER__ as
+          | {
+              validate: (
+                s: string,
+                r?: string,
+              ) => {
+                selector: string;
+                status: 'unique' | 'ambiguous' | 'missing' | 'invalid';
+                matchCount: number;
+                matchesTarget: boolean;
+                warnings: string[];
+              };
+            }
+          | undefined;
+        if (api) {
+          const checked = api.validate(sel, refId ?? undefined);
+          return {
+            status: 'validated' as const,
+            selectorStatus: checked.status,
+            matchCount: checked.matchCount,
+            matchesTarget: checked.matchesTarget,
+            warnings: checked.warnings,
+          };
+        }
+        // If picker controller is missing (e.g. after reload), the original element identity is lost.
+        return {
+          status: 'validated' as const,
+          selectorStatus: 'missing' as const,
+          matchCount: 0,
+          matchesTarget: false,
+          warnings: ['target-removed'],
+        };
+      },
+      args: [selector, selectionRefId ?? null, context.pageUrl],
+    });
+    const injectionDoc = (res as (chrome.scripting.InjectionResult<unknown> & { documentId?: string }) | undefined)
+      ?.documentId;
+    if (context.documentId && injectionDoc && injectionDoc !== context.documentId) {
+      return SelectorValidationResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        selector,
+        message: 'document-changed',
+      });
+    }
+    const result = res?.result;
+    if (!result) {
+      return SelectorValidationResponseSchema.parse({
+        ok: false,
+        status: 'error',
+        selector,
+        message: 'empty-validation-result',
+      });
+    }
+    if (result.status === 'stale-context') {
+      return SelectorValidationResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        selector,
+        message: result.message,
+      });
+    }
+    return SelectorValidationResponseSchema.parse({
+      ok: true,
+      status: 'validated',
+      selector,
+      selectorStatus: result.selectorStatus,
+      matchCount: result.matchCount,
+      matchesTarget: result.matchesTarget,
+      warnings: result.warnings,
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const isPermission =
+      msg.includes('Cannot access contents') ||
+      msg.includes('Extensions manifest must request permission') ||
+      msg.includes('Missing host permission');
+    return SelectorValidationResponseSchema.parse({
+      ok: false,
+      status: isPermission ? 'permission-denied' : 'error',
+      selector,
+      message: msg,
+    });
+  }
+}
+
 export default defineBackground(() => {
-  // Best-effort transient tracker for panel-disconnect cleanup only; never durable state.
+  // Best-effort transient trackers; activeSelectionSession is mirrored to chrome.storage.session
+  // (including the owning side panel documentId) so lease/disconnect cleanup survives SW restarts.
   let activeProbeToken: PageContextToken | null = null;
+  let activeSelectionSession: ActiveSelectionSession | null = null;
+  let selectionSequence = 0;
+
+  const clearSelectionIfMatching = async (requestId: string): Promise<void> => {
+    const current = activeSelectionSession ?? (await loadActiveSelectionSession());
+    if (current && current.token.requestId === requestId) {
+      activeSelectionSession = null;
+      await saveActiveSelectionSession(null);
+    }
+  };
 
   // Do NOT use setPanelBehavior({ openPanelOnActionClick: true }): Chrome handles that
   // as a browser-level UI toggle without invoking the extension, so activeTab is not granted
@@ -475,14 +900,38 @@ export default defineBackground(() => {
     if (port.name !== SIDEPANEL_PORT_NAME) {
       return;
     }
-    port.onDisconnect.addListener(() => {
-      const token = activeProbeToken;
-      activeProbeToken = null;
-      if (token) {
-        void runProbeOnTab({ action: 'unmount', context: token }).catch(() => {
+
+    // If a prior panel closed abruptly across a service worker restart, clean up any stale overlay.
+    void (async () => {
+      const orphaned = activeSelectionSession ?? (await loadActiveSelectionSession());
+      if (orphaned) {
+        await clearSelectionIfMatching(orphaned.token.requestId);
+        await runPickerOnTab('unmount', orphaned.token).catch(() => {
           // Tab or document may already be gone.
         });
       }
+    })();
+
+    port.onDisconnect.addListener(() => {
+      const probeToken = activeProbeToken;
+      activeProbeToken = null;
+      if (probeToken) {
+        void runProbeOnTab({ action: 'unmount', context: probeToken }).catch(() => {
+          // Tab or document may already be gone.
+        });
+      }
+      selectionSequence += 1;
+      const inMemorySession = activeSelectionSession;
+      activeSelectionSession = null;
+      void (async () => {
+        const session = inMemorySession ?? (await loadActiveSelectionSession());
+        if (session) {
+          await clearSelectionIfMatching(session.token.requestId);
+          await runPickerOnTab('unmount', session.token).catch(() => {
+            // Tab or document may already be gone.
+          });
+        }
+      })();
     });
   });
 
@@ -502,6 +951,81 @@ export default defineBackground(() => {
       ) {
         activeProbeToken = null;
       }
+      return false;
+    }
+
+    if (request.type === 'CHECK_SELECTION_LEASE') {
+      const isMatchingContentSender =
+        sender.id === chrome.runtime.id && sender.tab?.id === request.context.tabId;
+      if (!isMatchingContentSender) {
+        sendResponse({ active: false, reason: 'panel-closed' });
+        return false;
+      }
+
+      void (async () => {
+        const storedSession = activeSelectionSession ?? (await loadActiveSelectionSession());
+        if (!storedSession) {
+          sendResponse({ active: false, reason: 'panel-closed' });
+          return;
+        }
+        const match = checkContextMatch(storedSession.token, {
+          tabId: sender.tab!.id!,
+          frameId: sender.frameId ?? 0,
+          documentId: (sender as { documentId?: string }).documentId,
+          pageUrl: request.context.pageUrl,
+          requestId: request.context.requestId,
+          sessionGen: request.context.sessionGen,
+        });
+        if (!match.matches) {
+          sendResponse({ active: false, reason: 'lease-expired' });
+          return;
+        }
+
+        // Check the owning Side Panel by documentId (Chrome reports tabId/windowId as -1 on global panels).
+        // Fail closed if getContexts fails or the owning panel document is gone.
+        if (typeof chrome.runtime.getContexts === 'function') {
+          try {
+            const filter: chrome.runtime.ContextFilter = storedSession.panelDocumentId
+              ? { contextTypes: ['SIDE_PANEL'], documentIds: [storedSession.panelDocumentId] }
+              : { contextTypes: ['SIDE_PANEL'] };
+            const sidePanels = await chrome.runtime.getContexts(filter);
+            if (sidePanels.length === 0) {
+              await clearSelectionIfMatching(storedSession.token.requestId);
+              sendResponse({ active: false, reason: 'panel-closed' });
+              return;
+            }
+          } catch {
+            await clearSelectionIfMatching(storedSession.token.requestId);
+            sendResponse({ active: false, reason: 'panel-closed' });
+            return;
+          }
+        }
+
+        sendResponse({ active: true });
+      })();
+      return true;
+    }
+
+    if (request.type === 'ELEMENT_SELECTED' || request.type === 'SELECTION_CANCELLED') {
+      // Only accept picker events from the exact extension content script and active selection session.
+      void (async () => {
+        const storedSession = activeSelectionSession ?? (await loadActiveSelectionSession());
+        const isMatchingSender =
+          sender.id === chrome.runtime.id &&
+          sender.tab?.id === request.context.tabId &&
+          storedSession !== null &&
+          checkContextMatch(storedSession.token, {
+            tabId: sender.tab.id,
+            frameId: sender.frameId ?? 0,
+            documentId: (sender as { documentId?: string }).documentId,
+            pageUrl: request.context.pageUrl,
+            requestId: request.context.requestId,
+            sessionGen: request.context.sessionGen,
+          }).matches;
+        if (isMatchingSender) {
+          await clearSelectionIfMatching(storedSession.token.requestId);
+        }
+      })();
       return false;
     }
 
@@ -581,6 +1105,91 @@ export default defineBackground(() => {
               ok: false,
               datasetId: request.datasetId,
               records: [],
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'START_SELECTION') {
+      const seq = selectionSequence + 1;
+      selectionSequence = seq;
+      const panelDocumentId = (sender as { documentId?: string }).documentId ?? null;
+      const startNext = async (): Promise<SelectionActionResponse> => {
+        const previous = activeSelectionSession ?? (await loadActiveSelectionSession());
+        if (previous) {
+          await runPickerOnTab('unmount', previous.token).catch(() => undefined);
+          await clearSelectionIfMatching(previous.token.requestId);
+        }
+        // If a newer START_SELECTION or CANCEL_SELECTION superseded this call, abort before mounting.
+        if (seq !== selectionSequence) {
+          return SelectionActionResponseSchema.parse({
+            ok: false,
+            status: 'stale-context',
+            message: 'superseded',
+          });
+        }
+        const res = await runPickerOnTab('mount', request.context, request.messages);
+        if (res.ok && res.status === 'active') {
+          if (seq !== selectionSequence) {
+            await runPickerOnTab('unmount', request.context).catch(() => undefined);
+            return SelectionActionResponseSchema.parse({
+              ok: false,
+              status: 'stale-context',
+              message: 'superseded',
+            });
+          }
+          const session: ActiveSelectionSession = { token: request.context, panelDocumentId };
+          activeSelectionSession = session;
+          await saveActiveSelectionSession(session);
+        }
+        return res;
+      };
+      startNext()
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            SelectionActionResponseSchema.parse({
+              ok: false,
+              status: 'error',
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'CANCEL_SELECTION') {
+      selectionSequence += 1;
+      runPickerOnTab('unmount', request.context)
+        .then(async (response) => {
+          if (response.ok) {
+            await clearSelectionIfMatching(request.context.requestId);
+          }
+          sendResponse(response);
+        })
+        .catch((error) =>
+          sendResponse(
+            SelectionActionResponseSchema.parse({
+              ok: false,
+              status: 'error',
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'VALIDATE_SELECTOR') {
+      validateSelectorOnTab(request.selector, request.selectionRefId, request.context)
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            SelectorValidationResponseSchema.parse({
+              ok: false,
+              status: 'error',
+              selector: request.selector,
               message: error instanceof Error ? error.message : String(error),
             }),
           ),
