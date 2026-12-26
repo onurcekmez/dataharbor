@@ -1,4 +1,15 @@
 import { z } from 'zod';
+import {
+  CaptureModeSchema,
+  CaptureStrategySchema,
+  SaveTextRecordInputSchema,
+  sanitizePageUrl,
+  type CaptureMode,
+  type CaptureStrategy,
+} from './storage';
+
+export { CaptureModeSchema, CaptureStrategySchema, sanitizePageUrl };
+export type { CaptureMode, CaptureStrategy };
 
 export const LocaleSchema = z.enum(['en', 'tr']);
 export type Locale = z.infer<typeof LocaleSchema>;
@@ -17,17 +28,6 @@ export const PageContextTokenSchema = z.object({
   sessionGen: z.number().int().nonnegative(),
 });
 export type PageContextToken = z.infer<typeof PageContextTokenSchema>;
-
-export const CaptureModeSchema = z.enum(['page', 'selection']);
-export type CaptureMode = z.infer<typeof CaptureModeSchema>;
-
-export const CaptureStrategySchema = z.enum([
-  'readability',
-  'main-fallback',
-  'body-fallback',
-  'selection',
-]);
-export type CaptureStrategy = z.infer<typeof CaptureStrategySchema>;
 
 export const GetContextRequestSchema = z.object({
   type: z.literal('GET_ACTIVE_CONTEXT'),
@@ -62,9 +62,26 @@ export const ActionInvokedEventSchema = z.object({
   restricted: z.boolean(),
 });
 
+export const SaveTextRecordRequestSchema = z.object({
+  type: z.literal('SAVE_TEXT_RECORD'),
+  payload: SaveTextRecordInputSchema,
+});
+
+export const ListDatasetsRequestSchema = z.object({
+  type: z.literal('LIST_DATASETS'),
+});
+
+export const ListRecordsRequestSchema = z.object({
+  type: z.literal('LIST_RECORDS'),
+  datasetId: z.string().min(1),
+});
+
 export const RuntimeRequestSchema = z.discriminatedUnion('type', [
   GetContextRequestSchema,
   CaptureTextRequestSchema,
+  SaveTextRecordRequestSchema,
+  ListDatasetsRequestSchema,
+  ListRecordsRequestSchema,
   StartProbeRequestSchema,
   CancelProbeRequestSchema,
   ProbeCancelledEventSchema,
@@ -198,22 +215,6 @@ export function checkContextMatch(
     return { matches: false, reason: 'url-changed' };
   }
   return { matches: true };
-}
-
-export function sanitizePageUrl(rawUrl: string): string | null {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    parsed.username = '';
-    parsed.password = '';
-    parsed.search = '';
-    parsed.hash = '';
-    return parsed.toString();
-  } catch {
-    return null;
-  }
 }
 
 export function isSupportedHttpUrl(rawUrl: string | undefined): boolean {

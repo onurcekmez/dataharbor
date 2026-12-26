@@ -3,6 +3,10 @@
     "name": "DataHarbor",
     "subtitle": "Local-first visual web extraction"
   },
+  "nav": {
+    "extract": "Extract",
+    "datasets": "Datasets"
+  },
   "settings": {
     "language": "Language",
     "english": "English",
@@ -49,5 +53,54 @@
     "errorTooLargeNoCount": "Captured text exceeds the {{max}} character limit.",
     "errorStale": "The page changed during capture. Refresh context and try again.",
     "errorGeneric": "Capture failed"
+  },
+  "save": {
+    "heading": "Save to dataset",
+    "targetLabel": "Dataset",
+    "newOption": "+ New dataset",
+    "newNameLabel": "New dataset name",
+    "newNamePlaceholder": "e.g. Reading notes",
+    "staleConfirm": "I confirm saving this stale preview from the previous page.",
+    "saveButton": "Save record",
+    "savedButton": "Saved",
+    "saveNewCopyButton": "Save as new record",
+    "retryButton": "Retry save",
+    "saving": "Saving...",
+    "savedStatus": "Saved to \"{{name}}\" ({{count}} records).",
+    "savedStatusOne": "Saved to \"{{name}}\" (1 record).",
+    "alreadySavedStatus": "Already saved to \"{{name}}\".",
+    "ambiguousHint": "Previous save result could not be confirmed. Retry to resolve safely without duplicates.",
+    "errorEmptyText": "Cannot save empty text.",
+    "errorTooLarge": "Text exceeds the {{max}} character limit.",
+    "errorInvalidName": "Dataset name must be between 1 and 120 characters.",
+    "errorNameConflict": "A dataset with this name already exists. Select it or choose a different name.",
+    "useExistingButton": "Select existing dataset",
+    "errorConflict": "This save operation conflicted with an existing record.",
+    "errorGeneric": "Could not save record. Your preview is preserved."
+  },
+  "datasets": {
+    "heading": "Saved datasets",
+    "refresh": "Refresh",
+    "empty": "No datasets saved yet. Capture and save text in the Extract tab.",
+    "loading": "Loading datasets...",
+    "recordCount": "{{count}} records",
+    "recordCountOne": "1 record",
+    "recordsHeading": "Records",
+    "backToList": "All datasets",
+    "emptyRecords": "No records in this dataset.",
+    "untitled": "Untitled record",
+    "edited": "Edited",
+    "scopeDataset": "Export scope: {{name}} ({{count}} records)",
+    "scopeDatasetOne": "Export scope: {{name}} (1 record)",
+    "scopeRecord": "Export scope: single record",
+    "copyJson": "Copy JSON",
+    "downloadJson": "Download JSON",
+    "copyMarkdown": "Copy Markdown",
+    "downloadMarkdown": "Download Markdown",
+    "copied": "Copied to clipboard.",
+    "downloaded": "Download started.",
+    "copyFailed": "Clipboard copy failed. Try downloading instead.",
+    "downloadFailed": "Download failed.",
+    "loadError": "Could not load datasets."
   }
 }

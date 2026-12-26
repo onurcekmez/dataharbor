@@ -100,7 +100,10 @@ describe('Quick Capture side panel UI', () => {
             sessionGen: msg.sessionGen,
           });
         }
-        if (msg.type === 'CAPTURE_TEXT') {
+        if (msg.type === 'LIST_DATASETS') {
+        return Promise.resolve({ ok: true, datasets: [] });
+      }
+      if (msg.type === 'CAPTURE_TEXT') {
           return Promise.resolve({
             ok: true,
             status: 'captured',
@@ -177,7 +180,10 @@ describe('Quick Capture side panel UI', () => {
             sessionGen: msg.sessionGen,
           });
         }
-        if (msg.type === 'CAPTURE_TEXT') {
+        if (msg.type === 'LIST_DATASETS') {
+        return Promise.resolve({ ok: true, datasets: [] });
+      }
+      if (msg.type === 'CAPTURE_TEXT') {
           call += 1;
           if (call === 1) {
             return Promise.resolve({ ok: false, status: 'empty-selection', context: msg.context });
@@ -230,7 +236,10 @@ describe('Quick Capture side panel UI', () => {
             sessionGen: msg.sessionGen,
           });
         }
-        if (msg.type === 'CAPTURE_TEXT') {
+        if (msg.type === 'LIST_DATASETS') {
+        return Promise.resolve({ ok: true, datasets: [] });
+      }
+      if (msg.type === 'CAPTURE_TEXT') {
           return new Promise((resolve) => {
             resolveCapture = resolve;
           });
@@ -352,7 +361,10 @@ describe('Quick Capture side panel UI', () => {
             sessionGen: msg.sessionGen,
           });
         }
-        if (msg.type === 'CAPTURE_TEXT') {
+        if (msg.type === 'LIST_DATASETS') {
+        return Promise.resolve({ ok: true, datasets: [] });
+      }
+      if (msg.type === 'CAPTURE_TEXT') {
           return Promise.resolve({
             ok: true,
             status: 'captured',
@@ -406,5 +418,455 @@ describe('Quick Capture side panel UI', () => {
     expect(container.textContent).toContain('Edited');
     expect(container.textContent).toContain('https://example.com/keep');
     expect(container.querySelector('button[aria-label="Switch to light theme"]')).not.toBeNull();
+  });
+
+  it('preserves unsaved preview across Extract/Datasets tabs, requires stale confirmation, and reuses operationId on retry', async () => {
+    const saveOpIds: string[] = [];
+    let failFirstSave = true;
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: {
+        type: string;
+        requestId?: string;
+        sessionGen?: number;
+        context?: unknown;
+        payload?: { operationId: string; target: { kind: string; name?: string } };
+      }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 7,
+            frameId: 0,
+            documentId: 'doc-7',
+            pageUrl: 'https://example.com/save',
+            sanitizedUrl: 'https://example.com/save',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'CAPTURE_TEXT') {
+          return Promise.resolve({
+            ok: true,
+            status: 'captured',
+            context: msg.context,
+            snapshot: {
+              title: 'Save Flow Article',
+              text: 'Initial captured body.',
+              sanitizedUrl: 'https://example.com/save',
+              mode: 'page',
+              strategy: 'readability',
+              charCount: 22,
+              maxChars: 100000,
+              warnings: [],
+              capturedAt: '2026-12-26T15:00:00.000Z',
+            },
+          });
+        }
+        if (msg.type === 'SAVE_TEXT_RECORD' && msg.payload) {
+          saveOpIds.push(msg.payload.operationId);
+          if (failFirstSave) {
+            failFirstSave = false;
+            return Promise.resolve({
+              ok: false,
+              status: 'storage-error',
+              operationId: msg.payload.operationId,
+              message: 'temp-error',
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 'saved',
+            operationId: msg.payload.operationId,
+            alreadySaved: false,
+            dataset: {
+              id: 'ds_1',
+              schemaVersion: 1,
+              name: 'My Notes',
+              normalizedKey: 'text:my notes',
+              kind: 'text',
+              recordCount: 1,
+              createdAt: '2026-12-26T15:00:00.000Z',
+              updatedAt: '2026-12-26T15:00:00.000Z',
+            },
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    await act(async () => {
+      getButton('Capture page text').click();
+    });
+    await flushPromises();
+
+    // Switch to Datasets tab and back — preview must remain intact.
+    await act(async () => {
+      getButton('Datasets').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Saved datasets');
+
+    act(() => {
+      getButton('Extract').click();
+    });
+    expect(container.querySelector('textarea')!.value).toBe('Initial captured body.');
+
+    // Enter dataset name and switch tab so preview becomes stale.
+    const nameInput = container.querySelector('input[type="text"]') as HTMLInputElement;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(nameInput, 'My Notes');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    act(() => {
+      activatedListeners.forEach((cb) => cb());
+    });
+    const saveBtn = getButton('Save record');
+    expect(saveBtn.disabled).toBe(true);
+
+    // Explicit stale confirmation unlocks Save.
+    const confirmCheckbox = container.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    act(() => {
+      confirmCheckbox.click();
+    });
+    expect(saveBtn.disabled).toBe(false);
+
+    // First save fails ambiguously: preview is locked and retry reuses the exact same operationId.
+    await act(async () => {
+      saveBtn.click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Previous save result could not be confirmed');
+    expect((container.querySelector('textarea') as HTMLTextAreaElement).disabled).toBe(true);
+    expect((container.querySelector('input[type="text"]') as HTMLInputElement).disabled).toBe(true);
+
+    await act(async () => {
+      getButton('Retry save').click();
+    });
+    await flushPromises();
+    expect(saveOpIds).toHaveLength(2);
+    expect(saveOpIds[0]).toBe(saveOpIds[1]);
+    expect(container.textContent).toContain('Saved to "My Notes"');
+    expect(container.textContent).toContain('1 record');
+    expect(getButton('Saved').disabled).toBe(true);
+  });
+
+  it('preserves pendingSave on lost/rejected response and ignores mismatched operationId response', async () => {
+    const opIds: string[] = [];
+    let attempt = 0;
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: {
+        type: string;
+        requestId?: string;
+        sessionGen?: number;
+        context?: unknown;
+        payload?: { operationId: string };
+      }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 8,
+            frameId: 0,
+            documentId: 'doc-8',
+            pageUrl: 'https://example.com/lost',
+            sanitizedUrl: 'https://example.com/lost',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'CAPTURE_TEXT') {
+          return Promise.resolve({
+            ok: true,
+            status: 'captured',
+            context: msg.context,
+            snapshot: {
+              title: 'Lost Save Response',
+              text: 'Body text.',
+              sanitizedUrl: 'https://example.com/lost',
+              mode: 'page',
+              strategy: 'readability',
+              charCount: 10,
+              maxChars: 100000,
+              warnings: [],
+              capturedAt: '2026-12-26T15:00:00.000Z',
+            },
+          });
+        }
+        if (msg.type === 'SAVE_TEXT_RECORD' && msg.payload) {
+          opIds.push(msg.payload.operationId);
+          attempt += 1;
+          if (attempt === 1) {
+            return Promise.reject(new Error('channel-closed'));
+          }
+          if (attempt === 2) {
+            return Promise.resolve({
+              ok: true,
+              status: 'saved',
+              operationId: 'op_mismatched',
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 'saved',
+            operationId: msg.payload.operationId,
+            alreadySaved: true,
+            dataset: {
+              id: 'ds_lost',
+              schemaVersion: 1,
+              name: 'Retry Notes',
+              normalizedKey: 'text:retry notes',
+              kind: 'text',
+              recordCount: 1,
+              createdAt: '2026-12-26T15:00:00.000Z',
+              updatedAt: '2026-12-26T15:00:00.000Z',
+            },
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    await act(async () => {
+      getButton('Capture page text').click();
+    });
+    await flushPromises();
+
+    const nameInput = container.querySelector('input[type="text"]') as HTMLInputElement;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(nameInput, 'Retry Notes');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    await act(async () => {
+      getButton('Save record').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Previous save result could not be confirmed');
+
+    // Attempt 2 returns mismatched operationId -> still locked with same operationId.
+    await act(async () => {
+      getButton('Retry save').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Previous save result could not be confirmed');
+
+    // Attempt 3 succeeds with matching operationId.
+    await act(async () => {
+      getButton('Retry save').click();
+    });
+    await flushPromises();
+    expect(opIds).toHaveLength(3);
+    expect(opIds[0]).toBe(opIds[1]);
+    expect(opIds[1]).toBe(opIds[2]);
+    expect(container.textContent).toContain('Already saved to "Retry Notes"');
+  });
+
+  it('allows retrying an immutable pendingSave after tab switch marks preview stale and blocks new capture', async () => {
+    const opIds: string[] = [];
+    let attempt = 0;
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: {
+        type: string;
+        requestId?: string;
+        sessionGen?: number;
+        context?: unknown;
+        payload?: { operationId: string };
+      }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 9,
+            frameId: 0,
+            documentId: 'doc-9',
+            pageUrl: 'https://example.com/retry-stale',
+            sanitizedUrl: 'https://example.com/retry-stale',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'CAPTURE_TEXT') {
+          return Promise.resolve({
+            ok: true,
+            status: 'captured',
+            context: msg.context,
+            snapshot: {
+              title: 'Stale Retry Page',
+              text: 'Pending body.',
+              sanitizedUrl: 'https://example.com/retry-stale',
+              mode: 'page',
+              strategy: 'readability',
+              charCount: 13,
+              maxChars: 100000,
+              warnings: [],
+              capturedAt: '2026-12-26T15:00:00.000Z',
+            },
+          });
+        }
+        if (msg.type === 'SAVE_TEXT_RECORD' && msg.payload) {
+          opIds.push(msg.payload.operationId);
+          attempt += 1;
+          if (attempt === 1) {
+            return Promise.reject(new Error('network-lost'));
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 'saved',
+            operationId: msg.payload.operationId,
+            alreadySaved: true,
+            dataset: {
+              id: 'ds_stale_retry',
+              schemaVersion: 1,
+              name: 'Stale Retry Notes',
+              normalizedKey: 'text:stale retry notes',
+              kind: 'text',
+              recordCount: 1,
+              createdAt: '2026-12-26T15:00:00.000Z',
+              updatedAt: '2026-12-26T15:00:00.000Z',
+            },
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    await act(async () => {
+      getButton('Capture page text').click();
+    });
+    await flushPromises();
+
+    const nameInput = container.querySelector('input[type="text"]') as HTMLInputElement;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(nameInput, 'Stale Retry Notes');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // Save becomes ambiguous.
+    await act(async () => {
+      getButton('Save record').click();
+    });
+    await flushPromises();
+    expect(getButton('Capture page text').disabled).toBe(true);
+    expect(getButton('Capture selected text').disabled).toBe(true);
+
+    // Tab switches, marking preview stale while pendingSave is still unresolved.
+    act(() => {
+      activatedListeners.forEach((cb) => cb());
+    });
+    expect(getButton('Retry save').disabled).toBe(false);
+    expect(getButton('Capture page text').disabled).toBe(true);
+
+    // Retry must actually execute with the exact same operationId despite stale preview.
+    await act(async () => {
+      getButton('Retry save').click();
+    });
+    await flushPromises();
+    expect(opIds).toHaveLength(2);
+    expect(opIds[0]).toBe(opIds[1]);
+    expect(container.textContent).toContain('Already saved to "Stale Retry Notes"');
+  });
+
+  it('disables Save while a new Capture is in flight', async () => {
+    let captureCount = 0;
+    let resolveSecondCapture: ((val: unknown) => void) | null = null;
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; context?: unknown }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 10,
+            frameId: 0,
+            documentId: 'doc-10',
+            pageUrl: 'https://example.com/in-flight',
+            sanitizedUrl: 'https://example.com/in-flight',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'CAPTURE_TEXT') {
+          captureCount += 1;
+          if (captureCount === 1) {
+            return Promise.resolve({
+              ok: true,
+              status: 'captured',
+              context: msg.context,
+              snapshot: {
+                title: 'First Page',
+                text: 'First body.',
+                sanitizedUrl: 'https://example.com/in-flight',
+                mode: 'page',
+                strategy: 'readability',
+                charCount: 11,
+                maxChars: 100000,
+                warnings: [],
+                capturedAt: '2026-12-26T15:00:00.000Z',
+              },
+            });
+          }
+          return new Promise((resolve) => {
+            resolveSecondCapture = resolve;
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    await act(async () => {
+      getButton('Capture page text').click();
+    });
+    await flushPromises();
+    expect(getButton('Save record').disabled).toBe(false);
+
+    act(() => {
+      getButton('Capture selected text').click();
+    });
+    expect(getButton('Save record').disabled).toBe(true);
+
+    await act(async () => {
+      resolveSecondCapture?.({ ok: false, status: 'empty-selection', context: { tabId: 10, frameId: 0, documentId: 'doc-10', pageUrl: 'https://example.com/in-flight', requestId: 'x', sessionGen: 1 } });
+    });
+    await flushPromises();
+    expect(getButton('Save record').disabled).toBe(false);
   });
 });

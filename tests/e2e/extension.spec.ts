@@ -195,3 +195,75 @@ test('content-capture filters CSS-hidden, content-visibility:hidden, and closed 
     fs.rmSync(userDataDir, { recursive: true, force: true });
   }
 });
+
+test('IndexedDB records persist across panel reload and full Chromium context restart', async () => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-persist-'));
+
+  const launchContext = () =>
+    chromium.launchPersistentContext(userDataDir, {
+      channel: 'chromium',
+      headless: true,
+      args: [
+        `--disable-extensions-except=${EXTENSION_DIR}`,
+        `--load-extension=${EXTENSION_DIR}`,
+      ],
+    });
+
+  let context = await launchContext();
+  try {
+    let [sw] = context.serviceWorkers();
+    if (!sw) {
+      sw = await context.waitForEvent('serviceworker');
+    }
+    const extensionId = new URL(sw.url()).host;
+
+    const panel = await context.newPage();
+    await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+    const saveResult = await panel.evaluate(async () => {
+      return chrome.runtime.sendMessage({
+        type: 'SAVE_TEXT_RECORD',
+        payload: {
+          operationId: 'op_e2e_persist_1',
+          target: { kind: 'new', name: 'E2E Notes' },
+          mode: 'page',
+          strategy: 'readability',
+          title: 'Persistent Article',
+          text: 'Saved across reload and restart with Türkçe.',
+          isEdited: false,
+          warnings: [],
+          sanitizedUrl: 'https://example.com/persisted',
+          capturedAt: '2026-12-26T15:00:00.000Z',
+        },
+      });
+    });
+    expect(saveResult, JSON.stringify(saveResult)).toMatchObject({ ok: true });
+
+    // Datasets tab works without page access permission.
+    await panel.getByRole('button', { name: 'Datasets' }).click();
+    await expect(panel.getByRole('button', { name: /E2E Notes/i })).toBeVisible();
+
+    await panel.reload();
+    await panel.getByRole('button', { name: 'Datasets' }).click();
+    await expect(panel.getByRole('button', { name: /E2E Notes/i })).toBeVisible();
+
+    await context.close();
+
+    // Full browser context restart using the same temporary profile verifies real IndexedDB durability.
+    context = await launchContext();
+    let [sw2] = context.serviceWorkers();
+    if (!sw2) {
+      sw2 = await context.waitForEvent('serviceworker');
+    }
+    const extensionId2 = new URL(sw2.url()).host;
+    const panel2 = await context.newPage();
+    await panel2.goto(`chrome-extension://${extensionId2}/sidepanel.html`);
+    await panel2.getByRole('button', { name: 'Datasets' }).click();
+    await panel2.getByRole('button', { name: /E2E Notes/i }).click();
+    await expect(panel2.getByRole('button', { name: 'Copy JSON' })).toBeVisible();
+    await expect(panel2.getByRole('button', { name: 'Download Markdown' })).toBeVisible();
+    await expect(panel2.getByRole('button', { name: /Persistent Article/i })).toBeVisible();
+  } finally {
+    await context.close();
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});

@@ -11,31 +11,58 @@ import {
   type Locale,
   type PageContextToken,
 } from '../../src/core/contracts/messages';
+import {
+  ListDatasetsResponseSchema,
+  MAX_DATASET_NAME_CHARS,
+  MAX_STORED_TEXT_CHARS,
+  SaveTextRecordResponseSchema,
+  normalizeDatasetName,
+  type Dataset,
+  type SaveTextRecordInput,
+} from '../../src/core/contracts/storage';
 import { i18next, saveLocale } from '../../src/i18n';
 import { applyTheme, saveTheme, type ThemeMode } from '../../src/ui/theme';
+import { DatasetsView } from '../../src/ui/DatasetsView';
 
 interface AppProps {
   initialLocale: Locale;
   initialTheme?: ThemeMode;
 }
 
+type PanelTab = 'extract' | 'datasets';
+
 interface PreviewState {
   snapshot: CaptureSnapshot;
   editedText: string;
   isEdited: boolean;
   isStale: boolean;
+  staleConfirmed: boolean;
+  /** Immutable identity of a pending or failed logical save operation for safe retry. */
+  pendingSave: SaveTextRecordInput | null;
+  /** Signature of the last successfully saved content + target so edits unlock a new save. */
+  lastSavedSignature: string | null;
 }
 
 const SIDEPANEL_PORT_NAME = 'dataharbor-sidepanel';
+const NEW_DATASET_VALUE = '__new__';
 
-function nextRequestId(prefix: string): string {
+function nextId(prefix: string): string {
+  if (globalThis.crypto?.randomUUID) {
+    return `${prefix}_${globalThis.crypto.randomUUID()}`;
+  }
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function makeContentSignature(text: string, targetKey: string): string {
+  return `${targetKey}::${text}`;
 }
 
 export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const { t } = useTranslation();
+  const [activeTab, setActiveTab] = useState<PanelTab>('extract');
   const [locale, setLocale] = useState<Locale>(initialLocale);
   const [theme, setTheme] = useState<ThemeMode>(initialTheme);
+
   const [context, setContext] = useState<ActiveContextPayload | null>(null);
   const [isContextStale, setIsContextStale] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -43,9 +70,41 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [preview, setPreview] = useState<PreviewState | null>(null);
 
+  const [datasets, setDatasets] = useState<Dataset[]>([]);
+  const [datasetsLoading, setDatasetsLoading] = useState(false);
+  const [datasetsError, setDatasetsError] = useState<string | null>(null);
+
+  const [selectedTarget, setSelectedTarget] = useState<string>(NEW_DATASET_VALUE);
+  const [newDatasetName, setNewDatasetName] = useState<string>('');
+  const [saving, setSaving] = useState(false);
+  const [saveFeedback, setSaveFeedback] = useState<{
+    kind: 'success' | 'error';
+    message: string;
+    conflictDatasetId?: string;
+  } | null>(null);
+
   const sessionGenRef = useRef(0);
   const activeOpIdRef = useRef<string | null>(null);
   const activeTabIdRef = useRef<number | null>(null);
+  const previewEpochRef = useRef(0);
+
+  const refreshDatasets = useCallback(async () => {
+    setDatasetsLoading(true);
+    setDatasetsError(null);
+    try {
+      const raw = await chrome.runtime.sendMessage({ type: 'LIST_DATASETS' });
+      const parsed = ListDatasetsResponseSchema.safeParse(raw);
+      if (parsed.success && parsed.data.ok) {
+        setDatasets(parsed.data.datasets);
+      } else {
+        setDatasetsError(t('datasets.loadError'));
+      }
+    } catch {
+      setDatasetsError(t('datasets.loadError'));
+    } finally {
+      setDatasetsLoading(false);
+    }
+  }, [t]);
 
   const invalidateContext = useCallback(() => {
     sessionGenRef.current += 1;
@@ -53,12 +112,12 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     setBusy(false);
     setLoading(false);
     setIsContextStale(true);
-    setPreview((prev) => (prev ? { ...prev, isStale: true } : null));
+    setPreview((prev) => (prev ? { ...prev, isStale: true, staleConfirmed: false } : null));
   }, []);
 
   const refreshContext = useCallback(async () => {
     const gen = sessionGenRef.current + 1;
-    const requestId = nextRequestId('ctx');
+    const requestId = nextId('ctx');
     sessionGenRef.current = gen;
     activeOpIdRef.current = requestId;
     setBusy(true);
@@ -108,6 +167,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     }
 
     void refreshContext();
+    void refreshDatasets();
 
     const handleTabActivated = () => {
       invalidateContext();
@@ -136,7 +196,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       chrome.runtime?.onMessage?.removeListener(handleRuntimeMessage);
       port?.disconnect();
     };
-  }, [invalidateContext, refreshContext]);
+  }, [invalidateContext, refreshContext, refreshDatasets]);
 
   const handleLanguageChange = async (next: Locale) => {
     setLocale(next);
@@ -152,12 +212,20 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   };
 
   const handleCapture = async (mode: CaptureMode) => {
-    if (!context || context.status !== 'ready' || context.tabId === null || !context.pageUrl) {
+    if (
+      saving ||
+      loading ||
+      preview?.pendingSave ||
+      !context ||
+      context.status !== 'ready' ||
+      context.tabId === null ||
+      !context.pageUrl
+    ) {
       return;
     }
 
     const gen = sessionGenRef.current;
-    const requestId = nextRequestId('cap');
+    const requestId = nextId('cap');
     const token: PageContextToken = {
       tabId: context.tabId,
       frameId: context.frameId,
@@ -171,6 +239,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     setBusy(true);
     setLoading(true);
     setErrorMessage(null);
+    setSaveFeedback(null);
 
     try {
       const raw = await chrome.runtime.sendMessage({
@@ -193,12 +262,16 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       }
 
       if (parsed.data.ok && parsed.data.status === 'captured' && parsed.data.snapshot) {
+        previewEpochRef.current += 1;
         const snapshot = parsed.data.snapshot;
         setPreview({
           snapshot,
           editedText: snapshot.text,
           isEdited: false,
           isStale: false,
+          staleConfirmed: false,
+          pendingSave: null,
+          lastSavedSignature: null,
         });
         return;
       }
@@ -208,7 +281,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       } else if (parsed.data.status === 'empty-content') {
         setErrorMessage(t('capture.errorEmptyContent'));
       } else if (parsed.data.status === 'too-large') {
-        const max = parsed.data.maxChars ?? 100000;
+        const max = parsed.data.maxChars ?? MAX_STORED_TEXT_CHARS;
         if (typeof parsed.data.charCount === 'number') {
           setErrorMessage(t('capture.errorTooLarge', { count: parsed.data.charCount, max }));
         } else {
@@ -216,7 +289,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         }
       } else if (parsed.data.status === 'stale-context') {
         setIsContextStale(true);
-        setPreview((prev) => (prev ? { ...prev, isStale: true } : null));
+        setPreview((prev) => (prev ? { ...prev, isStale: true, staleConfirmed: false } : null));
         setErrorMessage(t('capture.errorStale'));
       } else if (parsed.data.status === 'permission-denied') {
         setContext((prev) => (prev ? { ...prev, status: 'permission-denied' } : prev));
@@ -245,6 +318,11 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   };
 
   const handleEditedTextChange = (value: string) => {
+    // Keep immutable retry payload intact while a save is in flight or unresolved.
+    if (saving || preview?.pendingSave) {
+      return;
+    }
+    setSaveFeedback(null);
     setPreview((prev) => {
       if (!prev) {
         return null;
@@ -253,11 +331,16 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         ...prev,
         editedText: value,
         isEdited: value !== prev.snapshot.text,
+        staleConfirmed: false,
       };
     });
   };
 
   const handleResetText = () => {
+    if (saving || preview?.pendingSave) {
+      return;
+    }
+    setSaveFeedback(null);
     setPreview((prev) => {
       if (!prev) {
         return null;
@@ -266,8 +349,163 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         ...prev,
         editedText: prev.snapshot.text,
         isEdited: false,
+        staleConfirmed: false,
       };
     });
+  };
+
+  const currentTargetKey =
+    selectedTarget === NEW_DATASET_VALUE
+      ? `new:${normalizeDatasetName(newDatasetName).toLocaleLowerCase('en-US')}`
+      : `existing:${selectedTarget}`;
+
+  const isCurrentContentAlreadySaved =
+    preview !== null &&
+    preview.lastSavedSignature !== null &&
+    preview.lastSavedSignature === makeContentSignature(preview.editedText, currentTargetKey);
+
+  const handleSave = async () => {
+    if (!preview || saving || busy || loading) {
+      return;
+    }
+
+    // Allow retrying an already-approved immutable pendingSave even if the tab later became stale.
+    if (preview.isStale && !preview.staleConfirmed && !preview.pendingSave) {
+      return;
+    }
+
+    if (preview.editedText.trim().length === 0) {
+      setSaveFeedback({ kind: 'error', message: t('save.errorEmptyText') });
+      return;
+    }
+
+    if (preview.editedText.length > MAX_STORED_TEXT_CHARS) {
+      setSaveFeedback({
+        kind: 'error',
+        message: t('save.errorTooLarge', { max: MAX_STORED_TEXT_CHARS }),
+      });
+      return;
+    }
+
+    // Reuse pending immutable payload on retry so failed/ambiguous saves never create silent duplicates.
+    let payload: SaveTextRecordInput;
+    if (preview.pendingSave) {
+      payload = preview.pendingSave;
+    } else {
+      let target: SaveTextRecordInput['target'];
+      if (selectedTarget === NEW_DATASET_VALUE) {
+        const normalized = normalizeDatasetName(newDatasetName);
+        if (normalized.length < 1 || normalized.length > MAX_DATASET_NAME_CHARS) {
+          setSaveFeedback({ kind: 'error', message: t('save.errorInvalidName') });
+          return;
+        }
+        target = { kind: 'new', name: normalized };
+      } else {
+        target = { kind: 'existing', datasetId: selectedTarget };
+      }
+
+      payload = {
+        operationId: nextId('op'),
+        target,
+        mode: preview.snapshot.mode,
+        strategy: preview.snapshot.strategy,
+        title: preview.snapshot.title,
+        text: preview.editedText,
+        isEdited: preview.isEdited,
+        warnings: [...preview.snapshot.warnings],
+        sanitizedUrl: preview.snapshot.sanitizedUrl,
+        capturedAt: preview.snapshot.capturedAt,
+      };
+    }
+
+    const epochAtStart = previewEpochRef.current;
+    setSaving(true);
+    setSaveFeedback(null);
+    setPreview((prev) => (prev ? { ...prev, pendingSave: payload } : null));
+
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'SAVE_TEXT_RECORD',
+        payload,
+      });
+
+      // Ignore late save responses if the user has captured a different preview in the meantime.
+      if (epochAtStart !== previewEpochRef.current) {
+        return;
+      }
+
+      const parsed = SaveTextRecordResponseSchema.safeParse(raw);
+      if (!parsed.success || parsed.data.operationId !== payload.operationId) {
+        // Preserve pendingSave on malformed or mismatched responses so retry reuses operationId.
+        setSaveFeedback({ kind: 'error', message: t('save.ambiguousHint') });
+        return;
+      }
+
+      if (parsed.data.ok && parsed.data.status === 'saved' && parsed.data.dataset) {
+        const savedDataset = parsed.data.dataset;
+        const savedTargetKey = `existing:${savedDataset.id}`;
+        setSelectedTarget(savedDataset.id);
+        setNewDatasetName('');
+        setPreview((prev) =>
+          prev
+            ? {
+                ...prev,
+                pendingSave: null,
+                lastSavedSignature: makeContentSignature(payload.text, savedTargetKey),
+              }
+            : null,
+        );
+        setSaveFeedback({
+          kind: 'success',
+          message: parsed.data.alreadySaved
+            ? t('save.alreadySavedStatus', { name: savedDataset.name })
+            : savedDataset.recordCount === 1
+              ? t('save.savedStatusOne', { name: savedDataset.name })
+              : t('save.savedStatus', {
+                  name: savedDataset.name,
+                  count: savedDataset.recordCount,
+                }),
+        });
+        void refreshDatasets();
+        return;
+      }
+
+      if (parsed.data.status === 'name-conflict') {
+        setPreview((prev) => (prev ? { ...prev, pendingSave: null } : null));
+        setSaveFeedback({
+          kind: 'error',
+          message: t('save.errorNameConflict'),
+          conflictDatasetId: parsed.data.existingDatasetId,
+        });
+        return;
+      }
+
+      if (parsed.data.status === 'conflict') {
+        setPreview((prev) => (prev ? { ...prev, pendingSave: null } : null));
+        setSaveFeedback({ kind: 'error', message: t('save.errorConflict') });
+        return;
+      }
+
+      if (parsed.data.status === 'validation-error') {
+        setPreview((prev) => (prev ? { ...prev, pendingSave: null } : null));
+        setSaveFeedback({
+          kind: 'error',
+          message: parsed.data.message || t('save.errorGeneric'),
+        });
+        return;
+      }
+
+      // Preserve pendingSave on storage-error so retry reuses the exact same operationId.
+      setSaveFeedback({ kind: 'error', message: t('save.ambiguousHint') });
+    } catch {
+      if (epochAtStart !== previewEpochRef.current) {
+        return;
+      }
+      // Preserve pendingSave on unknown/disconnected responses to avoid duplicate inserts on retry.
+      setSaveFeedback({ kind: 'error', message: t('save.ambiguousHint') });
+    } finally {
+      setSaving(false);
+    }
   };
 
   const strategyLabel = (strategy: CaptureStrategy): string => {
@@ -308,7 +546,15 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     return <span className="dh-status dh-status-ready">{t('context.ready')}</span>;
   };
 
-  const canCapture = !busy && !isContextStale && context?.status === 'ready';
+  const saveLocked = saving || Boolean(preview?.pendingSave);
+  const canCapture = !busy && !loading && !saveLocked && !isContextStale && context?.status === 'ready';
+  const canSave =
+    preview !== null &&
+    !busy &&
+    !loading &&
+    !saving &&
+    !isCurrentContentAlreadySaved &&
+    (!preview.isStale || preview.staleConfirmed || Boolean(preview.pendingSave));
 
   return (
     <main className="dh-shell">
@@ -349,121 +595,261 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         </div>
       </header>
 
-      <section className="dh-card" aria-labelledby="dh-context-heading">
-        <h2 id="dh-context-heading" className="dh-card-title">
-          {t('context.heading')}
-        </h2>
-        {renderContextStatus()}
-        {context?.sanitizedUrl && (
-          <dl className="dh-meta">
-            <dt>{t('context.originLabel')}</dt>
-            <dd>{context.origin}</dd>
-            <dt>{t('context.urlLabel')}</dt>
-            <dd>{context.sanitizedUrl}</dd>
-          </dl>
-        )}
-      </section>
+      <nav className="dh-tabs" aria-label={t('app.name')}>
+        <button
+          type="button"
+          className={`dh-tab ${activeTab === 'extract' ? 'dh-tab-active' : ''}`}
+          aria-pressed={activeTab === 'extract'}
+          onClick={() => setActiveTab('extract')}
+        >
+          {t('nav.extract')}
+        </button>
+        <button
+          type="button"
+          className={`dh-tab ${activeTab === 'datasets' ? 'dh-tab-active' : ''}`}
+          aria-pressed={activeTab === 'datasets'}
+          onClick={() => {
+            setActiveTab('datasets');
+            void refreshDatasets();
+          }}
+        >
+          {t('nav.datasets')}
+        </button>
+      </nav>
 
-      <section className="dh-card" aria-labelledby="dh-capture-heading">
-        <h2 id="dh-capture-heading" className="dh-card-title">
-          {t('capture.heading')}
-        </h2>
-        <p className="dh-text-muted">{t('capture.description')}</p>
-        <div className="dh-actions">
-          <button
-            type="button"
-            className="dh-btn dh-btn-primary"
-            disabled={!canCapture}
-            onClick={() => void handleCapture('page')}
-          >
-            {t('capture.pageButton')}
-          </button>
-          <button
-            type="button"
-            className="dh-btn"
-            disabled={!canCapture}
-            onClick={() => void handleCapture('selection')}
-          >
-            {t('capture.selectionButton')}
-          </button>
-          <button
-            type="button"
-            className="dh-btn"
-            disabled={busy}
-            onClick={() => void refreshContext()}
-          >
-            {t('capture.refreshButton')}
-          </button>
-        </div>
-        {loading && (
-          <p className="dh-text-muted" role="status">
-            {t('capture.loading')}
-          </p>
-        )}
-        {errorMessage && (
-          <p className="dh-alert dh-alert-error" role="alert">
-            {errorMessage}
-          </p>
-        )}
-      </section>
-
-      <section className="dh-card" aria-labelledby="dh-preview-heading">
-        <div className="dh-card-header">
-          <h2 id="dh-preview-heading" className="dh-card-title">
-            {t('capture.previewHeading')}
+      <div hidden={activeTab !== 'extract'} style={{ display: activeTab === 'extract' ? 'contents' : 'none' }}>
+        <section className="dh-card" aria-labelledby="dh-context-heading">
+          <h2 id="dh-context-heading" className="dh-card-title">
+            {t('context.heading')}
           </h2>
-          {preview?.isEdited && (
-            <span className="dh-status dh-status-warning">{t('capture.editedBadge')}</span>
+          {renderContextStatus()}
+          {context?.sanitizedUrl && (
+            <dl className="dh-meta">
+              <dt>{t('context.originLabel')}</dt>
+              <dd>{context.origin}</dd>
+              <dt>{t('context.urlLabel')}</dt>
+              <dd>{context.sanitizedUrl}</dd>
+            </dl>
           )}
-        </div>
+        </section>
 
-        {!preview && <p className="dh-text-muted">{t('capture.emptyPreview')}</p>}
+        <section className="dh-card" aria-labelledby="dh-capture-heading">
+          <h2 id="dh-capture-heading" className="dh-card-title">
+            {t('capture.heading')}
+          </h2>
+          <p className="dh-text-muted">{t('capture.description')}</p>
+          <div className="dh-actions">
+            <button
+              type="button"
+              className="dh-btn dh-btn-primary"
+              disabled={!canCapture}
+              onClick={() => void handleCapture('page')}
+            >
+              {t('capture.pageButton')}
+            </button>
+            <button
+              type="button"
+              className="dh-btn"
+              disabled={!canCapture}
+              onClick={() => void handleCapture('selection')}
+            >
+              {t('capture.selectionButton')}
+            </button>
+            <button
+              type="button"
+              className="dh-btn"
+              disabled={busy}
+              onClick={() => void refreshContext()}
+            >
+              {t('capture.refreshButton')}
+            </button>
+          </div>
+          {loading && (
+            <p className="dh-text-muted" role="status">
+              {t('capture.loading')}
+            </p>
+          )}
+          {errorMessage && (
+            <p className="dh-alert dh-alert-error" role="alert">
+              {errorMessage}
+            </p>
+          )}
+        </section>
+
+        <section className="dh-card" aria-labelledby="dh-preview-heading">
+          <div className="dh-card-header">
+            <h2 id="dh-preview-heading" className="dh-card-title">
+              {t('capture.previewHeading')}
+            </h2>
+            {preview?.isEdited && (
+              <span className="dh-status dh-status-warning">{t('capture.editedBadge')}</span>
+            )}
+          </div>
+
+          {!preview && <p className="dh-text-muted">{t('capture.emptyPreview')}</p>}
+
+          {preview && (
+            <>
+              {preview.isStale && (
+                <p className="dh-alert dh-alert-warning" role="status">
+                  {t('context.stale')}
+                </p>
+              )}
+              <dl className="dh-meta">
+                <dt>{t('capture.titleLabel')}</dt>
+                <dd className="dh-meta-plain">{preview.snapshot.title || '—'}</dd>
+                {preview.snapshot.sanitizedUrl && (
+                  <>
+                    <dt>{t('capture.sourceLabel')}</dt>
+                    <dd>{preview.snapshot.sanitizedUrl}</dd>
+                  </>
+                )}
+                <dt>{t('capture.strategyLabel')}</dt>
+                <dd className="dh-meta-plain">{strategyLabel(preview.snapshot.strategy)}</dd>
+              </dl>
+              <textarea
+                className="dh-textarea"
+                aria-label={t('capture.textAreaLabel')}
+                value={preview.editedText}
+                disabled={saveLocked}
+                onChange={(event) => handleEditedTextChange(event.target.value)}
+              />
+              <div className="dh-preview-footer">
+                <span className="dh-text-muted">
+                  {t('capture.charsLabel', {
+                    count: preview.editedText.length,
+                    max: preview.snapshot.maxChars,
+                  })}
+                </span>
+                {preview.isEdited && (
+                  <button
+                    type="button"
+                    className="dh-btn dh-btn-small"
+                    disabled={saveLocked}
+                    onClick={handleResetText}
+                  >
+                    {t('capture.resetButton')}
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+        </section>
 
         {preview && (
-          <>
-            {preview.isStale && (
-              <p className="dh-alert dh-alert-warning" role="status">
-                {t('context.stale')}
-              </p>
+          <section className="dh-card" aria-labelledby="dh-save-heading">
+            <h2 id="dh-save-heading" className="dh-card-title">
+              {t('save.heading')}
+            </h2>
+
+            <label className="dh-field">
+              <span>{t('save.targetLabel')}</span>
+              <select
+                className="dh-select"
+                value={selectedTarget}
+                disabled={saveLocked}
+                onChange={(event) => {
+                  setSelectedTarget(event.target.value);
+                  setSaveFeedback(null);
+                  setPreview((prev) => (prev ? { ...prev, staleConfirmed: false } : null));
+                }}
+              >
+                <option value={NEW_DATASET_VALUE}>{t('save.newOption')}</option>
+                {datasets.map((ds) => (
+                  <option key={ds.id} value={ds.id}>
+                    {ds.name} ({ds.recordCount})
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {selectedTarget === NEW_DATASET_VALUE && (
+              <label className="dh-field">
+                <span>{t('save.newNameLabel')}</span>
+                <input
+                  type="text"
+                  className="dh-input"
+                  maxLength={MAX_DATASET_NAME_CHARS}
+                  placeholder={t('save.newNamePlaceholder')}
+                  value={newDatasetName}
+                  disabled={saveLocked}
+                  onChange={(event) => {
+                    setNewDatasetName(event.target.value);
+                    setSaveFeedback(null);
+                    setPreview((prev) => (prev ? { ...prev, staleConfirmed: false } : null));
+                  }}
+                />
+              </label>
             )}
-            <dl className="dh-meta">
-              <dt>{t('capture.titleLabel')}</dt>
-              <dd className="dh-meta-plain">{preview.snapshot.title || '—'}</dd>
-              {preview.snapshot.sanitizedUrl && (
-                <>
-                  <dt>{t('capture.sourceLabel')}</dt>
-                  <dd>{preview.snapshot.sanitizedUrl}</dd>
-                </>
-              )}
-              <dt>{t('capture.strategyLabel')}</dt>
-              <dd className="dh-meta-plain">{strategyLabel(preview.snapshot.strategy)}</dd>
-            </dl>
-            <textarea
-              className="dh-textarea"
-              aria-label={t('capture.textAreaLabel')}
-              value={preview.editedText}
-              onChange={(event) => handleEditedTextChange(event.target.value)}
-            />
-            <div className="dh-preview-footer">
-              <span className="dh-text-muted">
-                {t('capture.charsLabel', {
-                  count: preview.editedText.length,
-                  max: preview.snapshot.maxChars,
-                })}
-              </span>
-              {preview.isEdited && (
+
+            {preview.isStale && !preview.pendingSave && (
+              <label className="dh-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={preview.staleConfirmed}
+                  disabled={saving}
+                  onChange={(event) =>
+                    setPreview((prev) =>
+                      prev ? { ...prev, staleConfirmed: event.target.checked } : null,
+                    )
+                  }
+                />
+                <span>{t('save.staleConfirm')}</span>
+              </label>
+            )}
+
+            <div className="dh-actions">
+              <button
+                type="button"
+                className="dh-btn dh-btn-primary"
+                disabled={!canSave}
+                onClick={() => void handleSave()}
+              >
+                {saving
+                  ? t('save.saving')
+                  : preview.pendingSave
+                    ? t('save.retryButton')
+                    : isCurrentContentAlreadySaved
+                      ? t('save.savedButton')
+                      : preview.lastSavedSignature
+                        ? t('save.saveNewCopyButton')
+                        : t('save.saveButton')}
+              </button>
+              {saveFeedback?.conflictDatasetId && (
                 <button
                   type="button"
-                  className="dh-btn dh-btn-small"
-                  onClick={handleResetText}
+                  className="dh-btn"
+                  onClick={() => {
+                    setSelectedTarget(saveFeedback.conflictDatasetId!);
+                    setSaveFeedback(null);
+                    setPreview((prev) => (prev ? { ...prev, pendingSave: null } : null));
+                  }}
                 >
-                  {t('capture.resetButton')}
+                  {t('save.useExistingButton')}
                 </button>
               )}
             </div>
-          </>
+
+            {saveFeedback && (
+              <p
+                className={`dh-alert ${saveFeedback.kind === 'error' ? 'dh-alert-error' : 'dh-alert-success'}`}
+                role={saveFeedback.kind === 'error' ? 'alert' : 'status'}
+              >
+                {saveFeedback.message}
+              </p>
+            )}
+          </section>
         )}
-      </section>
+      </div>
+
+      {activeTab === 'datasets' && (
+        <DatasetsView
+          datasets={datasets}
+          loading={datasetsLoading}
+          loadError={datasetsError}
+          onRefresh={refreshDatasets}
+        />
+      )}
     </main>
   );
 }

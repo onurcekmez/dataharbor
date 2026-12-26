@@ -10,6 +10,12 @@ import {
   type PageContextToken,
   type ProbeResponse,
 } from '../src/core/contracts/messages';
+import {
+  ListDatasetsResponseSchema,
+  ListRecordsResponseSchema,
+  SaveTextRecordResponseSchema,
+} from '../src/core/contracts/storage';
+import { listDatasets, listRecordsByDataset, saveTextRecord } from '../src/storage/repository';
 import { classifyTabUrl } from '../src/browser/permissions';
 import { OVERLAY_HOST_ID } from '../src/browser/probeOverlay';
 
@@ -500,7 +506,11 @@ export default defineBackground(() => {
     }
 
     // Reject privileged control requests originating from content scripts/webpages.
-    const isExtensionPage = sender.id === chrome.runtime.id && !sender.tab;
+    // Extension pages (side panel or extension tab) always carry the extension's own URL origin.
+    const extensionOrigin = chrome.runtime.getURL('');
+    const isExtensionPage =
+      sender.id === chrome.runtime.id &&
+      (!sender.tab || Boolean(sender.url && sender.url.startsWith(extensionOrigin)));
     if (!isExtensionPage) {
       sendResponse({ ok: false, status: 'permission-denied', message: 'unauthorized-sender' });
       return false;
@@ -521,6 +531,57 @@ export default defineBackground(() => {
               requestId: request.requestId,
               sessionGen: request.sessionGen,
               reason: 'context-lookup-failed',
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'SAVE_TEXT_RECORD') {
+      saveTextRecord(request.payload)
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            SaveTextRecordResponseSchema.parse({
+              ok: false,
+              status: 'storage-error',
+              operationId: request.payload.operationId,
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'LIST_DATASETS') {
+      listDatasets()
+        .then((datasets) => sendResponse(ListDatasetsResponseSchema.parse({ ok: true, datasets })))
+        .catch((error) =>
+          sendResponse(
+            ListDatasetsResponseSchema.parse({
+              ok: false,
+              datasets: [],
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'LIST_RECORDS') {
+      listRecordsByDataset(request.datasetId)
+        .then((records) =>
+          sendResponse(
+            ListRecordsResponseSchema.parse({ ok: true, datasetId: request.datasetId, records }),
+          ),
+        )
+        .catch((error) =>
+          sendResponse(
+            ListRecordsResponseSchema.parse({
+              ok: false,
+              datasetId: request.datasetId,
+              records: [],
+              message: error instanceof Error ? error.message : String(error),
             }),
           ),
         );

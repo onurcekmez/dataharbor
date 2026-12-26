@@ -29,3 +29,15 @@ Record dated, verified milestones. Include task scope, changes, checks and resul
 - Added semantic light/dark theme tokens (`src/ui/tokens.css`, `src/ui/theme.ts`), OS preference default, `chrome.storage.local` persistence, compact sun/moon toggle, icon-only header language selector (EN/TR accessible labels kept), and raised interactive border contrast tokens (`--dh-border-strong`).
 - Strengthened theme E2E test to verify theme change and persistence across panel reload.
 - Native Chrome smoke verification passed: Page and Selected Text Capture, hidden-content filtering and paragraph breaks, Light/Dark theme toggle, theme persistence, edited preview preservation, and EN/TR language switching.
+
+## 2026-12-26 — Slice 2B: Local persistence and export
+
+- Added `dexie@4.4.7` (runtime) and `fake-indexeddb@6.2.9` (dev); no manifest permission expansion.
+- Added versioned IndexedDB schema (`src/storage/db.ts`, `src/core/contracts/storage.ts`) for `datasets`, `runs`, and `records` with atomic `rw` transactions, trim + NFC normalized unique dataset names, idempotent `operationId` with payload-hash conflict detection, and storage-boundary URL sanitization (never persisting `originalText`, raw `pageUrl`, query/fragment, or context tokens).
+- Added JSON and Markdown export formatters (`src/core/export/formatters.ts`) omitting internal metadata (`operationId`, `payloadHash`, `runId`) and using dynamic Markdown fencing for untrusted text.
+- Fixed circular import between `messages.ts` and `storage.ts` caught by Chromium E2E, and tightened `background.ts` sender validation to verify `chrome.runtime.getURL('')` origin so extension tabs and side panels work while content scripts remain blocked.
+- Added `Extract` / `Datasets` tabs preserving unsaved previews across switches, explicit stale-save confirmation, immutable retry identity, and permission-independent Datasets inspection/export UI (`src/ui/DatasetsView.tsx`).
+- Verified `lint`, `typecheck`, `test` (8 files, 40 tests), `build` (739.67 kB), and `test:e2e` (4/4).
+- Hardened Slice 2B after independent review: isolated `DatasetsView` `LIST_RECORDS` responses by request ID and `datasetId` (plus formatter-level mismatch guards and disabled export during loading/error), locked editing/target inputs while a save is in flight or unresolved so ambiguous retries strictly reuse the original `operationId` (and validate response `operationId`), escaped raw HTML/Markdown syntax and validated timestamps in Markdown metadata export, fixed singular/plural record wording, and showed a clear `Saved` button state.
+- Closed remaining save-lifecycle edge cases: allowed retrying an already-approved immutable `pendingSave` after a tab switch marks the preview stale, and added mutual locking between in-flight/pending save and new capture actions.
+- Final verification passed: `lint`, `typecheck`, `test` (9 files, 47 tests), `build` (741.33 kB), `test:e2e` (4/4), plus maintainer native Chrome smoke and independent regression verification.

@@ -3,6 +3,10 @@
     "name": "DataHarbor",
     "subtitle": "Yerel öncelikli görsel web veri çıkarma"
   },
+  "nav": {
+    "extract": "Çıkarım",
+    "datasets": "Veri Setleri"
+  },
   "settings": {
     "language": "Dil",
     "english": "English",
@@ -49,5 +53,54 @@
     "errorTooLargeNoCount": "Yakalanan metin {{max}} karakter sınırını aşıyor.",
     "errorStale": "Yakalama sırasında sayfa değişti. Bağlamı yenileyip tekrar deneyin.",
     "errorGeneric": "Metin yakalama başarısız oldu"
+  },
+  "save": {
+    "heading": "Veri setine kaydet",
+    "targetLabel": "Veri seti",
+    "newOption": "+ Yeni veri seti",
+    "newNameLabel": "Yeni veri seti adı",
+    "newNamePlaceholder": "ör. Okuma notları",
+    "staleConfirm": "Önceki sayfadan kalan bu geçersiz önizlemeyi kaydetmeyi onaylıyorum.",
+    "saveButton": "Kaydı kaydet",
+    "savedButton": "Kaydedildi",
+    "saveNewCopyButton": "Yeni kayıt olarak kaydet",
+    "retryButton": "Tekrar dene",
+    "saving": "Kaydediliyor...",
+    "savedStatus": "\"{{name}}\" veri setine kaydedildi ({{count}} kayıt).",
+    "savedStatusOne": "\"{{name}}\" veri setine kaydedildi (1 kayıt).",
+    "alreadySavedStatus": "\"{{name}}\" veri setine zaten kaydedilmiş.",
+    "ambiguousHint": "Önceki kayıt işleminin sonucu doğrulanamadı. Çoğaltma olmadan güvenle tamamlamak için tekrar deneyin.",
+    "errorEmptyText": "Boş metin kaydedilemez.",
+    "errorTooLarge": "Metin {{max}} karakter sınırını aşıyor.",
+    "errorInvalidName": "Veri seti adı 1 ile 120 karakter arasında olmalıdır.",
+    "errorNameConflict": "Bu isimde bir veri seti zaten var. Mevcut olanı seçin veya farklı bir ad girin.",
+    "useExistingButton": "Mevcut veri setini seç",
+    "errorConflict": "Bu kayıt işlemi mevcut bir kayıtla çakıştı.",
+    "errorGeneric": "Kayıt kaydedilemedi. Önizlemeniz korundu."
+  },
+  "datasets": {
+    "heading": "Kayıtlı veri setleri",
+    "refresh": "Yenile",
+    "empty": "Henüz kayıtlı veri seti yok. Çıkarım sekmesinden metin yakalayıp kaydedin.",
+    "loading": "Veri setleri yükleniyor...",
+    "recordCount": "{{count}} kayıt",
+    "recordCountOne": "1 kayıt",
+    "recordsHeading": "Kayıtlar",
+    "backToList": "Tüm veri setleri",
+    "emptyRecords": "Bu veri setinde kayıt yok.",
+    "untitled": "Başlıksız kayıt",
+    "edited": "Düzenlendi",
+    "scopeDataset": "Dışa aktarma kapsamı: {{name}} ({{count}} kayıt)",
+    "scopeDatasetOne": "Dışa aktarma kapsamı: {{name}} (1 kayıt)",
+    "scopeRecord": "Dışa aktarma kapsamı: tek kayıt",
+    "copyJson": "JSON Kopyala",
+    "downloadJson": "JSON İndir",
+    "copyMarkdown": "Markdown Kopyala",
+    "downloadMarkdown": "Markdown İndir",
+    "copied": "Panoya kopyalandı.",
+    "downloaded": "İndirme başlatıldı.",
+    "copyFailed": "Panoya kopyalanamadı. İndirmeyi deneyin.",
+    "downloadFailed": "İndirme başarısız oldu.",
+    "loadError": "Veri setleri yüklenemedi."
   }
 }
