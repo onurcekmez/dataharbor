@@ -1,0 +1,175 @@
+import { z } from 'zod';
+
+export const LocaleSchema = z.enum(['en', 'tr']);
+export type Locale = z.infer<typeof LocaleSchema>;
+
+/**
+ * Temporal identity binding a single browser operation to an exact page state.
+ * `pageUrl` includes query and fragment for change detection only; it must not
+ * be persisted to storage, durable logs, or user-facing provenance.
+ */
+export const PageContextTokenSchema = z.object({
+  tabId: z.number().int().nonnegative(),
+  frameId: z.number().int().nonnegative(),
+  documentId: z.string().min(1).optional(),
+  pageUrl: z.string().min(1),
+  requestId: z.string().min(1),
+  sessionGen: z.number().int().nonnegative(),
+});
+export type PageContextToken = z.infer<typeof PageContextTokenSchema>;
+
+export const GetContextRequestSchema = z.object({
+  type: z.literal('GET_ACTIVE_CONTEXT'),
+  requestId: z.string().min(1),
+  sessionGen: z.number().int().nonnegative(),
+});
+
+export const StartProbeRequestSchema = z.object({
+  type: z.literal('START_PROBE'),
+  context: PageContextTokenSchema,
+});
+
+export const CancelProbeRequestSchema = z.object({
+  type: z.literal('CANCEL_PROBE'),
+  context: PageContextTokenSchema,
+});
+
+export const ProbeCancelledEventSchema = z.object({
+  type: z.literal('PROBE_CANCELLED_BY_USER'),
+  context: PageContextTokenSchema,
+});
+
+export const ActionInvokedEventSchema = z.object({
+  type: z.literal('ACTION_INVOKED_ON_TAB'),
+  tabId: z.number().int().nonnegative(),
+  restricted: z.boolean(),
+});
+
+export const RuntimeRequestSchema = z.discriminatedUnion('type', [
+  GetContextRequestSchema,
+  StartProbeRequestSchema,
+  CancelProbeRequestSchema,
+  ProbeCancelledEventSchema,
+]);
+export type RuntimeRequest = z.infer<typeof RuntimeRequestSchema>;
+
+export const ContextStatusSchema = z.enum([
+  'ready',
+  'unsupported-page',
+  'permission-denied',
+  'no-active-tab',
+]);
+export type ContextStatus = z.infer<typeof ContextStatusSchema>;
+
+export const ActiveContextPayloadSchema = z.object({
+  status: ContextStatusSchema,
+  tabId: z.number().int().nonnegative().nullable(),
+  frameId: z.number().int().nonnegative(),
+  documentId: z.string().min(1).optional(),
+  /** Temporal full URL used strictly in memory for context comparison. */
+  pageUrl: z.string().nullable(),
+  /** Sanitized URL safe for display and future provenance storage. */
+  sanitizedUrl: z.string().nullable(),
+  origin: z.string().nullable(),
+  requestId: z.string().min(1),
+  sessionGen: z.number().int().nonnegative(),
+  reason: z.string().optional(),
+});
+export type ActiveContextPayload = z.infer<typeof ActiveContextPayloadSchema>;
+
+export const ProbeResultStatusSchema = z.enum([
+  'active',
+  'cancelled',
+  'stale-context',
+  'permission-denied',
+  'unsupported-page',
+  'error',
+]);
+export type ProbeResultStatus = z.infer<typeof ProbeResultStatusSchema>;
+
+export const ProbeResponseSchema = z.object({
+  ok: z.boolean(),
+  status: ProbeResultStatusSchema,
+  context: PageContextTokenSchema,
+  overlayId: z.string().optional(),
+  message: z.string().optional(),
+});
+export type ProbeResponse = z.infer<typeof ProbeResponseSchema>;
+
+export const ContextMismatchReasonSchema = z.enum([
+  'tab-changed',
+  'frame-changed',
+  'document-changed',
+  'document-missing',
+  'url-changed',
+  'session-changed',
+  'request-mismatch',
+]);
+export type ContextMismatchReason = z.infer<typeof ContextMismatchReasonSchema>;
+
+export interface ContextCheckTarget {
+  tabId: number;
+  frameId: number;
+  documentId?: string;
+  pageUrl: string;
+  requestId?: string;
+  sessionGen?: number;
+}
+
+export function checkContextMatch(
+  expected: PageContextToken,
+  actual: ContextCheckTarget,
+): { matches: true } | { matches: false; reason: ContextMismatchReason } {
+  if (actual.sessionGen !== undefined && expected.sessionGen !== actual.sessionGen) {
+    return { matches: false, reason: 'session-changed' };
+  }
+  if (actual.requestId !== undefined && expected.requestId !== actual.requestId) {
+    return { matches: false, reason: 'request-mismatch' };
+  }
+  if (expected.tabId !== actual.tabId) {
+    return { matches: false, reason: 'tab-changed' };
+  }
+  if (expected.frameId !== actual.frameId) {
+    return { matches: false, reason: 'frame-changed' };
+  }
+  if (expected.documentId !== undefined) {
+    if (!actual.documentId) {
+      return { matches: false, reason: 'document-missing' };
+    }
+    if (expected.documentId !== actual.documentId) {
+      return { matches: false, reason: 'document-changed' };
+    }
+  }
+  if (expected.pageUrl !== actual.pageUrl) {
+    return { matches: false, reason: 'url-changed' };
+  }
+  return { matches: true };
+}
+
+export function sanitizePageUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function isSupportedHttpUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}

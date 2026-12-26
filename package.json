@@ -1,0 +1,44 @@
+{
+  "name": "dataharbor",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-first, visual no-code browser data extraction extension.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=26.15.1 <27",
+    "npm": ">=11"
+  },
+  "scripts": {
+    "dev": "wxt",
+    "build": "wxt build",
+    "postinstall": "wxt prepare",
+    "typecheck": "wxt prepare && tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "i18next": "^27.2.17",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-i18next": "^18.0.5",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@playwright/test": "^1.66.1",
+    "@types/chrome": "^0.3.10",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@wxt-dev/module-react": "^1.2.2",
+    "eslint": "^10.17.0",
+    "jsdom": "^31.3.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "^8.77.0",
+    "vitest": "^5.1.2",
+    "wxt": "^0.21.5"
+  }
+}

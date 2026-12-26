@@ -1,0 +1,41 @@
+{
+  "app": {
+    "name": "DataHarbor",
+    "subtitle": "Yerel öncelikli görsel web veri çıkarma"
+  },
+  "settings": {
+    "language": "Dil",
+    "english": "English",
+    "turkish": "Türkçe"
+  },
+  "context": {
+    "heading": "Aktif sayfa",
+    "ready": "Geçerli sekme hazır",
+    "noActiveTab": "Aktif sekme bulunamadı",
+    "unsupportedPage": "Bu sayfa incelenemiyor",
+    "unsupportedHint": "Tarayıcı dahili sayfaları ve mağaza sayfaları eklenti katmanına izin vermez.",
+    "permissionDenied": "Bu sekme için izin gerekli",
+    "permissionHint": "Geçici activeTab izni vermek için bu sekmedeyken araç çubuğundaki DataHarbor simgesine tıklayın.",
+    "stale": "Sayfa değişti — önceki deneme geçersiz",
+    "staleHint": "Yeni bir deneme başlatmadan önce aktif sayfa bağlamını yenileyin.",
+    "originLabel": "Kaynak",
+    "urlLabel": "Sayfa"
+  },
+  "probe": {
+    "heading": "İzin ve katman doğrulaması",
+    "description": "Kalıcı tüm-site betiği olmadan activeTab ile isteğe bağlı Shadow DOM katman enjeksiyonunu test eder.",
+    "start": "Test katmanını başlat",
+    "cancel": "Katmanı kapat",
+    "refresh": "Bağlamı yenile",
+    "statusIdle": "Hazır",
+    "statusActive": "Katman yetkili sekmede aktif (temizlemek için sayfada Esc veya Kapat kullanın).",
+    "statusCancelled": "Katman sayfada kalıcı iz bırakmadan temizlendi.",
+    "statusCancelFailed": "Katmanın temizlendiği doğrulanamadı",
+    "statusError": "Deneme başarısız oldu",
+    "statusStale": "Önceki sekme veya sayfadan gelen yanıt yoksayıldı."
+  },
+  "scope": {
+    "heading": "Slice 1 kapsamı",
+    "note": "Yalnızca temel altyapı ve izin doğrulaması içerir. Veri çıkarma modları, şablonlar ve veri setleri Slice 2'de başlar."
+  }
+}

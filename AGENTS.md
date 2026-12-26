@@ -4,7 +4,7 @@ These instructions apply to automated coding assistants and agents working in th
 
 ## Purpose and current phase
 
-DataHarbor is a free, MIT-licensed, local-first, visual no-code browser data extraction extension. The initial target is desktop Chrome, with text, field, and list extraction, English and Turkish UI, and user-controlled export. The product is currently in **product definition and technical research**, not implementation.
+DataHarbor is a free, MIT-licensed, local-first, visual no-code browser data extraction extension. The initial target is desktop Chrome, with text, field, and list extraction, English and Turkish UI, and user-controlled export. Always check [docs/PROJECT_STATE.md](docs/PROJECT_STATE.md) as the single source of truth for the current phase and next allowed task.
 
 Read the following in order:
 1. [docs/PROJECT_STATE.md](docs/PROJECT_STATE.md) — current phase, verified state, next allowed task.
