@@ -38,7 +38,7 @@ If instructions or documents conflict, surface the conflict and ask the maintain
 - Do not commit, push, merge, release, change repository visibility, or install dependencies without explicit maintainer authorization for that action.
 - Do not discard unrelated changes, reset history, force-push, rewrite commits, delete user data, or change credentials/permissions as a side effect of work.
 - Do not clone or modify previous projects unless explicitly authorized. DataHarbor is an independent repository.
-- Keep working tree changes inspectable; prefer small, coherent diffs and descriptive English commits when requested.
+- Keep working tree changes inspectable; follow [CONTRIBUTING.md](CONTRIBUTING.md#commit-and-repository-standards) for commit formatting and public repository standards when committing is authorized.
 
 ## Privacy and security
 

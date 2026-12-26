@@ -4,7 +4,7 @@ DataHarbor aims to make visual web data extraction accessible without coding, wh
 
 ## Project status
 
-The project is in the product-definition and research phase. Read [the product requirements](docs/PRD.md) and [current project state](docs/PROJECT_STATE.md) before proposing implementation. Technology choices and architecture are not yet final. Setup, build, and test commands will be documented once the approved application scaffold exists.
+Read [the product requirements](docs/PRD.md) and [current project state](docs/PROJECT_STATE.md) for the active milestone, verified baseline, and local setup commands.
 
 ## Proposing a change
 
@@ -23,6 +23,23 @@ The project is in the product-definition and research phase. Read [the product r
 - Keep changes small, understandable, and within the approved scope. Avoid unnecessary dependencies.
 - Do not submit sensitive captured data, secrets, login details, browser cookies, tokens, or personal URLs. Do not create tools or examples designed to bypass website access controls.
 - Report potential security vulnerabilities privately to the maintainer rather than publishing exploit details or sensitive data in a public issue. A dedicated security-reporting policy will be added before the public release.
+
+## Commit and repository standards
+
+Use **Conventional Commits**:
+
+```text
+type(scope): description
+```
+
+- `scope` is optional. Write subjects in concise, imperative English describing the technical or functional change.
+- Group related changes into coherent commits; avoid mixing unrelated work or creating noisy micro-commits.
+- Use a commit body when additional context explains *why* the change was needed. Follow Conventional Commits rules (`!` or `BREAKING CHANGE:` footer) for breaking changes.
+- Keep internal workflow labels out of commit messages and public-facing text (`README`, issues, PR descriptions, release notes): avoid `Slice 1`, `Slice 2A`, `Phase 0`, prompt numbers, agent task labels, or phrases like *complete requested changes*. Milestone/slice names may remain inside planning docs when useful.
+- Examples:
+  - Avoid: `feat: implement Slice 1 MV3 foundation and permission spike`, `fix: address main agent feedback`
+  - Prefer: `feat: add on-demand page access`, `feat: add readable text capture`, `fix: preserve paragraph boundaries in extracted text`, `feat: add persistent light and dark themes`, `test: cover extraction visibility rules`, `ci: configure automated extension tests`
+- Keep all repository content in English (except user-facing Turkish localization files). Avoid redundant documentation, filler comments, and AI work diaries; never present unfinished features as complete.
 
 ## License
 
