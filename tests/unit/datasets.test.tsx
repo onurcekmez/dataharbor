@@ -32,6 +32,7 @@ function makeRecord(id: string, datasetId: string, title: string): StoredRecord 
   return {
     id,
     schemaVersion: 1,
+    recordKind: 'text',
     datasetId,
     runId: `run_${id}`,
     operationId: `op_${id}`,
@@ -189,5 +190,81 @@ describe('DatasetsView response isolation', () => {
     expect(container.textContent).not.toContain('WRONG_DATASET_RECORD');
     expect(container.textContent).toContain('Could not load datasets.');
     expect(getButton('Copy JSON').disabled).toBe(true);
+  });
+
+  it('localizes structured record dataType, status, and known warning codes in EN and TR', async () => {
+    const fieldsDs: Dataset = {
+      id: 'ds_fields',
+      schemaVersion: 2,
+      name: 'Products',
+      normalizedKey: 'fields:products',
+      kind: 'fields',
+      columns: [
+        { id: 'c_price', name: 'Price', extractionType: 'visible-text', dataType: 'number', numberLocale: 'tr' },
+      ],
+      recordCount: 1,
+      createdAt: '2026-12-27T14:00:00.000Z',
+      updatedAt: '2026-12-27T14:01:00.000Z',
+    };
+    const fieldsRec: StoredRecord = {
+      id: 'rec_f1',
+      schemaVersion: 2,
+      recordKind: 'fields',
+      datasetId: 'ds_fields',
+      runId: 'run_f1',
+      operationId: 'fop_f1',
+      payloadHash: 'hash_f1',
+      mode: 'fields',
+      title: 'Lamp',
+      values: [
+        {
+          fieldId: 'c_price',
+          value: null,
+          status: 'invalid-number',
+          rawValue: '1.250 TL',
+          warnings: ['invalid-number'],
+        },
+      ],
+      warnings: [],
+      provenance: {
+        sanitizedUrl: 'https://example.com/lamp',
+        capturedAt: '2026-12-27T14:00:00.000Z',
+        savedAt: '2026-12-27T14:01:00.000Z',
+      },
+    };
+
+    sendMessageMock.mockResolvedValue({ ok: true, datasetId: 'ds_fields', records: [fieldsRec] });
+    await act(async () => {
+      root.render(
+        React.createElement(DatasetsView, {
+          datasets: [fieldsDs],
+          loading: false,
+          loadError: null,
+          onRefresh: async () => undefined,
+        }),
+      );
+    });
+    await act(async () => {
+      getButton('Products').click();
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Lamp').click();
+    });
+
+    expect(container.textContent).toContain('Number');
+    expect(container.textContent).toContain('Invalid number');
+    expect(container.textContent).toContain('Value does not strictly match the selected number format');
+    expect(container.textContent).not.toContain('invalid-number');
+
+    await act(async () => {
+      await initI18n('tr');
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Lamp').click();
+    });
+    expect(container.textContent).toContain('Sayı');
+    expect(container.textContent).toContain('Geçersiz sayı');
   });
 });

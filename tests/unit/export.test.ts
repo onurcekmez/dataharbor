@@ -4,7 +4,13 @@ import {
   formatExportJson,
   formatExportMarkdown,
 } from '../../src/core/export/formatters';
-import type { Dataset, StoredRecord } from '../../src/core/contracts/storage';
+import type {
+  Dataset,
+  FieldsDataset,
+  StoredFieldsRecord,
+  StoredRecord,
+  StoredTextRecord,
+} from '../../src/core/contracts/storage';
 
 const dataset: Dataset = {
   id: 'ds_1',
@@ -17,9 +23,10 @@ const dataset: Dataset = {
   updatedAt: '2026-12-26T15:05:00.000Z',
 };
 
-const record: StoredRecord = {
+const record: StoredTextRecord = {
   id: 'rec_1',
   schemaVersion: 1,
+  recordKind: 'text',
   datasetId: 'ds_1',
   runId: 'run_internal_secret',
   operationId: 'op_internal_secret',
@@ -34,6 +41,45 @@ const record: StoredRecord = {
     sanitizedUrl: 'https://example.com/page',
     capturedAt: '2026-12-26T15:00:00.000Z',
     savedAt: '2026-12-26T15:05:00.000Z',
+  },
+};
+
+const fieldsDataset: FieldsDataset = {
+  id: 'ds_fields_1',
+  schemaVersion: 2,
+  name: 'Ürünler <img src=x>',
+  normalizedKey: 'fields:ürünler <img src=x>',
+  kind: 'fields',
+  columns: [
+    { id: 'c_title', name: 'Title ## Inject', extractionType: 'visible-text', dataType: 'text' },
+    { id: 'c_price', name: 'Price', extractionType: 'visible-text', dataType: 'number', numberLocale: 'tr' },
+    { id: 'c_link', name: 'Link', extractionType: 'link-url', dataType: 'url' },
+  ],
+  recordCount: 1,
+  createdAt: '2026-12-27T14:00:00.000Z',
+  updatedAt: '2026-12-27T14:05:00.000Z',
+};
+
+const fieldsRecord: StoredFieldsRecord = {
+  id: 'rec_fields_1',
+  schemaVersion: 2,
+  recordKind: 'fields',
+  datasetId: 'ds_fields_1',
+  runId: 'run_fields_internal',
+  operationId: 'fop_fields_internal',
+  payloadHash: 'hash_fields_internal',
+  mode: 'fields',
+  title: 'Desk Lamp [x](javascript:alert(1))',
+  values: [
+    { fieldId: 'c_title', value: '### Literal\n```md\ntext\n```', status: 'ok', rawValue: null, warnings: [] },
+    { fieldId: 'c_price', value: null, status: 'invalid-number', rawValue: '1.250 TL', warnings: ['invalid-number'] },
+    { fieldId: 'c_link', value: null, status: 'missing', rawValue: null, warnings: ['missing-match'] },
+  ],
+  warnings: [],
+  provenance: {
+    sanitizedUrl: 'https://example.com/lamp',
+    capturedAt: '2026-12-27T14:00:00.000Z',
+    savedAt: '2026-12-27T14:05:00.000Z',
   },
 };
 
@@ -108,6 +154,44 @@ describe('export formatters', () => {
     );
     expect(() => formatExportMarkdown(dataset, [foreignRecord], 'dataset')).toThrow(
       'dataset-record-mismatch',
+    );
+  });
+
+  it('exports structured fields JSON (schemaVersion 2) and safe Markdown without internal metadata', () => {
+    const rawJson = formatExportJson(fieldsDataset, [fieldsRecord], 'dataset', '2026-12-27T15:00:00.000Z');
+    const parsed = JSON.parse(rawJson) as {
+      schemaVersion: number;
+      dataset: { kind: string; columns: Array<{ id: string }> };
+      records: Array<{ values: Array<{ value: unknown; rawValue: string | null; status: string }> }>;
+    };
+
+    expect(parsed.schemaVersion).toBe(2);
+    expect(parsed.dataset.kind).toBe('fields');
+    expect(parsed.dataset.columns.map((c) => c.id)).toEqual(['c_title', 'c_price', 'c_link']);
+    expect(parsed.records[0]?.values[1]).toMatchObject({
+      value: null,
+      status: 'invalid-number',
+      rawValue: '1.250 TL',
+    });
+    expect(rawJson).not.toContain('fop_fields_internal');
+    expect(rawJson).not.toContain('run_fields_internal');
+    expect(rawJson).not.toContain('hash_fields_internal');
+
+    const md = formatExportMarkdown(fieldsDataset, [fieldsRecord], 'record', '2026-12-27T15:00:00.000Z');
+    expect(md).toContain('- Schema version: 2');
+    expect(md).toContain('- Dataset kind: fields');
+    expect(md).not.toContain('<img src=x>');
+    expect(md).toContain('\\<img src\\=x\\>'.replace('\\=', '='));
+    expect(md).toContain('Title \\#\\# Inject');
+    expect(md).toContain('````text');
+    expect(md).toContain('- Value: null');
+    expect(md).toContain('1.250 TL');
+    expect(md).not.toContain('fop_fields_internal');
+
+    // Reject cross-kind export mismatches.
+    const mismatched = { ...record, datasetId: fieldsDataset.id };
+    expect(() => formatExportJson(fieldsDataset, [mismatched], 'dataset')).toThrow(
+      'dataset-record-kind-mismatch',
     );
   });
 });

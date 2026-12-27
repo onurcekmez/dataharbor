@@ -1,4 +1,14 @@
 import { z } from 'zod';
+import {
+  MAX_FIELDS,
+  MAX_FIELD_NAME_CHARS,
+  MAX_FIELD_VALUE_CHARS,
+  MAX_TOTAL_EXTRACTED_CHARS,
+  type FieldDataType,
+  type FieldExtractionType,
+  type FieldValueStatus,
+  type NumberLocale,
+} from '../extraction/fieldExtraction';
 
 export const CaptureModeSchema = z.enum(['page', 'selection']);
 export type CaptureMode = z.infer<typeof CaptureModeSchema>;
@@ -10,6 +20,9 @@ export const CaptureStrategySchema = z.enum([
   'selection',
 ]);
 export type CaptureStrategy = z.infer<typeof CaptureStrategySchema>;
+
+const EXPLICIT_HTTP_URL_PATTERN = /^https?:\/\//i;
+const ANY_SCHEME_PATTERN = /^[a-z][a-z0-9+.-]*:/i;
 
 export function sanitizePageUrl(rawUrl: string): string | null {
   try {
@@ -27,14 +40,51 @@ export function sanitizePageUrl(rawUrl: string): string | null {
   }
 }
 
-export const STORAGE_SCHEMA_VERSION = 1;
+function hasUnsafeUrlScheme(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!ANY_SCHEME_PATTERN.test(trimmed)) {
+    return false;
+  }
+  return !EXPLICIT_HTTP_URL_PATTERN.test(trimmed);
+}
+
+/** IndexedDB migration version (independent from export format versions). */
+export const STORAGE_SCHEMA_VERSION = 2;
+/** Independent export contract versions so DB migrations never bump exports silently. */
+export const TEXT_EXPORT_SCHEMA_VERSION = 1;
+export const FIELDS_EXPORT_SCHEMA_VERSION = 2;
 export const MAX_DATASET_NAME_CHARS = 120;
 export const MAX_STORED_TEXT_CHARS = 100_000;
 
-export const DatasetKindSchema = z.enum(['text']);
+export const DatasetKindSchema = z.enum(['text', 'fields']);
 export type DatasetKind = z.infer<typeof DatasetKindSchema>;
 
+export const RecordKindSchema = z.enum(['text', 'fields']);
+export type RecordKind = z.infer<typeof RecordKindSchema>;
+
+const StoredExtractionTypeSchema = z.enum([
+  'visible-text',
+  'link-url',
+  'image-url',
+]) satisfies z.ZodType<FieldExtractionType>;
+const StoredDataTypeSchema = z.enum(['text', 'number', 'url']) satisfies z.ZodType<FieldDataType>;
+const StoredNumberLocaleSchema = z.enum(['en', 'tr']) satisfies z.ZodType<NumberLocale>;
+const StoredFieldStatusSchema = z.enum([
+  'ok',
+  'missing',
+  'ambiguous',
+  'invalid-number',
+  'invalid-url',
+  'invalid-selector',
+  'excluded-target',
+  'limit-exceeded',
+]) satisfies z.ZodType<FieldValueStatus>;
+
 export function normalizeDatasetName(raw: string): string {
+  return raw.normalize('NFC').replace(/\s+/g, ' ').trim();
+}
+
+export function normalizeStoredFieldName(raw: string): string {
   return raw.normalize('NFC').replace(/\s+/g, ' ').trim();
 }
 
@@ -49,16 +99,109 @@ export const DatasetNameSchema = z
     message: 'invalid-dataset-name',
   });
 
-export const DatasetSchema = z.object({
+export const FieldColumnSchema = z.object({
+  id: z.string().min(1).max(128),
+  name: z
+    .string()
+    .transform(normalizeStoredFieldName)
+    .refine((val) => val.length >= 1 && val.length <= MAX_FIELD_NAME_CHARS, {
+      message: 'invalid-field-name',
+    }),
+  extractionType: StoredExtractionTypeSchema,
+  dataType: StoredDataTypeSchema,
+  numberLocale: StoredNumberLocaleSchema.optional(),
+});
+export type FieldColumn = z.infer<typeof FieldColumnSchema>;
+
+export function normalizeFieldColumns(columns: FieldColumn[]): FieldColumn[] {
+  return columns.map((col) => ({
+    id: col.id,
+    name: normalizeStoredFieldName(col.name),
+    extractionType: col.extractionType,
+    dataType: col.dataType,
+    ...(col.dataType === 'number' ? { numberLocale: col.numberLocale ?? 'en' } : {}),
+  }));
+}
+
+export function validateFieldColumnsUnique(columns: FieldColumn[]): string | null {
+  if (columns.length < 1 || columns.length > MAX_FIELDS) {
+    return 'invalid-column-count';
+  }
+  const seenIds = new Set<string>();
+  const seenNames = new Set<string>();
+  for (const col of columns) {
+    if (seenIds.has(col.id)) {
+      return 'duplicate-field-id';
+    }
+    seenIds.add(col.id);
+    const key = normalizeStoredFieldName(col.name).toLocaleLowerCase('en-US');
+    if (!key) {
+      return 'invalid-field-name';
+    }
+    if (seenNames.has(key)) {
+      return 'duplicate-field-name';
+    }
+    seenNames.add(key);
+  }
+  return null;
+}
+
+export function areFieldSchemasCompatible(
+  existing: ReadonlyArray<FieldColumn>,
+  incoming: ReadonlyArray<FieldColumn>,
+): boolean {
+  if (existing.length !== incoming.length) {
+    return false;
+  }
+  for (let i = 0; i < existing.length; i += 1) {
+    const a = existing[i]!;
+    const b = incoming[i]!;
+    if (
+      a.id !== b.id ||
+      normalizeStoredFieldName(a.name) !== normalizeStoredFieldName(b.name) ||
+      a.extractionType !== b.extractionType ||
+      a.dataType !== b.dataType
+    ) {
+      return false;
+    }
+    const locA = a.dataType === 'number' ? a.numberLocale ?? 'en' : undefined;
+    const locB = b.dataType === 'number' ? b.numberLocale ?? 'en' : undefined;
+    if (locA !== locB) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export const TextDatasetSchema = z.object({
   id: z.string().min(1),
-  schemaVersion: z.literal(STORAGE_SCHEMA_VERSION),
+  schemaVersion: z.union([z.literal(1), z.literal(2)]),
   name: z.string().min(1).max(MAX_DATASET_NAME_CHARS),
   normalizedKey: z.string().min(1),
-  kind: DatasetKindSchema,
+  kind: z.literal('text'),
   recordCount: z.number().int().nonnegative(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
 });
+export type TextDataset = z.infer<typeof TextDatasetSchema>;
+
+export const FieldsDatasetSchema = z.object({
+  id: z.string().min(1),
+  schemaVersion: z.literal(STORAGE_SCHEMA_VERSION),
+  name: z.string().min(1).max(MAX_DATASET_NAME_CHARS),
+  normalizedKey: z.string().min(1),
+  kind: z.literal('fields'),
+  columns: z.array(FieldColumnSchema).min(1).max(MAX_FIELDS),
+  recordCount: z.number().int().nonnegative(),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+export type FieldsDataset = z.infer<typeof FieldsDatasetSchema>;
+
+export const DatasetSchema = z.discriminatedUnion('kind', [
+  TextDatasetSchema,
+  FieldsDatasetSchema,
+]);
 export type Dataset = z.infer<typeof DatasetSchema>;
 
 export const RecordProvenanceSchema = z.object({
@@ -69,12 +212,13 @@ export const RecordProvenanceSchema = z.object({
 export type RecordProvenance = z.infer<typeof RecordProvenanceSchema>;
 
 /**
- * Stored records intentionally exclude `originalText`, raw `pageUrl`, query strings,
+ * Stored text records intentionally exclude `originalText`, raw `pageUrl`, query strings,
  * fragments, and transient browser context tokens.
  */
-export const StoredRecordSchema = z.object({
+export const StoredTextRecordSchema = z.object({
   id: z.string().min(1),
-  schemaVersion: z.literal(STORAGE_SCHEMA_VERSION),
+  schemaVersion: z.union([z.literal(1), z.literal(2)]),
+  recordKind: z.literal('text').default('text'),
   datasetId: z.string().min(1),
   runId: z.string().min(1),
   operationId: z.string().min(1),
@@ -87,16 +231,52 @@ export const StoredRecordSchema = z.object({
   warnings: z.array(z.string()),
   provenance: RecordProvenanceSchema,
 });
+export type StoredTextRecord = z.infer<typeof StoredTextRecordSchema>;
+
+export const StoredFieldValueSchema = z.object({
+  fieldId: z.string().min(1).max(128),
+  value: z.union([z.string(), z.number().finite(), z.null()]),
+  status: StoredFieldStatusSchema,
+  rawValue: z.string().max(MAX_FIELD_VALUE_CHARS).nullable(),
+  warnings: z.array(z.string()).max(20),
+});
+export type StoredFieldValue = z.infer<typeof StoredFieldValueSchema>;
+
+/**
+ * Stored structured records exclude CSS selectors, raw page URLs, browser context tokens,
+ * and ephemeral picker references.
+ */
+export const StoredFieldsRecordSchema = z.object({
+  id: z.string().min(1),
+  schemaVersion: z.literal(STORAGE_SCHEMA_VERSION),
+  recordKind: z.literal('fields'),
+  datasetId: z.string().min(1),
+  runId: z.string().min(1),
+  operationId: z.string().min(1),
+  payloadHash: z.string().min(1),
+  mode: z.literal('fields'),
+  title: z.string(),
+  values: z.array(StoredFieldValueSchema).min(1).max(MAX_FIELDS),
+  warnings: z.array(z.string()).max(20),
+  provenance: RecordProvenanceSchema,
+});
+export type StoredFieldsRecord = z.infer<typeof StoredFieldsRecordSchema>;
+
+export const StoredRecordSchema = z.discriminatedUnion('recordKind', [
+  StoredTextRecordSchema,
+  StoredFieldsRecordSchema,
+]);
 export type StoredRecord = z.infer<typeof StoredRecordSchema>;
 
 export const RunStatusSchema = z.enum(['completed']);
 export const RunSchema = z.object({
   id: z.string().min(1),
-  schemaVersion: z.literal(STORAGE_SCHEMA_VERSION),
+  schemaVersion: z.union([z.literal(1), z.literal(2)]),
+  recordKind: RecordKindSchema.default('text'),
   datasetId: z.string().min(1),
   operationId: z.string().min(1),
   payloadHash: z.string().min(1),
-  mode: CaptureModeSchema,
+  mode: z.enum(['page', 'selection', 'fields']),
   status: RunStatusSchema,
   recordCount: z.number().int().nonnegative(),
   createdAt: z.string().min(1),
@@ -132,19 +312,167 @@ export const SaveTextRecordInputSchema = z.object({
 });
 export type SaveTextRecordInput = z.infer<typeof SaveTextRecordInputSchema>;
 
-export const SaveTextRecordResultStatusSchema = z.enum([
+export const SaveFieldsRecordInputSchema = z
+  .object({
+    operationId: z.string().min(1).max(128),
+    target: SaveTargetSchema,
+    title: z.string().max(1000),
+    columns: z.array(FieldColumnSchema).min(1).max(MAX_FIELDS),
+    values: z.array(StoredFieldValueSchema).min(1).max(MAX_FIELDS),
+    warnings: z.array(z.string()).max(20),
+    sanitizedUrl: z.string().nullable(),
+    capturedAt: z.string().min(1),
+  })
+  .superRefine((data, ctx) => {
+    const colErr = validateFieldColumnsUnique(data.columns);
+    if (colErr) {
+      ctx.addIssue({ code: 'custom', message: colErr, path: ['columns'] });
+      return;
+    }
+    if (data.columns.length !== data.values.length) {
+      ctx.addIssue({ code: 'custom', message: 'column-value-length-mismatch', path: ['values'] });
+      return;
+    }
+
+    let totalChars = 0;
+    let meaningfulCount = 0;
+
+    for (let i = 0; i < data.columns.length; i += 1) {
+      const col = data.columns[i]!;
+      const val = data.values[i]!;
+      if (val.fieldId !== col.id) {
+        ctx.addIssue({ code: 'custom', message: 'field-id-mismatch', path: ['values', i, 'fieldId'] });
+        return;
+      }
+
+      const isUrlSource =
+        col.dataType === 'url' ||
+        col.extractionType === 'link-url' ||
+        col.extractionType === 'image-url';
+
+      if (val.rawValue !== null) {
+        if (val.rawValue.length > MAX_FIELD_VALUE_CHARS) {
+          ctx.addIssue({ code: 'custom', message: 'value-too-large', path: ['values', i, 'rawValue'] });
+          return;
+        }
+        if (isUrlSource) {
+          if (hasUnsafeUrlScheme(val.rawValue)) {
+            ctx.addIssue({ code: 'custom', message: 'unsafe-raw-url', path: ['values', i, 'rawValue'] });
+            return;
+          }
+          if (EXPLICIT_HTTP_URL_PATTERN.test(val.rawValue.trim())) {
+            const safeRaw = sanitizePageUrl(val.rawValue);
+            if (!safeRaw || safeRaw !== val.rawValue) {
+              ctx.addIssue({ code: 'custom', message: 'unsanitized-raw-url', path: ['values', i, 'rawValue'] });
+              return;
+            }
+          }
+        }
+        totalChars += val.rawValue.length;
+      }
+
+      if (val.status === 'ok') {
+        if (val.value === null) {
+          ctx.addIssue({ code: 'custom', message: 'ok-value-null', path: ['values', i, 'value'] });
+          return;
+        }
+        if (val.rawValue !== null) {
+          ctx.addIssue({ code: 'custom', message: 'ok-value-has-raw', path: ['values', i, 'rawValue'] });
+          return;
+        }
+        if (col.dataType === 'number') {
+          if (
+            typeof val.value !== 'number' ||
+            !Number.isFinite(val.value) ||
+            Math.abs(val.value) > Number.MAX_SAFE_INTEGER
+          ) {
+            ctx.addIssue({ code: 'custom', message: 'invalid-typed-number', path: ['values', i, 'value'] });
+            return;
+          }
+          totalChars += String(val.value).length;
+          meaningfulCount += 1;
+        } else if (isUrlSource) {
+          if (typeof val.value !== 'string') {
+            ctx.addIssue({ code: 'custom', message: 'invalid-typed-url', path: ['values', i, 'value'] });
+            return;
+          }
+          const safe = sanitizePageUrl(val.value);
+          if (!safe || safe !== val.value) {
+            ctx.addIssue({ code: 'custom', message: 'unsanitized-url-value', path: ['values', i, 'value'] });
+            return;
+          }
+          if (val.value.length > MAX_FIELD_VALUE_CHARS) {
+            ctx.addIssue({ code: 'custom', message: 'value-too-large', path: ['values', i, 'value'] });
+            return;
+          }
+          totalChars += val.value.length;
+          meaningfulCount += 1;
+        } else {
+          if (typeof val.value !== 'string') {
+            ctx.addIssue({ code: 'custom', message: 'invalid-typed-text', path: ['values', i, 'value'] });
+            return;
+          }
+          if (val.value.length > MAX_FIELD_VALUE_CHARS) {
+            ctx.addIssue({ code: 'custom', message: 'value-too-large', path: ['values', i, 'value'] });
+            return;
+          }
+          if (val.value.trim().length > 0) {
+            meaningfulCount += 1;
+          }
+          totalChars += val.value.length;
+        }
+      } else {
+        if (val.value !== null) {
+          ctx.addIssue({ code: 'custom', message: 'non-ok-value-must-be-null', path: ['values', i, 'value'] });
+          return;
+        }
+        if (val.status === 'invalid-number') {
+          if (col.dataType !== 'number') {
+            ctx.addIssue({ code: 'custom', message: 'status-type-mismatch', path: ['values', i, 'status'] });
+            return;
+          }
+          if (val.rawValue === null || val.rawValue.trim().length === 0) {
+            ctx.addIssue({ code: 'custom', message: 'missing-raw-value', path: ['values', i, 'rawValue'] });
+            return;
+          }
+        } else if (val.status === 'invalid-url') {
+          if (!isUrlSource) {
+            ctx.addIssue({ code: 'custom', message: 'status-type-mismatch', path: ['values', i, 'status'] });
+            return;
+          }
+        } else if (val.rawValue !== null) {
+          ctx.addIssue({ code: 'custom', message: 'unexpected-raw-value', path: ['values', i, 'rawValue'] });
+          return;
+        }
+      }
+    }
+
+    if (totalChars > MAX_TOTAL_EXTRACTED_CHARS) {
+      ctx.addIssue({ code: 'custom', message: 'total-size-limit-exceeded', path: ['values'] });
+      return;
+    }
+    if (meaningfulCount === 0) {
+      ctx.addIssue({ code: 'custom', message: 'empty-structured-record', path: ['values'] });
+    }
+  });
+export type SaveFieldsRecordInput = z.infer<typeof SaveFieldsRecordInputSchema>;
+
+export const SaveRecordResultStatusSchema = z.enum([
   'saved',
   'conflict',
   'name-conflict',
+  'schema-mismatch',
   'not-found',
   'validation-error',
   'storage-error',
 ]);
-export type SaveTextRecordResultStatus = z.infer<typeof SaveTextRecordResultStatusSchema>;
+export type SaveRecordResultStatus = z.infer<typeof SaveRecordResultStatusSchema>;
+export const SaveTextRecordResultStatusSchema = SaveRecordResultStatusSchema;
+export type SaveTextRecordResultStatus = SaveRecordResultStatus;
 
 export const SaveTextRecordResponseSchema = z.object({
   ok: z.boolean(),
-  status: SaveTextRecordResultStatusSchema,
+  status: SaveRecordResultStatusSchema,
   operationId: z.string().min(1),
   alreadySaved: z.boolean().optional(),
   dataset: DatasetSchema.optional(),
@@ -154,6 +482,9 @@ export const SaveTextRecordResponseSchema = z.object({
   message: z.string().optional(),
 });
 export type SaveTextRecordResponse = z.infer<typeof SaveTextRecordResponseSchema>;
+
+export const SaveFieldsRecordResponseSchema = SaveTextRecordResponseSchema;
+export type SaveFieldsRecordResponse = SaveTextRecordResponse;
 
 export const ListDatasetsResponseSchema = z.object({
   ok: z.boolean(),
@@ -178,9 +509,26 @@ export function sanitizeStoredProvenanceUrl(rawUrl: string | null): string | nul
   return sanitizePageUrl(rawUrl);
 }
 
+async function digestCanonical(canonical: string): Promise<string> {
+  if (globalThis.crypto?.subtle) {
+    const encoded = new TextEncoder().encode(canonical);
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', encoded);
+    return Array.from(new Uint8Array(digest))
+      .map((byte) => byte.toString(16).padStart(2, '0'))
+      .join('');
+  }
+
+  let hash = 2166136261;
+  for (let i = 0; i < canonical.length; i += 1) {
+    hash ^= canonical.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `fnv1a-${(hash >>> 0).toString(16)}`;
+}
+
 /**
- * Deterministic canonical payload fingerprint for idempotency conflict checks.
- * Uses SHA-256 when Web Crypto is available with a stable fallback hash.
+ * Deterministic canonical payload fingerprint for legacy and v2 text save idempotency.
+ * Shape is intentionally preserved so v1 records retried after v2 migration match identically.
  */
 export async function computeSavePayloadHash(input: SaveTextRecordInput): Promise<string> {
   const canonical = JSON.stringify({
@@ -197,19 +545,22 @@ export async function computeSavePayloadHash(input: SaveTextRecordInput): Promis
     sanitizedUrl: sanitizeStoredProvenanceUrl(input.sanitizedUrl),
     capturedAt: input.capturedAt,
   });
+  return digestCanonical(canonical);
+}
 
-  if (globalThis.crypto?.subtle) {
-    const encoded = new TextEncoder().encode(canonical);
-    const digest = await globalThis.crypto.subtle.digest('SHA-256', encoded);
-    return Array.from(new Uint8Array(digest))
-      .map((byte) => byte.toString(16).padStart(2, '0'))
-      .join('');
-  }
-
-  let hash = 2166136261;
-  for (let i = 0; i < canonical.length; i += 1) {
-    hash ^= canonical.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `fnv1a-${(hash >>> 0).toString(16)}`;
+export async function computeFieldsSavePayloadHash(input: SaveFieldsRecordInput): Promise<string> {
+  const canonical = JSON.stringify({
+    recordKind: 'fields',
+    target:
+      input.target.kind === 'existing'
+        ? { kind: 'existing', datasetId: input.target.datasetId }
+        : { kind: 'new', name: normalizeDatasetName(input.target.name) },
+    title: input.title,
+    columns: normalizeFieldColumns(input.columns),
+    values: input.values,
+    warnings: input.warnings,
+    sanitizedUrl: sanitizeStoredProvenanceUrl(input.sanitizedUrl),
+    capturedAt: input.capturedAt,
+  });
+  return digestCanonical(canonical);
 }

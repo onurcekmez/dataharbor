@@ -1,14 +1,21 @@
 import {
-  STORAGE_SCHEMA_VERSION,
+  FIELDS_EXPORT_SCHEMA_VERSION,
+  TEXT_EXPORT_SCHEMA_VERSION,
   sanitizeStoredProvenanceUrl,
   type Dataset,
+  type FieldColumn,
+  type FieldsDataset,
+  type StoredFieldValue,
+  type StoredFieldsRecord,
   type StoredRecord,
+  type StoredTextRecord,
+  type TextDataset,
 } from '../contracts/storage';
 
-export interface ExportedRecord {
+export interface ExportedTextRecord {
   id: string;
-  mode: StoredRecord['mode'];
-  strategy: StoredRecord['strategy'];
+  mode: StoredTextRecord['mode'];
+  strategy: StoredTextRecord['strategy'];
   title: string;
   text: string;
   isEdited: boolean;
@@ -20,28 +27,65 @@ export interface ExportedRecord {
   };
 }
 
-export interface DatasetJsonExport {
-  schemaVersion: typeof STORAGE_SCHEMA_VERSION;
+export interface ExportedFieldsRecord {
+  id: string;
+  mode: 'fields';
+  title: string;
+  values: StoredFieldValue[];
+  warnings: string[];
+  provenance: {
+    sanitizedUrl: string | null;
+    capturedAt: string;
+    savedAt: string;
+  };
+}
+
+export interface TextDatasetJsonExport {
+  schemaVersion: typeof TEXT_EXPORT_SCHEMA_VERSION;
   exportedAt: string;
   scope: 'dataset' | 'record';
   dataset: {
     id: string;
     name: string;
-    kind: Dataset['kind'];
+    kind: 'text';
     recordCount: number;
     createdAt: string;
     updatedAt: string;
   };
-  records: ExportedRecord[];
+  records: ExportedTextRecord[];
 }
 
+export interface FieldsDatasetJsonExport {
+  schemaVersion: typeof FIELDS_EXPORT_SCHEMA_VERSION;
+  exportedAt: string;
+  scope: 'dataset' | 'record';
+  dataset: {
+    id: string;
+    name: string;
+    kind: 'fields';
+    columns: FieldColumn[];
+    recordCount: number;
+    createdAt: string;
+    updatedAt: string;
+  };
+  records: ExportedFieldsRecord[];
+}
+
+export type DatasetJsonExport = TextDatasetJsonExport | FieldsDatasetJsonExport;
+
 function assertRecordsBelongToDataset(dataset: Dataset, records: StoredRecord[]): void {
-  if (records.some((record) => record.datasetId !== dataset.id)) {
-    throw new Error('dataset-record-mismatch');
+  for (const record of records) {
+    if (record.datasetId !== dataset.id) {
+      throw new Error('dataset-record-mismatch');
+    }
+    const recordKind = record.recordKind ?? 'text';
+    if (recordKind !== dataset.kind) {
+      throw new Error('dataset-record-kind-mismatch');
+    }
   }
 }
 
-function toExportedRecord(record: StoredRecord): ExportedRecord {
+function toExportedTextRecord(record: StoredTextRecord): ExportedTextRecord {
   // Intentionally omit internal operationId, payloadHash, and runId from user exports.
   return {
     id: record.id,
@@ -59,6 +103,28 @@ function toExportedRecord(record: StoredRecord): ExportedRecord {
   };
 }
 
+function toExportedFieldsRecord(record: StoredFieldsRecord): ExportedFieldsRecord {
+  // Intentionally omit internal operationId, payloadHash, runId, selectors, and ephemeral refs.
+  return {
+    id: record.id,
+    mode: 'fields',
+    title: record.title,
+    values: record.values.map((v) => ({
+      fieldId: v.fieldId,
+      value: v.value,
+      status: v.status,
+      rawValue: v.rawValue,
+      warnings: [...v.warnings],
+    })),
+    warnings: [...record.warnings],
+    provenance: {
+      sanitizedUrl: sanitizeStoredProvenanceUrl(record.provenance.sanitizedUrl),
+      capturedAt: record.provenance.capturedAt,
+      savedAt: record.provenance.savedAt,
+    },
+  };
+}
+
 export function buildExportBundle(
   dataset: Dataset,
   records: StoredRecord[],
@@ -66,19 +132,41 @@ export function buildExportBundle(
   exportedAt = new Date().toISOString(),
 ): DatasetJsonExport {
   assertRecordsBelongToDataset(dataset, records);
+
+  if (dataset.kind === 'fields') {
+    const fieldsDataset: FieldsDataset = dataset;
+    return {
+      schemaVersion: FIELDS_EXPORT_SCHEMA_VERSION,
+      exportedAt,
+      scope,
+      dataset: {
+        id: fieldsDataset.id,
+        name: fieldsDataset.name,
+        kind: 'fields',
+        columns: fieldsDataset.columns.map((c) => ({ ...c })),
+        recordCount: records.length,
+        createdAt: fieldsDataset.createdAt,
+        updatedAt: fieldsDataset.updatedAt,
+      },
+      records: (records as StoredFieldsRecord[]).map(toExportedFieldsRecord),
+    };
+  }
+
+  const textDataset: TextDataset = dataset;
+  // Preserve legacy text JSON export schemaVersion (1) and shape unchanged.
   return {
-    schemaVersion: STORAGE_SCHEMA_VERSION,
+    schemaVersion: TEXT_EXPORT_SCHEMA_VERSION,
     exportedAt,
     scope,
     dataset: {
-      id: dataset.id,
-      name: dataset.name,
-      kind: dataset.kind,
+      id: textDataset.id,
+      name: textDataset.name,
+      kind: 'text',
       recordCount: records.length,
-      createdAt: dataset.createdAt,
-      updatedAt: dataset.updatedAt,
+      createdAt: textDataset.createdAt,
+      updatedAt: textDataset.updatedAt,
     },
-    records: records.map(toExportedRecord),
+    records: (records as StoredTextRecord[]).map(toExportedTextRecord),
   };
 }
 
@@ -124,16 +212,71 @@ export function formatExportMarkdown(
 ): string {
   assertRecordsBelongToDataset(dataset, records);
 
+  const schemaVersion =
+    dataset.kind === 'fields' ? FIELDS_EXPORT_SCHEMA_VERSION : TEXT_EXPORT_SCHEMA_VERSION;
   const lines: string[] = [];
   lines.push(`# ${escapeMarkdownMetadata(dataset.name)}`);
   lines.push('');
-  lines.push(`- Schema version: ${STORAGE_SCHEMA_VERSION}`);
+  lines.push(`- Dataset kind: ${dataset.kind}`);
+  lines.push(`- Schema version: ${schemaVersion}`);
   lines.push(`- Export scope: ${scope}`);
   lines.push(`- Record count: ${records.length}`);
   lines.push(`- Exported at: ${formatSafeTimestamp(exportedAt)}`);
 
-  for (const raw of records) {
-    const record = toExportedRecord(raw);
+  if (dataset.kind === 'fields') {
+    const colMap = new Map<string, FieldColumn>(dataset.columns.map((c) => [c.id, c]));
+    lines.push(`- Columns: ${dataset.columns.map((c) => escapeMarkdownMetadata(c.name)).join(', ')}`);
+
+    for (const raw of records as StoredFieldsRecord[]) {
+      const record = toExportedFieldsRecord(raw);
+      lines.push('');
+      lines.push('---');
+      lines.push('');
+      lines.push(`## ${escapeMarkdownMetadata(record.title || 'Untitled record')}`);
+      lines.push('');
+      if (record.provenance.sanitizedUrl) {
+        lines.push(`- Source: \`${record.provenance.sanitizedUrl.replace(/`/g, '')}\``);
+      }
+      lines.push(`- Mode: fields`);
+      lines.push(`- Captured at: ${formatSafeTimestamp(record.provenance.capturedAt)}`);
+      lines.push(`- Saved at: ${formatSafeTimestamp(record.provenance.savedAt)}`);
+      if (record.warnings.length > 0) {
+        lines.push(`- Record warnings: ${record.warnings.map(escapeMarkdownMetadata).join(', ')}`);
+      }
+
+      for (const entry of record.values) {
+        const col = colMap.get(entry.fieldId);
+        const colLabel = escapeMarkdownMetadata(col?.name ?? entry.fieldId);
+        const typeLabel = col?.dataType ?? 'text';
+        lines.push('');
+        lines.push(`### ${colLabel} (${typeLabel})`);
+        lines.push(`- Status: ${escapeMarkdownMetadata(entry.status)}`);
+        if (entry.warnings.length > 0) {
+          lines.push(`- Warnings: ${entry.warnings.map(escapeMarkdownMetadata).join(', ')}`);
+        }
+        if (entry.value === null) {
+          lines.push(`- Value: null`);
+        } else if (typeof entry.value === 'number') {
+          lines.push(`- Value: ${String(entry.value)}`);
+        } else {
+          // Fence captured string content as literal text so untrusted markup cannot alter Markdown structure.
+          lines.push('');
+          lines.push(fenceTextSafely(entry.value));
+        }
+        if (entry.rawValue !== null) {
+          lines.push('');
+          lines.push('Raw value:');
+          lines.push(fenceTextSafely(entry.rawValue));
+        }
+      }
+    }
+
+    lines.push('');
+    return lines.join('\n');
+  }
+
+  for (const raw of records as StoredTextRecord[]) {
+    const record = toExportedTextRecord(raw);
     lines.push('');
     lines.push('---');
     lines.push('');

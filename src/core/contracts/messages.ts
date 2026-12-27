@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   CaptureModeSchema,
   CaptureStrategySchema,
+  SaveFieldsRecordInputSchema,
   SaveTextRecordInputSchema,
   sanitizePageUrl,
   type CaptureMode,
@@ -74,6 +75,11 @@ export const SaveTextRecordRequestSchema = z.object({
   payload: SaveTextRecordInputSchema,
 });
 
+export const SaveFieldsRecordRequestSchema = z.object({
+  type: z.literal('SAVE_FIELDS_RECORD'),
+  payload: SaveFieldsRecordInputSchema,
+});
+
 export const ListDatasetsRequestSchema = z.object({
   type: z.literal('LIST_DATASETS'),
 });
@@ -136,6 +142,7 @@ export const RuntimeRequestSchema = z.discriminatedUnion('type', [
   GetContextRequestSchema,
   CaptureTextRequestSchema,
   SaveTextRecordRequestSchema,
+  SaveFieldsRecordRequestSchema,
   ListDatasetsRequestSchema,
   ListRecordsRequestSchema,
   StartSelectionRequestSchema,

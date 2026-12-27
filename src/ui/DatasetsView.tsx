@@ -3,6 +3,8 @@ import { useTranslation } from 'react-i18next';
 import {
   ListRecordsResponseSchema,
   type Dataset,
+  type FieldColumn,
+  type StoredFieldsRecord,
   type StoredRecord,
 } from '../core/contracts/storage';
 import {
@@ -45,7 +47,11 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
   const selectedDataset = datasets.find((ds) => ds.id === selectedDatasetId) ?? null;
   const scopedRecords =
     selectedDataset && !recordsLoading && !recordsError
-      ? records.filter((rec) => rec.datasetId === selectedDataset.id)
+      ? records.filter(
+          (rec) =>
+            rec.datasetId === selectedDataset.id &&
+            (rec.recordKind ?? 'text') === selectedDataset.kind,
+        )
       : [];
   const selectedRecord = scopedRecords.find((rec) => rec.id === selectedRecordId) ?? null;
 
@@ -137,6 +143,113 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
   const formatRecordCount = (count: number) =>
     count === 1 ? t('datasets.recordCountOne') : t('datasets.recordCount', { count });
 
+  const kindBadge = (kind: Dataset['kind']) => (
+    <span className={`dh-status ${kind === 'fields' ? 'dh-status-ready' : 'dh-status-neutral'}`}>
+      {kind === 'fields' ? t('datasets.kindFields') : t('datasets.kindText')}
+    </span>
+  );
+
+  const dataTypeLabel = (dataType: FieldColumn['dataType']): string => {
+    if (dataType === 'number') return t('fields.typeNumber');
+    if (dataType === 'url') return t('fields.typeUrl');
+    return t('fields.typeText');
+  };
+
+  const fieldStatusLabel = (status: StoredFieldsRecord['values'][number]['status']): string => {
+    if (status === 'ok') return t('fields.resultOk');
+    if (status === 'missing') return t('fields.resultMissing');
+    if (status === 'ambiguous') return t('fields.resultAmbiguous');
+    if (status === 'invalid-number') return t('fields.resultInvalidNumber');
+    if (status === 'invalid-url') return t('fields.resultInvalidUrl');
+    if (status === 'excluded-target') return t('fields.resultExcluded');
+    if (status === 'limit-exceeded') return t('fields.resultLimitExceeded');
+    return t('fields.matchInvalid');
+  };
+
+  const warningLabel = (warning: string): string => {
+    if (warning === 'fragile-selector') return t('fields.warningFragile');
+    if (warning === 'target-removed') return t('fields.warningTargetRemoved');
+    if (warning === 'target-hidden') return t('fields.warningTargetHidden');
+    if (warning === 'target-replaced') return t('fields.warningTargetReplaced');
+    if (warning === 'multiple-links-skipped') return t('fields.warningMultipleLinks');
+    if (warning === 'multiple-images-skipped') return t('fields.warningMultipleImages');
+    if (warning === 'unsafe-link-skipped') return t('fields.warningUnsafeLink');
+    if (warning === 'unsafe-image-skipped') return t('fields.warningUnsafeImage');
+    if (warning === 'missing-match') return t('fields.warningMissingMatch');
+    if (warning === 'missing-value') return t('fields.warningMissingValue');
+    if (warning === 'multiple-matches') return t('fields.warningMultipleMatches');
+    if (warning === 'invalid-number') return t('fields.warningInvalidNumber');
+    if (warning === 'number-precision-loss') return t('fields.warningNumberPrecision');
+    if (warning === 'invalid-url') return t('fields.warningInvalidUrl');
+    if (warning === 'excluded-target') return t('fields.warningExcludedTarget');
+    if (warning === 'value-too-large') return t('fields.warningValueTooLarge');
+    if (warning === 'total-size-limit-exceeded') return t('fields.warningTotalLimit');
+    if (
+      warning === 'invalid-selector-syntax' ||
+      warning === 'empty-selector' ||
+      warning === 'selector-too-long'
+    ) {
+      return t('fields.matchInvalid');
+    }
+    return warning;
+  };
+
+  const renderStructuredRecord = (record: StoredFieldsRecord, columns: FieldColumn[]) => {
+    const colMap = new Map(columns.map((c) => [c.id, c]));
+    return (
+      <ul className="dh-field-list">
+        {record.values.map((entry) => {
+          const col = colMap.get(entry.fieldId);
+          const label = col?.name ?? entry.fieldId;
+          const dataType = col?.dataType ?? 'text';
+          const isOk = entry.status === 'ok';
+          const isError =
+            entry.status === 'ambiguous' ||
+            entry.status === 'excluded-target' ||
+            entry.status === 'invalid-selector' ||
+            entry.status === 'limit-exceeded';
+          return (
+            <li key={entry.fieldId} className="dh-result-row">
+              <div className="dh-card-header">
+                <strong className="dh-list-item-title">{label}</strong>
+                <div className="dh-badge-group">
+                  <span className="dh-status dh-status-neutral">{dataTypeLabel(dataType)}</span>
+                  <span
+                    className={`dh-status ${
+                      isOk ? 'dh-status-ready' : isError ? 'dh-status-error' : 'dh-status-warning'
+                    }`}
+                  >
+                    {fieldStatusLabel(entry.status)}
+                  </span>
+                </div>
+              </div>
+              <div className="dh-result-value">
+                {entry.value === null ? (
+                  <span className="dh-null-value">null</span>
+                ) : typeof entry.value === 'number' ? (
+                  <code className="dh-code-block">{String(entry.value)}</code>
+                ) : dataType === 'url' ? (
+                  <code className="dh-code-block">{entry.value}</code>
+                ) : (
+                  <pre className="dh-pre dh-pre-compact">{entry.value}</pre>
+                )}
+              </div>
+              {entry.rawValue !== null && (
+                <dl className="dh-meta">
+                  <dt>{t('fields.rawValueLabel')}</dt>
+                  <dd className="dh-meta-plain">{entry.rawValue}</dd>
+                </dl>
+              )}
+              {entry.warnings.length > 0 && (
+                <p className="dh-text-muted">{entry.warnings.map(warningLabel).join(' · ')}</p>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    );
+  };
+
   if (!selectedDataset) {
     return (
       <section className="dh-card" aria-labelledby="dh-datasets-heading">
@@ -178,8 +291,16 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
                     setSelectedDatasetId(ds.id);
                   }}
                 >
-                  <span className="dh-list-item-title">{ds.name}</span>
-                  <span className="dh-list-item-meta">{formatRecordCount(ds.recordCount)}</span>
+                  <div className="dh-card-header">
+                    <span className="dh-list-item-title">{ds.name}</span>
+                    {kindBadge(ds.kind)}
+                  </div>
+                  <span className="dh-list-item-meta">
+                    {formatRecordCount(ds.recordCount)}
+                    {ds.kind === 'fields'
+                      ? ` · ${t('datasets.columnCount', { count: ds.columns.length })}`
+                      : ''}
+                  </span>
                 </button>
               </li>
             ))}
@@ -196,9 +317,12 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
   return (
     <section className="dh-card" aria-labelledby="dh-dataset-detail-heading">
       <div className="dh-card-header">
-        <h2 id="dh-dataset-detail-heading" className="dh-card-title">
-          {selectedDataset.name}
-        </h2>
+        <div className="dh-badge-group">
+          <h2 id="dh-dataset-detail-heading" className="dh-card-title">
+            {selectedDataset.name}
+          </h2>
+          {kindBadge(selectedDataset.kind)}
+        </div>
         <button
           type="button"
           className="dh-btn dh-btn-small"
@@ -219,6 +343,12 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
           {selectedRecord ? t('datasets.recordsHeading') : t('datasets.backToList')}
         </button>
       </div>
+
+      {selectedDataset.kind === 'fields' && !selectedRecord && (
+        <p className="dh-text-muted">
+          {t('datasets.columnsLabel')}: {selectedDataset.columns.map((c) => c.name).join(', ')}
+        </p>
+      )}
 
       <p className="dh-text-muted">
         {selectedRecord
@@ -314,8 +444,12 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
               >
                 <span className="dh-list-item-title">{rec.title || t('datasets.untitled')}</span>
                 <span className="dh-list-item-meta">
-                  {rec.provenance.sanitizedUrl ?? rec.strategy}
-                  {rec.isEdited ? ` · ${t('datasets.edited')}` : ''}
+                  {rec.recordKind === 'fields'
+                    ? `${rec.provenance.sanitizedUrl ?? 'fields'} · ${t('datasets.fieldsSummary', {
+                        ok: rec.values.filter((v) => v.status === 'ok').length,
+                        total: rec.values.length,
+                      })}`
+                    : `${rec.provenance.sanitizedUrl ?? rec.strategy}${rec.isEdited ? ` · ${t('datasets.edited')}` : ''}`}
                 </span>
               </button>
             </li>
@@ -335,7 +469,11 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
               </>
             )}
           </dl>
-          <pre className="dh-pre">{selectedRecord.text}</pre>
+          {selectedRecord.recordKind === 'fields' && selectedDataset.kind === 'fields' ? (
+            renderStructuredRecord(selectedRecord, selectedDataset.columns)
+          ) : selectedRecord.recordKind !== 'fields' ? (
+            <pre className="dh-pre">{selectedRecord.text}</pre>
+          ) : null}
         </>
       )}
     </section>

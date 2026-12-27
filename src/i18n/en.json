@@ -103,7 +103,26 @@
     "downloaded": "Download started.",
     "copyFailed": "Clipboard copy failed. Try downloading instead.",
     "downloadFailed": "Download failed.",
-    "loadError": "Could not load datasets."
+    "loadError": "Could not load datasets.",
+    "kindText": "Text",
+    "kindFields": "Fields",
+    "columnCount": "{{count}} columns",
+    "columnsLabel": "Columns",
+    "fieldsSummary": "{{ok}}/{{total}} extracted"
+  },
+  "fieldsSave": {
+    "heading": "Save structured record",
+    "summary": "1 record · {{total}} fields ({{ok}} extracted, {{issues}} missing/invalid)",
+    "incompatibleOption": "{{name}} ({{count}} · incompatible schema)",
+    "fieldsChangedBlocked": "Fields changed — extract preview again before saving.",
+    "noMeaningfulData": "Cannot save a record with no valid extracted values.",
+    "schemaIncompatible": "Selected dataset schema does not match these fields. Choose a compatible dataset or create a new one.",
+    "kindMismatch": "Cannot save structured fields into a text dataset.",
+    "partialConfirm": "I confirm saving this partial record including null or invalid field values.",
+    "staleConfirmSource": "Page changed — I confirm saving this snapshot from {{source}}.",
+    "staleConfirmUnknown": "Page changed — I confirm saving this snapshot from the previous page.",
+    "saveButton": "Save structured record",
+    "saveNewCopyButton": "Save as new record"
   },
   "fields": {
     "heading": "Structured fields",

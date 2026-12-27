@@ -1840,4 +1840,300 @@ describe('Quick Capture side panel UI', () => {
     expect(releasedCalls).toHaveLength(2);
     expect(releasedCalls[1]?.selectionRefId).toBe('ref_2');
   });
+
+  it('enforces fields-changed block (even when pageChanged), partial/stale confirmations, immutable retry, and cross-kind filtering', async () => {
+    let saveAttempt = 0;
+    const savedOps: string[] = [];
+
+    const existingTextDs = {
+      id: 'ds_text_only',
+      schemaVersion: 2,
+      name: 'Only Text Dataset',
+      normalizedKey: 'text:only text dataset',
+      kind: 'text',
+      recordCount: 1,
+      createdAt: '2026-12-27T10:00:00.000Z',
+      updatedAt: '2026-12-27T10:00:00.000Z',
+    };
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: {
+        type: string;
+        requestId?: string;
+        sessionGen?: number;
+        context?: unknown;
+        fields?: Array<{ id: string; name: string }>;
+        payload?: { operationId: string };
+      }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 19,
+            frameId: 0,
+            documentId: 'doc-19',
+            pageUrl: 'https://example.com/item?secret=1',
+            sanitizedUrl: 'https://example.com/item',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [existingTextDs] });
+        }
+        if (msg.type === 'START_SELECTION') {
+          return Promise.resolve({ ok: true, status: 'active' });
+        }
+        if (msg.type === 'EXTRACT_FIELDS') {
+          const fs = msg.fields ?? [];
+          return Promise.resolve({
+            ok: true,
+            status: 'extracted',
+            context: msg.context,
+            snapshot: {
+              pageTitle: 'Item Page',
+              sanitizedUrl: 'https://example.com/item',
+              totalChars: 12,
+              maxTotalChars: 100000,
+              maxFieldChars: 10000,
+              maxFields: 25,
+              warnings: [],
+              extractedAt: '2026-12-27T14:30:00.000Z',
+              fields: [
+                {
+                  fieldId: fs[0]!.id,
+                  name: fs[0]!.name,
+                  extractionType: 'visible-text',
+                  dataType: 'text',
+                  selector: '#title',
+                  status: 'ok',
+                  matchCount: 1,
+                  value: 'Desk Lamp',
+                  rawValue: null,
+                  warnings: [],
+                },
+                {
+                  fieldId: fs[1]!.id,
+                  name: fs[1]!.name,
+                  extractionType: 'visible-text',
+                  dataType: 'number',
+                  numberLocale: 'en',
+                  selector: '#price',
+                  status: 'missing',
+                  matchCount: 0,
+                  value: null,
+                  rawValue: null,
+                  warnings: ['missing-match'],
+                },
+              ],
+            },
+          });
+        }
+        if (msg.type === 'SAVE_FIELDS_RECORD') {
+          saveAttempt += 1;
+          savedOps.push(msg.payload!.operationId);
+          if (saveAttempt === 1) {
+            // Simulate lost/ambiguous response on first attempt.
+            return Promise.reject(new Error('port-closed'));
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 'saved',
+            operationId: msg.payload!.operationId,
+            alreadySaved: false,
+            dataset: {
+              id: 'ds_fields_saved',
+              schemaVersion: 2,
+              name: 'Products',
+              normalizedKey: 'fields:products',
+              kind: 'fields',
+              columns: [
+                { id: 'c1', name: 'Field 1', extractionType: 'visible-text', dataType: 'text' },
+                { id: 'c2', name: 'Field 2', extractionType: 'visible-text', dataType: 'text' },
+              ],
+              recordCount: 1,
+              createdAt: '2026-12-27T14:31:00.000Z',
+              updatedAt: '2026-12-27T14:31:00.000Z',
+            },
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('Fields').click();
+    });
+    act(() => {
+      getButton('Add field').click();
+    });
+
+    const pickField = async (idx: number, sel: string, refId: string) => {
+      const picks = Array.from(container.querySelectorAll('button')).filter(
+        (b) => b.textContent === 'Pick element',
+      );
+      await act(async () => {
+        picks[idx]!.click();
+      });
+      const starts = mockChrome.runtime.sendMessage.mock.calls.filter(
+        (call) => (call[0] as { type: string }).type === 'START_SELECTION',
+      );
+      const tok = (starts[starts.length - 1]?.[0] as { context: Record<string, unknown> }).context;
+      await act(async () => {
+        runtimeListeners.forEach((cb) =>
+          cb(
+            {
+              type: 'ELEMENT_SELECTED',
+              context: tok,
+              preview: {
+                selectionRefId: refId,
+                selector: sel,
+                strategy: 'id',
+                status: 'unique',
+                matchCount: 1,
+                matchesTarget: true,
+                tagName: 'div',
+                textPreview: 'X',
+                linkUrl: null,
+                imageUrl: null,
+                warnings: [],
+              },
+            },
+            // @ts-expect-error mock sender
+            { tab: { id: 19 }, frameId: 0, documentId: 'doc-19' },
+          ),
+        );
+      });
+    };
+
+    await pickField(0, '#title', 'ref_t');
+    await pickField(0, '#price', 'ref_p');
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    await flushPromises();
+
+    // Text dataset must NOT appear in Fields target dropdown.
+    expect(container.textContent).not.toContain('Only Text Dataset');
+
+    // Enter dataset name and verify partial confirmation is required.
+    const dsInput = container.querySelector('input[placeholder="e.g. Reading notes"]') as HTMLInputElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    act(() => {
+      setter?.call(dsInput, 'Products');
+      dsInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(getButton('Save structured record').disabled).toBe(true);
+
+    // Check partial confirmation -> save enabled.
+    const partialBox = Array.from(container.querySelectorAll('input[type="checkbox"]'))[0] as HTMLInputElement;
+    act(() => {
+      partialBox.click();
+    });
+    expect(getButton('Save structured record').disabled).toBe(false);
+
+    // First rename a field -> fieldsChanged blocks save!
+    const firstFieldName = container.querySelector('input[aria-label="Field name"]') as HTMLInputElement;
+    act(() => {
+      setter?.call(firstFieldName, 'Product Title');
+      firstFieldName.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('Fields changed — extract preview again before saving.');
+    expect(getButton('Save structured record').disabled).toBe(true);
+
+    // Tab switch (pageChanged) must NOT bypass fieldsChanged block!
+    act(() => {
+      activatedListeners.forEach((cb) => cb());
+    });
+    expect(getButton('Save structured record').disabled).toBe(true);
+
+    // Refresh back to same page, reselect both fields, re-extract, confirm partial, trigger ambiguous save -> Retry reuses same operationId!
+    await act(async () => {
+      getButton('Text').click();
+    });
+    await act(async () => {
+      getButton('Refresh context').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Fields').click();
+    });
+    const reselectButtons = Array.from(container.querySelectorAll('button')).filter(
+      (b) => b.textContent === 'Reselect element',
+    );
+    const reselectField = async (btnIdx: number, sel: string, refId: string) => {
+      await act(async () => {
+        reselectButtons[btnIdx]!.click();
+      });
+      const starts = mockChrome.runtime.sendMessage.mock.calls.filter(
+        (call) => (call[0] as { type: string }).type === 'START_SELECTION',
+      );
+      const tok = (starts[starts.length - 1]?.[0] as { context: Record<string, unknown> }).context;
+      await act(async () => {
+        runtimeListeners.forEach((cb) =>
+          cb(
+            {
+              type: 'ELEMENT_SELECTED',
+              context: tok,
+              preview: {
+                selectionRefId: refId,
+                selector: sel,
+                strategy: 'id',
+                status: 'unique',
+                matchCount: 1,
+                matchesTarget: true,
+                tagName: 'div',
+                textPreview: 'X',
+                linkUrl: null,
+                imageUrl: null,
+                warnings: [],
+              },
+            },
+            // @ts-expect-error mock sender
+            { tab: { id: 19 }, frameId: 0, documentId: 'doc-19' },
+          ),
+        );
+      });
+    };
+    await reselectField(0, '#title', 'ref_t2');
+    await reselectField(1, '#price', 'ref_p2');
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    await flushPromises();
+    const partialBox2 = Array.from(container.querySelectorAll('input[type="checkbox"]'))[0] as HTMLInputElement;
+    act(() => {
+      partialBox2.click();
+    });
+    // Now simulate pageChanged WITHOUT fieldsChanged: original source URL must be shown and confirmation required.
+    act(() => {
+      activatedListeners.forEach((cb) => cb());
+    });
+    expect(container.textContent).toContain('https://example.com/item');
+    expect(getButton('Save structured record').disabled).toBe(true);
+    const staleBoxes = Array.from(container.querySelectorAll('input[type="checkbox"]')) as HTMLInputElement[];
+    act(() => {
+      staleBoxes[staleBoxes.length - 1]!.click();
+    });
+    expect(getButton('Save structured record').disabled).toBe(false);
+
+    await act(async () => {
+      getButton('Save structured record').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Previous save result could not be confirmed');
+
+    await act(async () => {
+      getButton('Retry save').click();
+    });
+    await flushPromises();
+    expect(savedOps).toHaveLength(2);
+    expect(savedOps[0]).toBe(savedOps[1]);
+    expect(container.textContent).toContain('Saved to "Products" (1 record).');
+  });
 });

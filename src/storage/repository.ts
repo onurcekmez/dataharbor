@@ -1,15 +1,27 @@
 import {
   STORAGE_SCHEMA_VERSION,
+  SaveFieldsRecordInputSchema,
+  SaveFieldsRecordResponseSchema,
   SaveTextRecordInputSchema,
   SaveTextRecordResponseSchema,
+  areFieldSchemasCompatible,
   buildDatasetNormalizedKey,
+  computeFieldsSavePayloadHash,
   computeSavePayloadHash,
+  normalizeFieldColumns,
   sanitizeStoredProvenanceUrl,
   type Dataset,
+  type FieldsDataset,
+  type RecordKind,
   type Run,
+  type SaveFieldsRecordInput,
+  type SaveFieldsRecordResponse,
   type SaveTextRecordInput,
   type SaveTextRecordResponse,
+  type StoredFieldsRecord,
   type StoredRecord,
+  type StoredTextRecord,
+  type TextDataset,
 } from '../core/contracts/storage';
 import { type DataHarborDB, getSharedDb } from './db';
 
@@ -20,6 +32,20 @@ function generateId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function getRecordKind(record: StoredRecord | undefined): RecordKind | undefined {
+  if (!record) {
+    return undefined;
+  }
+  return record.recordKind ?? 'text';
+}
+
+function getRunKind(run: Run | undefined): RecordKind | undefined {
+  if (!run) {
+    return undefined;
+  }
+  return run.recordKind ?? (run.mode === 'fields' ? 'fields' : 'text');
+}
+
 export async function saveTextRecord(
   rawInput: unknown,
   db: DataHarborDB = getSharedDb(),
@@ -27,7 +53,9 @@ export async function saveTextRecord(
   const parsed = SaveTextRecordInputSchema.safeParse(rawInput);
   if (!parsed.success) {
     const fallbackOp =
-      rawInput && typeof rawInput === 'object' && typeof (rawInput as { operationId?: unknown }).operationId === 'string'
+      rawInput &&
+      typeof rawInput === 'object' &&
+      typeof (rawInput as { operationId?: unknown }).operationId === 'string'
         ? (rawInput as { operationId: string }).operationId
         : 'unknown';
     return SaveTextRecordResponseSchema.parse({
@@ -44,14 +72,15 @@ export async function saveTextRecord(
 
   try {
     return await db.transaction('rw', [db.datasets, db.runs, db.records], async () => {
-      // Idempotency check: same operationId with identical payload returns saved result;
-      // different payload is rejected as a conflict.
+      // Idempotency check: same operationId with identical payload & kind returns saved result;
+      // different payload or record kind returns conflict.
       const existingRecord = await db.records.where('operationId').equals(input.operationId).first();
       const existingRun = await db.runs.where('operationId').equals(input.operationId).first();
 
       if (existingRecord || existingRun) {
         const storedHash = existingRecord?.payloadHash ?? existingRun?.payloadHash;
-        if (storedHash !== payloadHash) {
+        const storedKind = getRecordKind(existingRecord) ?? getRunKind(existingRun);
+        if (storedKind !== 'text' || storedHash !== payloadHash) {
           return SaveTextRecordResponseSchema.parse({
             ok: false,
             status: 'conflict',
@@ -76,7 +105,7 @@ export async function saveTextRecord(
       }
 
       const now = new Date().toISOString();
-      let dataset: Dataset;
+      let dataset: TextDataset;
 
       if (input.target.kind === 'existing') {
         const found = await db.datasets.get(input.target.datasetId);
@@ -86,6 +115,14 @@ export async function saveTextRecord(
             status: 'not-found',
             operationId: input.operationId,
             message: 'dataset-not-found',
+          });
+        }
+        if (found.kind !== 'text') {
+          return SaveTextRecordResponseSchema.parse({
+            ok: false,
+            status: 'schema-mismatch',
+            operationId: input.operationId,
+            message: 'dataset-kind-mismatch',
           });
         }
         dataset = {
@@ -122,6 +159,7 @@ export async function saveTextRecord(
       const run: Run = {
         id: generateId('run'),
         schemaVersion: STORAGE_SCHEMA_VERSION,
+        recordKind: 'text',
         datasetId: dataset.id,
         operationId: input.operationId,
         payloadHash,
@@ -131,9 +169,10 @@ export async function saveTextRecord(
         createdAt: now,
       };
 
-      const record: StoredRecord = {
+      const record: StoredTextRecord = {
         id: generateId('rec'),
         schemaVersion: STORAGE_SCHEMA_VERSION,
+        recordKind: 'text',
         datasetId: dataset.id,
         runId: run.id,
         operationId: input.operationId,
@@ -166,7 +205,6 @@ export async function saveTextRecord(
     });
   } catch (error) {
     const err = error as { name?: string; message?: string };
-    // Map unique constraint races cleanly into deterministic conflict responses.
     if (err?.name === 'ConstraintError') {
       return SaveTextRecordResponseSchema.parse({
         ok: false,
@@ -176,6 +214,197 @@ export async function saveTextRecord(
       });
     }
     return SaveTextRecordResponseSchema.parse({
+      ok: false,
+      status: 'storage-error',
+      operationId: input.operationId,
+      message: err?.message ?? 'storage-failure',
+    });
+  }
+}
+
+export async function saveFieldsRecord(
+  rawInput: unknown,
+  db: DataHarborDB = getSharedDb(),
+): Promise<SaveFieldsRecordResponse> {
+  const parsed = SaveFieldsRecordInputSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    const fallbackOp =
+      rawInput &&
+      typeof rawInput === 'object' &&
+      typeof (rawInput as { operationId?: unknown }).operationId === 'string'
+        ? (rawInput as { operationId: string }).operationId
+        : 'unknown';
+    return SaveFieldsRecordResponseSchema.parse({
+      ok: false,
+      status: 'validation-error',
+      operationId: fallbackOp || 'unknown',
+      message: parsed.error.issues[0]?.message ?? 'invalid-input',
+    });
+  }
+
+  const normalizedColumns = normalizeFieldColumns(parsed.data.columns);
+  const input: SaveFieldsRecordInput = {
+    ...parsed.data,
+    columns: normalizedColumns,
+  };
+  const payloadHash = await computeFieldsSavePayloadHash(input);
+  const safeUrl = sanitizeStoredProvenanceUrl(input.sanitizedUrl);
+
+  try {
+    return await db.transaction('rw', [db.datasets, db.runs, db.records], async () => {
+      const existingRecord = await db.records.where('operationId').equals(input.operationId).first();
+      const existingRun = await db.runs.where('operationId').equals(input.operationId).first();
+
+      if (existingRecord || existingRun) {
+        const storedHash = existingRecord?.payloadHash ?? existingRun?.payloadHash;
+        const storedKind = getRecordKind(existingRecord) ?? getRunKind(existingRun);
+        if (storedKind !== 'fields' || storedHash !== payloadHash) {
+          return SaveFieldsRecordResponseSchema.parse({
+            ok: false,
+            status: 'conflict',
+            operationId: input.operationId,
+            message: 'operation-payload-mismatch',
+          });
+        }
+        const existingDataset = existingRecord
+          ? await db.datasets.get(existingRecord.datasetId)
+          : existingRun
+            ? await db.datasets.get(existingRun.datasetId)
+            : undefined;
+        return SaveFieldsRecordResponseSchema.parse({
+          ok: true,
+          status: 'saved',
+          operationId: input.operationId,
+          alreadySaved: true,
+          dataset: existingDataset,
+          record: existingRecord,
+          run: existingRun,
+        });
+      }
+
+      const now = new Date().toISOString();
+      let dataset: FieldsDataset;
+
+      if (input.target.kind === 'existing') {
+        const found = await db.datasets.get(input.target.datasetId);
+        if (!found) {
+          return SaveFieldsRecordResponseSchema.parse({
+            ok: false,
+            status: 'not-found',
+            operationId: input.operationId,
+            message: 'dataset-not-found',
+          });
+        }
+        if (found.kind !== 'fields') {
+          return SaveFieldsRecordResponseSchema.parse({
+            ok: false,
+            status: 'schema-mismatch',
+            operationId: input.operationId,
+            message: 'dataset-kind-mismatch',
+          });
+        }
+        if (!areFieldSchemasCompatible(found.columns, input.columns)) {
+          return SaveFieldsRecordResponseSchema.parse({
+            ok: false,
+            status: 'schema-mismatch',
+            operationId: input.operationId,
+            message: 'schema-incompatible',
+          });
+        }
+        dataset = {
+          ...found,
+          recordCount: found.recordCount + 1,
+          updatedAt: now,
+        };
+        await db.datasets.put(dataset);
+      } else {
+        const normalizedKey = buildDatasetNormalizedKey('fields', input.target.name);
+        const duplicate = await db.datasets.where('normalizedKey').equals(normalizedKey).first();
+        if (duplicate) {
+          return SaveFieldsRecordResponseSchema.parse({
+            ok: false,
+            status: 'name-conflict',
+            operationId: input.operationId,
+            existingDatasetId: duplicate.id,
+            message: 'dataset-name-exists',
+          });
+        }
+        dataset = {
+          id: generateId('ds'),
+          schemaVersion: STORAGE_SCHEMA_VERSION,
+          name: input.target.name,
+          normalizedKey,
+          kind: 'fields',
+          columns: input.columns,
+          recordCount: 1,
+          createdAt: now,
+          updatedAt: now,
+        };
+        await db.datasets.add(dataset);
+      }
+
+      const run: Run = {
+        id: generateId('run'),
+        schemaVersion: STORAGE_SCHEMA_VERSION,
+        recordKind: 'fields',
+        datasetId: dataset.id,
+        operationId: input.operationId,
+        payloadHash,
+        mode: 'fields',
+        status: 'completed',
+        recordCount: 1,
+        createdAt: now,
+      };
+
+      const record: StoredFieldsRecord = {
+        id: generateId('rec'),
+        schemaVersion: STORAGE_SCHEMA_VERSION,
+        recordKind: 'fields',
+        datasetId: dataset.id,
+        runId: run.id,
+        operationId: input.operationId,
+        payloadHash,
+        mode: 'fields',
+        title: input.title,
+        values: input.values.map((v) => ({
+          fieldId: v.fieldId,
+          value: v.value,
+          status: v.status,
+          rawValue: v.rawValue,
+          warnings: [...v.warnings],
+        })),
+        warnings: [...input.warnings],
+        provenance: {
+          sanitizedUrl: safeUrl,
+          capturedAt: input.capturedAt,
+          savedAt: now,
+        },
+      };
+
+      await db.runs.add(run);
+      await db.records.add(record);
+
+      return SaveFieldsRecordResponseSchema.parse({
+        ok: true,
+        status: 'saved',
+        operationId: input.operationId,
+        alreadySaved: false,
+        dataset,
+        record,
+        run,
+      });
+    });
+  } catch (error) {
+    const err = error as { name?: string; message?: string };
+    if (err?.name === 'ConstraintError') {
+      return SaveFieldsRecordResponseSchema.parse({
+        ok: false,
+        status: 'conflict',
+        operationId: input.operationId,
+        message: 'storage-constraint-conflict',
+      });
+    }
+    return SaveFieldsRecordResponseSchema.parse({
       ok: false,
       status: 'storage-error',
       operationId: input.operationId,

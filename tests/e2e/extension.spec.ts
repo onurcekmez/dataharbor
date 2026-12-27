@@ -219,6 +219,9 @@ test('IndexedDB records persist across panel reload and full Chromium context re
 
     const panel = await context.newPage();
     await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+    // Wait deterministically for the side panel React mount and initial port.onConnect
+    // orphan-cleanup handshake before issuing START_SELECTION.
+    await expect(panel.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
     const saveResult = await panel.evaluate(async () => {
       return chrome.runtime.sendMessage({
         type: 'SAVE_TEXT_RECORD',
@@ -363,6 +366,9 @@ test('background executes START_SELECTION and CANCEL_SELECTION through chrome.sc
 
     const panel = await context.newPage();
     await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+    // Wait deterministically for the side panel React mount and initial port.onConnect
+    // orphan-cleanup handshake before issuing START_SELECTION.
+    await expect(panel.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
 
     const tabId = await sw.evaluate(async (targetUrl: string) => {
       const tabs = await chrome.tabs.query({ url: targetUrl });
@@ -505,6 +511,9 @@ test('background EXTRACT_FIELDS runs content-fields.js in real Chromium DOM with
 
     const panel = await context.newPage();
     await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+    // Wait deterministically for the side panel React mount and initial port.onConnect
+    // orphan-cleanup handshake before issuing START_SELECTION.
+    await expect(panel.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
 
     const tabId = await sw.evaluate(async (targetUrl: string) => {
       const tabs = await chrome.tabs.query({ url: targetUrl });
@@ -667,8 +676,85 @@ test('background EXTRACT_FIELDS runs content-fields.js in real Chromium DOM with
       value: null,
       warnings: ['target-removed'],
     });
-  } finally {
+
+    // Save both a text record and a structured fields record via background IPC, close the
+    // entire Chromium context, reopen on the same profile, and confirm both persist in v2 DB.
+    const textSaveRes = await panel.evaluate(async () => {
+      return chrome.runtime.sendMessage({
+        type: 'SAVE_TEXT_RECORD',
+        payload: {
+          operationId: 'e2e-persist-text-1',
+          target: { kind: 'new', name: 'E2E Text Set' },
+          mode: 'page',
+          strategy: 'readability',
+          title: 'Text Item',
+          text: 'Persisted text body.',
+          isEdited: false,
+          warnings: [],
+          sanitizedUrl: 'https://example.com/text',
+          capturedAt: '2026-12-27T14:40:00.000Z',
+        },
+      });
+    });
+    expect(textSaveRes).toMatchObject({ ok: true, status: 'saved' });
+
+    const fieldsSaveRes = await panel.evaluate(async () => {
+      return chrome.runtime.sendMessage({
+        type: 'SAVE_FIELDS_RECORD',
+        payload: {
+          operationId: 'e2e-persist-fields-1',
+          target: { kind: 'new', name: 'E2E Fields Set' },
+          title: 'Product Item',
+          columns: [
+            { id: 'c_name', name: 'Name', extractionType: 'visible-text', dataType: 'text' },
+            { id: 'c_price', name: 'Price', extractionType: 'visible-text', dataType: 'number', numberLocale: 'en' },
+            { id: 'c_url', name: 'Link', extractionType: 'link-url', dataType: 'url' },
+          ],
+          values: [
+            { fieldId: 'c_name', value: 'Desk Lamp', status: 'ok', rawValue: null, warnings: [] },
+            { fieldId: 'c_price', value: 49.5, status: 'ok', rawValue: null, warnings: [] },
+            { fieldId: 'c_url', value: null, status: 'missing', rawValue: null, warnings: ['missing-match'] },
+          ],
+          warnings: [],
+          sanitizedUrl: 'https://example.com/lamp',
+          capturedAt: '2026-12-27T14:41:00.000Z',
+        },
+      });
+    });
+    expect(fieldsSaveRes).toMatchObject({ ok: true, status: 'saved' });
+
     await context.close();
+
+    // Reopen a brand-new Chromium context on the same persistent profile directory.
+    const restarted = await chromium.launchPersistentContext(userDataDir, {
+      channel: 'chromium',
+      headless: true,
+      args: [`--disable-extensions-except=${testExtDir}`, `--load-extension=${testExtDir}`],
+    });
+    try {
+      let [restartedSw] = restarted.serviceWorkers();
+      if (!restartedSw) {
+        restartedSw = await restarted.waitForEvent('serviceworker');
+      }
+      const restartedExtId = new URL(restartedSw.url()).host;
+      const reopenedPanel = await restarted.newPage();
+      await reopenedPanel.goto(`chrome-extension://${restartedExtId}/sidepanel.html`);
+      await reopenedPanel.getByRole('button', { name: 'Datasets' }).click();
+
+      await expect(reopenedPanel.getByText('E2E Text Set')).toBeVisible();
+      await expect(reopenedPanel.getByText('E2E Fields Set')).toBeVisible();
+      await reopenedPanel.getByText('E2E Fields Set').click();
+      await expect(reopenedPanel.getByText('Product Item')).toBeVisible();
+      await reopenedPanel.getByText('Product Item').click();
+      await expect(reopenedPanel.getByText('Desk Lamp')).toBeVisible();
+      await expect(reopenedPanel.getByText('49.5')).toBeVisible();
+      await expect(reopenedPanel.getByText('Missing (null)')).toBeVisible();
+      await expect(reopenedPanel.getByText('null', { exact: true })).toBeVisible();
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    await context.close().catch(() => undefined);
     await server.close();
     fs.rmSync(userDataDir, { recursive: true, force: true });
     fs.rmSync(testExtDir, { recursive: true, force: true });

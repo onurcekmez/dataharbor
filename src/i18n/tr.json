@@ -103,7 +103,26 @@
     "downloaded": "İndirme başlatıldı.",
     "copyFailed": "Panoya kopyalanamadı. İndirmeyi deneyin.",
     "downloadFailed": "İndirme başarısız oldu.",
-    "loadError": "Veri setleri yüklenemedi."
+    "loadError": "Veri setleri yüklenemedi.",
+    "kindText": "Metin",
+    "kindFields": "Alanlar",
+    "columnCount": "{{count}} kolon",
+    "columnsLabel": "Kolonlar",
+    "fieldsSummary": "{{ok}}/{{total}} çıkarıldı"
+  },
+  "fieldsSave": {
+    "heading": "Yapılandırılmış kaydı kaydet",
+    "summary": "1 kayıt · {{total}} alan ({{ok}} çıkarıldı, {{issues}} eksik/geçersiz)",
+    "incompatibleOption": "{{name}} ({{count}} · uyumsuz şema)",
+    "fieldsChangedBlocked": "Alanlar değişti — kaydetmeden önce önizlemeyi yeniden çıkarın.",
+    "noMeaningfulData": "Geçerli çıkarılmış değer içermeyen kayıt kaydedilemez.",
+    "schemaIncompatible": "Seçilen veri seti şeması bu alanlarla uyumlu değil. Uyumlu bir veri seti seçin veya yeni oluşturun.",
+    "kindMismatch": "Yapılandırılmış alanlar metin veri setine kaydedilemez.",
+    "partialConfirm": "Null veya geçersiz alan değerlerini içeren bu kısmi kaydı kaydetmeyi onaylıyorum.",
+    "staleConfirmSource": "Sayfa değişti — {{source}} kaynağından alınan bu görüntüyü kaydetmeyi onaylıyorum.",
+    "staleConfirmUnknown": "Sayfa değişti — önceki sayfadan alınan bu görüntüyü kaydetmeyi onaylıyorum.",
+    "saveButton": "Yapılandırılmış kaydı kaydet",
+    "saveNewCopyButton": "Yeni kayıt olarak kaydet"
   },
   "fields": {
     "heading": "Yapılandırılmış alanlar",

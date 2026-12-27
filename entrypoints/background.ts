@@ -16,6 +16,7 @@ import type { FieldExtractionRequestItem } from '../src/core/contracts/fields';
 import {
   ListDatasetsResponseSchema,
   ListRecordsResponseSchema,
+  SaveFieldsRecordResponseSchema,
   SaveTextRecordResponseSchema,
 } from '../src/core/contracts/storage';
 import {
@@ -25,7 +26,12 @@ import {
   type SelectionActionResponse,
   type SelectorValidationResponse,
 } from '../src/core/contracts/selection';
-import { listDatasets, listRecordsByDataset, saveTextRecord } from '../src/storage/repository';
+import {
+  listDatasets,
+  listRecordsByDataset,
+  saveFieldsRecord,
+  saveTextRecord,
+} from '../src/storage/repository';
 import { classifyTabUrl } from '../src/browser/permissions';
 import { OVERLAY_HOST_ID } from '../src/browser/probeOverlay';
 
@@ -1341,6 +1347,22 @@ export default defineBackground(() => {
         .catch((error) =>
           sendResponse(
             SaveTextRecordResponseSchema.parse({
+              ok: false,
+              status: 'storage-error',
+              operationId: request.payload.operationId,
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'SAVE_FIELDS_RECORD') {
+      saveFieldsRecord(request.payload)
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            SaveFieldsRecordResponseSchema.parse({
               ok: false,
               status: 'storage-error',
               operationId: request.payload.operationId,

@@ -10,8 +10,18 @@ import {
   type NumberLocale,
   type StructuredPreviewSnapshot,
 } from '../core/contracts/fields';
+import {
+  MAX_DATASET_NAME_CHARS,
+  areFieldSchemasCompatible,
+  normalizeDatasetName,
+  type FieldColumn,
+  type FieldsDataset,
+  type SaveFieldsRecordInput,
+} from '../core/contracts/storage';
 import type { PageContextToken } from '../core/contracts/messages';
 import type { SelectionPreview } from '../core/contracts/selection';
+
+export const NEW_FIELDS_DATASET_VALUE = '__new_fields__';
 
 export interface SelectedElementState {
   preview: SelectionPreview;
@@ -30,16 +40,32 @@ export interface FieldDraft {
   error: string | null;
 }
 
-export type PreviewStaleReason = 'page-changed' | 'fields-changed';
-
 export interface StructuredPreviewState {
   snapshot: StructuredPreviewSnapshot;
-  staleReason: PreviewStaleReason | null;
+  columns: FieldColumn[];
+  pageChanged: boolean;
+  fieldsChanged: boolean;
+  partialConfirmed: boolean;
+  staleConfirmed: boolean;
+  pendingSave: SaveFieldsRecordInput | null;
+  lastSavedSignature: string | null;
+}
+
+export interface FieldsSaveFeedback {
+  kind: 'success' | 'error';
+  message: string;
+  conflictDatasetId?: string;
 }
 
 interface FieldPickerViewProps {
   canInteract: boolean;
+  saveLocked: boolean;
   fields: FieldDraft[];
+  fieldsDatasets: FieldsDataset[];
+  selectedTarget: string;
+  newDatasetName: string;
+  savingFields: boolean;
+  saveFeedback: FieldsSaveFeedback | null;
   pickingFieldId: string | null;
   busy: boolean;
   extracting: boolean;
@@ -59,6 +85,12 @@ interface FieldPickerViewProps {
   onCancelSelection: () => void;
   onValidateSelector: (fieldId: string) => void;
   onExtractFields: () => void;
+  onSelectTarget: (target: string) => void;
+  onChangeNewDatasetName: (name: string) => void;
+  onTogglePartialConfirm: (checked: boolean) => void;
+  onToggleStaleConfirm: (checked: boolean) => void;
+  onSaveFields: () => void;
+  onUseConflictDataset: (datasetId: string) => void;
 }
 
 function getFieldNameIssue(fields: FieldDraft[], field: FieldDraft): 'empty' | 'duplicate' | null {
@@ -74,7 +106,13 @@ function getFieldNameIssue(fields: FieldDraft[], field: FieldDraft): 'empty' | '
 
 export function FieldPickerView({
   canInteract,
+  saveLocked,
   fields,
+  fieldsDatasets,
+  selectedTarget,
+  newDatasetName,
+  savingFields,
+  saveFeedback,
   pickingFieldId,
   busy,
   extracting,
@@ -91,9 +129,17 @@ export function FieldPickerView({
   onCancelSelection,
   onValidateSelector,
   onExtractFields,
+  onSelectTarget,
+  onChangeNewDatasetName,
+  onTogglePartialConfirm,
+  onToggleStaleConfirm,
+  onSaveFields,
+  onUseConflictDataset,
 }: FieldPickerViewProps) {
   const { t } = useTranslation();
   const isPicking = pickingFieldId !== null;
+  const fieldsSaveLocked = savingFields || Boolean(structuredPreview?.pendingSave);
+  const editLocked = extracting || saveLocked || fieldsSaveLocked;
   const hasNameIssues = fields.some((field) => getFieldNameIssue(fields, field) !== null);
   const hasUnselectedFields = fields.some((field) => !field.selection?.preview.selector);
   const hasStaleSelections = fields.some((field) => Boolean(field.selection?.isStale));
@@ -198,7 +244,7 @@ export function FieldPickerView({
           <button
             type="button"
             className="dh-btn"
-            disabled={atMaxFields || isPicking || extracting}
+            disabled={atMaxFields || isPicking || editLocked}
             onClick={onAddField}
           >
             {t('fields.addButton')}
@@ -210,7 +256,7 @@ export function FieldPickerView({
               !canInteract ||
               isPicking ||
               busy ||
-              extracting ||
+              editLocked ||
               fields.length === 0 ||
               hasNameIssues ||
               hasUnselectedFields ||
@@ -302,7 +348,7 @@ export function FieldPickerView({
                         aria-label={t('fields.nameLabel')}
                         aria-invalid={nameIssue !== null}
                         value={field.name}
-                        disabled={extracting}
+                        disabled={editLocked}
                         onChange={(event) => onRenameField(field.id, event.target.value)}
                       />
                     </label>
@@ -312,7 +358,7 @@ export function FieldPickerView({
                         className="dh-btn dh-btn-small"
                         aria-label={t('fields.moveUpAria', { name: field.name || t('fields.untitledField') })}
                         title={t('fields.moveUp')}
-                        disabled={index === 0 || extracting || isPicking}
+                        disabled={index === 0 || editLocked || isPicking}
                         onClick={() => onMoveField(field.id, 'up')}
                       >
                         ↑
@@ -322,7 +368,7 @@ export function FieldPickerView({
                         className="dh-btn dh-btn-small"
                         aria-label={t('fields.moveDownAria', { name: field.name || t('fields.untitledField') })}
                         title={t('fields.moveDown')}
-                        disabled={index === fields.length - 1 || extracting || isPicking}
+                        disabled={index === fields.length - 1 || editLocked || isPicking}
                         onClick={() => onMoveField(field.id, 'down')}
                       >
                         ↓
@@ -332,7 +378,7 @@ export function FieldPickerView({
                         className="dh-btn dh-btn-small"
                         aria-label={t('fields.removeAria', { name: field.name || t('fields.untitledField') })}
                         title={t('fields.removeButton')}
-                        disabled={extracting}
+                        disabled={editLocked}
                         onClick={() => onRemoveField(field.id)}
                       >
                         {t('fields.removeButton')}
@@ -357,7 +403,7 @@ export function FieldPickerView({
                       <select
                         className="dh-select"
                         value={field.extractionType}
-                        disabled={extracting}
+                        disabled={editLocked}
                         onChange={(event) =>
                           onUpdateFieldType(field.id, {
                             extractionType: event.target.value as FieldExtractionType,
@@ -374,7 +420,7 @@ export function FieldPickerView({
                       <select
                         className="dh-select"
                         value={field.dataType}
-                        disabled={extracting}
+                        disabled={editLocked}
                         onChange={(event) =>
                           onUpdateFieldType(field.id, {
                             dataType: event.target.value as FieldDataType,
@@ -394,7 +440,7 @@ export function FieldPickerView({
                       <select
                         className="dh-select"
                         value={field.numberLocale}
-                        disabled={extracting}
+                        disabled={editLocked}
                         onChange={(event) =>
                           onUpdateFieldType(field.id, {
                             numberLocale: event.target.value as NumberLocale,
@@ -475,7 +521,7 @@ export function FieldPickerView({
                       <button
                         type="button"
                         className="dh-btn dh-btn-small"
-                        disabled={!canInteract || busy || isPicking || extracting}
+                        disabled={!canInteract || busy || isPicking || editLocked}
                         onClick={() => onStartSelection(field.id)}
                       >
                         {sel ? t('fields.reselectButton') : t('fields.pickButton')}
@@ -490,7 +536,7 @@ export function FieldPickerView({
                           sel.isStale ||
                           busy ||
                           isPicking ||
-                          extracting ||
+                          editLocked ||
                           field.validating ||
                           !sel.preview.selector
                         }
@@ -528,12 +574,12 @@ export function FieldPickerView({
 
         {structuredPreview && (
           <>
-            {structuredPreview.staleReason === 'page-changed' && (
+            {structuredPreview.pageChanged && (
               <p className="dh-alert dh-alert-warning" role="status">
                 {t('context.stale')}
               </p>
             )}
-            {structuredPreview.staleReason === 'fields-changed' && (
+            {structuredPreview.fieldsChanged && (
               <p className="dh-alert dh-alert-warning" role="status">
                 {t('fields.previewOutdatedFields')}
               </p>
@@ -606,6 +652,188 @@ export function FieldPickerView({
           </>
         )}
       </section>
+
+      {structuredPreview && (() => {
+        const snapFields = structuredPreview.snapshot.fields;
+        const okCount = snapFields.filter((f) => f.status === 'ok').length;
+        const meaningfulCount = snapFields.filter(
+          (f) => f.status === 'ok' && f.value !== null && (typeof f.value !== 'string' || f.value.trim().length > 0),
+        ).length;
+        const issueCount = snapFields.length - okCount;
+        const isPartial = issueCount > 0;
+        const selectedDataset =
+          selectedTarget !== NEW_FIELDS_DATASET_VALUE
+            ? fieldsDatasets.find((ds) => ds.id === selectedTarget) ?? null
+            : null;
+        const isTargetIncompatible =
+          selectedDataset !== null &&
+          !areFieldSchemasCompatible(selectedDataset.columns, structuredPreview.columns);
+        const currentTargetKey =
+          selectedTarget === NEW_FIELDS_DATASET_VALUE
+            ? `new:fields:${normalizeDatasetName(newDatasetName).toLocaleLowerCase('en-US')}`
+            : `existing:${selectedTarget}`;
+        const sig = `${currentTargetKey}::${structuredPreview.snapshot.extractedAt}::${structuredPreview.snapshot.totalChars}`;
+        const alreadySaved =
+          structuredPreview.lastSavedSignature !== null &&
+          structuredPreview.lastSavedSignature === sig;
+        const hasPending = Boolean(structuredPreview.pendingSave);
+        const canSaveFields =
+          !savingFields &&
+          !busy &&
+          !extracting &&
+          !isPicking &&
+          !saveLocked &&
+          (hasPending ||
+            (!alreadySaved &&
+              !structuredPreview.fieldsChanged &&
+              meaningfulCount > 0 &&
+              !isTargetIncompatible &&
+              (!isPartial || structuredPreview.partialConfirmed) &&
+              (!structuredPreview.pageChanged || structuredPreview.staleConfirmed)));
+
+        return (
+          <section className="dh-card" aria-labelledby="dh-fields-save-heading">
+            <h2 id="dh-fields-save-heading" className="dh-card-title">
+              {t('fieldsSave.heading')}
+            </h2>
+            <p className="dh-text-muted">
+              {t('fieldsSave.summary', {
+                total: snapFields.length,
+                ok: okCount,
+                issues: issueCount,
+              })}
+            </p>
+
+            <label className="dh-field">
+              <span>{t('save.targetLabel')}</span>
+              <select
+                className="dh-select"
+                value={selectedTarget}
+                disabled={fieldsSaveLocked || saveLocked}
+                onChange={(event) => onSelectTarget(event.target.value)}
+              >
+                <option value={NEW_FIELDS_DATASET_VALUE}>{t('save.newOption')}</option>
+                {fieldsDatasets.map((ds) => {
+                  const compatible = areFieldSchemasCompatible(ds.columns, structuredPreview.columns);
+                  return (
+                    <option key={ds.id} value={ds.id}>
+                      {compatible
+                        ? `${ds.name} (${ds.recordCount})`
+                        : t('fieldsSave.incompatibleOption', {
+                            name: ds.name,
+                            count: ds.recordCount,
+                          })}
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
+
+            {selectedTarget === NEW_FIELDS_DATASET_VALUE && (
+              <label className="dh-field">
+                <span>{t('save.newNameLabel')}</span>
+                <input
+                  type="text"
+                  className="dh-input"
+                  maxLength={MAX_DATASET_NAME_CHARS}
+                  placeholder={t('save.newNamePlaceholder')}
+                  value={newDatasetName}
+                  disabled={fieldsSaveLocked || saveLocked}
+                  onChange={(event) => onChangeNewDatasetName(event.target.value)}
+                />
+              </label>
+            )}
+
+            {!hasPending && structuredPreview.fieldsChanged && (
+              <p className="dh-alert dh-alert-warning" role="status">
+                {t('fieldsSave.fieldsChangedBlocked')}
+              </p>
+            )}
+
+            {!hasPending && !structuredPreview.fieldsChanged && meaningfulCount === 0 && (
+              <p className="dh-alert dh-alert-error" role="alert">
+                {t('fieldsSave.noMeaningfulData')}
+              </p>
+            )}
+
+            {!hasPending && isTargetIncompatible && (
+              <p className="dh-alert dh-alert-error" role="alert">
+                {t('fieldsSave.schemaIncompatible')}
+              </p>
+            )}
+
+            {!hasPending && !structuredPreview.fieldsChanged && meaningfulCount > 0 && isPartial && (
+              <label className="dh-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={structuredPreview.partialConfirmed}
+                  disabled={savingFields}
+                  onChange={(event) => onTogglePartialConfirm(event.target.checked)}
+                />
+                <span>{t('fieldsSave.partialConfirm')}</span>
+              </label>
+            )}
+
+            {!hasPending &&
+              !structuredPreview.fieldsChanged &&
+              meaningfulCount > 0 &&
+              structuredPreview.pageChanged && (
+                <label className="dh-checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={structuredPreview.staleConfirmed}
+                    disabled={savingFields}
+                    onChange={(event) => onToggleStaleConfirm(event.target.checked)}
+                  />
+                  <span>
+                    {structuredPreview.snapshot.sanitizedUrl
+                      ? t('fieldsSave.staleConfirmSource', {
+                          source: structuredPreview.snapshot.sanitizedUrl,
+                        })
+                      : t('fieldsSave.staleConfirmUnknown')}
+                  </span>
+                </label>
+              )}
+
+            <div className="dh-actions">
+              <button
+                type="button"
+                className="dh-btn dh-btn-primary"
+                disabled={!canSaveFields}
+                onClick={onSaveFields}
+              >
+                {savingFields
+                  ? t('save.saving')
+                  : hasPending
+                    ? t('save.retryButton')
+                    : alreadySaved
+                      ? t('save.savedButton')
+                      : structuredPreview.lastSavedSignature
+                        ? t('fieldsSave.saveNewCopyButton')
+                        : t('fieldsSave.saveButton')}
+              </button>
+              {saveFeedback?.conflictDatasetId && (
+                <button
+                  type="button"
+                  className="dh-btn"
+                  onClick={() => onUseConflictDataset(saveFeedback.conflictDatasetId!)}
+                >
+                  {t('save.useExistingButton')}
+                </button>
+              )}
+            </div>
+
+            {saveFeedback && (
+              <p
+                className={`dh-alert ${saveFeedback.kind === 'error' ? 'dh-alert-error' : 'dh-alert-success'}`}
+                role={saveFeedback.kind === 'error' ? 'alert' : 'status'}
+              >
+                {saveFeedback.message}
+              </p>
+            )}
+          </section>
+        );
+      })()}
     </>
   );
 }

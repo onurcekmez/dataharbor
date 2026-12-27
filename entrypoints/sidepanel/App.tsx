@@ -28,17 +28,26 @@ import {
   ListDatasetsResponseSchema,
   MAX_DATASET_NAME_CHARS,
   MAX_STORED_TEXT_CHARS,
+  SaveFieldsRecordResponseSchema,
   SaveTextRecordResponseSchema,
+  areFieldSchemasCompatible,
   normalizeDatasetName,
+  normalizeFieldColumns,
   type Dataset,
+  type FieldColumn,
+  type FieldsDataset,
+  type SaveFieldsRecordInput,
   type SaveTextRecordInput,
+  type TextDataset,
 } from '../../src/core/contracts/storage';
 import { i18next, saveLocale } from '../../src/i18n';
 import { applyTheme, saveTheme, type ThemeMode } from '../../src/ui/theme';
 import { DatasetsView } from '../../src/ui/DatasetsView';
 import {
   FieldPickerView,
+  NEW_FIELDS_DATASET_VALUE,
   type FieldDraft,
+  type FieldsSaveFeedback,
   type StructuredPreviewState,
 } from '../../src/ui/FieldPickerView';
 
@@ -131,6 +140,11 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     conflictDatasetId?: string;
   } | null>(null);
 
+  const [selectedFieldsTarget, setSelectedFieldsTarget] = useState<string>(NEW_FIELDS_DATASET_VALUE);
+  const [newFieldsDatasetName, setNewFieldsDatasetName] = useState<string>('');
+  const [savingFields, setSavingFields] = useState(false);
+  const [fieldsSaveFeedback, setFieldsSaveFeedback] = useState<FieldsSaveFeedback | null>(null);
+
   const sessionGenRef = useRef(0);
   const activeOpIdRef = useRef<string | null>(null);
   const activeTabIdRef = useRef<number | null>(null);
@@ -142,6 +156,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const fieldEpochsRef = useRef<Record<string, number>>({});
   const fieldValidationOpIdsRef = useRef<Record<string, string>>({});
   const extractFieldsOpIdRef = useRef<string | null>(null);
+  const structuredPreviewEpochRef = useRef(0);
   const activeViewRef = useRef<{ tab: PanelTab; mode: ExtractMode }>({
     tab: 'extract',
     mode: 'text',
@@ -204,7 +219,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         selection: field.selection ? { ...field.selection, isStale: true } : null,
       })),
     );
-    setStructuredPreview((prev) => (prev ? { ...prev, staleReason: 'page-changed' } : null));
+    setStructuredPreview((prev) =>
+      prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+    );
 
     if (selectionToken && chrome.runtime?.sendMessage) {
       chrome.runtime
@@ -391,7 +408,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
               ),
             );
             setStructuredPreview((prev) =>
-              prev ? { ...prev, staleReason: prev.staleReason ?? 'fields-changed' } : null,
+              prev ? { ...prev, fieldsChanged: true, staleConfirmed: false } : null,
             );
 
             // Release superseded ephemeral ref strictly after the replacement selection succeeds.
@@ -725,6 +742,15 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         return;
       }
 
+      if (parsed.data.status === 'schema-mismatch') {
+        setPreview((prev) => (prev ? { ...prev, pendingSave: null } : null));
+        setSaveFeedback({
+          kind: 'error',
+          message: t('fieldsSave.kindMismatch'),
+        });
+        return;
+      }
+
       if (parsed.data.status === 'conflict') {
         setPreview((prev) => (prev ? { ...prev, pendingSave: null } : null));
         setSaveFeedback({ kind: 'error', message: t('save.errorConflict') });
@@ -753,8 +779,15 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     }
   };
 
+  const markFieldsPreviewChanged = () => {
+    setFieldsSaveFeedback(null);
+    setStructuredPreview((prev) =>
+      prev ? { ...prev, fieldsChanged: true, staleConfirmed: false } : null,
+    );
+  };
+
   const handleAddField = () => {
-    if (fields.length >= MAX_FIELDS) {
+    if (savingFields || structuredPreview?.pendingSave || fields.length >= MAX_FIELDS) {
       return;
     }
     setFields((prev) => {
@@ -781,25 +814,27 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         },
       ];
     });
-    setStructuredPreview((prev) =>
-      prev ? { ...prev, staleReason: prev.staleReason ?? 'fields-changed' } : null,
-    );
+    markFieldsPreviewChanged();
     setExtractFieldsError(null);
   };
 
   const handleRenameField = (fieldId: string, name: string) => {
+    if (savingFields || structuredPreview?.pendingSave) {
+      return;
+    }
     setFields((prev) =>
       prev.map((field) => (field.id === fieldId ? { ...field, name, error: null } : field)),
     );
-    setStructuredPreview((prev) =>
-      prev ? { ...prev, staleReason: prev.staleReason ?? 'fields-changed' } : null,
-    );
+    markFieldsPreviewChanged();
   };
 
   const handleUpdateFieldType = (
     fieldId: string,
     patch: Partial<Pick<FieldDraft, 'extractionType' | 'dataType' | 'numberLocale'>>,
   ) => {
+    if (savingFields || structuredPreview?.pendingSave) {
+      return;
+    }
     setFields((prev) =>
       prev.map((field) => {
         if (field.id !== fieldId) return field;
@@ -823,12 +858,13 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         };
       }),
     );
-    setStructuredPreview((prev) =>
-      prev ? { ...prev, staleReason: prev.staleReason ?? 'fields-changed' } : null,
-    );
+    markFieldsPreviewChanged();
   };
 
   const handleMoveField = (fieldId: string, direction: 'up' | 'down') => {
+    if (savingFields || structuredPreview?.pendingSave) {
+      return;
+    }
     setFields((prev) => {
       const idx = prev.findIndex((f) => f.id === fieldId);
       if (idx === -1) return prev;
@@ -840,12 +876,13 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       next[targetIdx] = temp;
       return next;
     });
-    setStructuredPreview((prev) =>
-      prev ? { ...prev, staleReason: prev.staleReason ?? 'fields-changed' } : null,
-    );
+    markFieldsPreviewChanged();
   };
 
   const handleRemoveField = (fieldId: string) => {
+    if (savingFields || structuredPreview?.pendingSave) {
+      return;
+    }
     const removedField = fieldsRef.current.find((f) => f.id === fieldId);
     const removedRefId = removedField?.selection?.preview.selectionRefId;
     const removedSourceContext = removedField?.selection?.sourceContext;
@@ -856,9 +893,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     delete fieldEpochsRef.current[fieldId];
     delete fieldValidationOpIdsRef.current[fieldId];
     setFields((prev) => prev.filter((f) => f.id !== fieldId));
-    setStructuredPreview((prev) =>
-      prev ? { ...prev, staleReason: prev.staleReason ?? 'fields-changed' } : null,
-    );
+    markFieldsPreviewChanged();
     releaseSelectionRef(removedRefId, removedSourceContext);
   };
 
@@ -1243,16 +1278,35 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           setExtractFieldsError(t('fields.errorExtractMismatch'));
           return;
         }
+        const columns: FieldColumn[] = normalizeFieldColumns(
+          requestedFields.map((f) => ({
+            id: f.id,
+            name: f.name,
+            extractionType: f.extractionType,
+            dataType: f.dataType,
+            ...(f.dataType === 'number' ? { numberLocale: f.numberLocale ?? 'en' } : {}),
+          })),
+        );
+        structuredPreviewEpochRef.current += 1;
+        setFieldsSaveFeedback(null);
         setStructuredPreview({
           snapshot: parsed.data.snapshot,
-          staleReason: null,
+          columns,
+          pageChanged: false,
+          fieldsChanged: false,
+          partialConfirmed: false,
+          staleConfirmed: false,
+          pendingSave: null,
+          lastSavedSignature: null,
         });
         return;
       }
 
       if (parsed.data.status === 'stale-context') {
         setIsContextStale(true);
-        setStructuredPreview((prev) => (prev ? { ...prev, staleReason: 'page-changed' } : null));
+        setStructuredPreview((prev) =>
+          prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+        );
         setExtractFieldsError(t('fields.errorStale'));
       } else if (parsed.data.status === 'permission-denied') {
         setContext((prev) => (prev ? { ...prev, status: 'permission-denied' } : prev));
@@ -1278,8 +1332,177 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     }
   };
 
+  const handleSaveFields = async () => {
+    if (!structuredPreview || savingFields || busy || loading || extractingFields || pickingFieldId !== null) {
+      return;
+    }
+
+    const snap = structuredPreview.snapshot;
+    const isPartial = snap.fields.some((f) => f.status !== 'ok');
+    const meaningfulCount = snap.fields.filter(
+      (f) => f.status === 'ok' && f.value !== null && (typeof f.value !== 'string' || f.value.trim().length > 0),
+    ).length;
+
+    // Allow retrying an already-started immutable pendingSave safely even if page later changed.
+    let payload: SaveFieldsRecordInput;
+    if (structuredPreview.pendingSave) {
+      payload = structuredPreview.pendingSave;
+    } else {
+      // Never save a fields-changed preview without re-extraction, even if pageChanged is also true.
+      if (structuredPreview.fieldsChanged) {
+        setFieldsSaveFeedback({ kind: 'error', message: t('fieldsSave.fieldsChangedBlocked') });
+        return;
+      }
+      if (meaningfulCount === 0) {
+        setFieldsSaveFeedback({ kind: 'error', message: t('fieldsSave.noMeaningfulData') });
+        return;
+      }
+      if (isPartial && !structuredPreview.partialConfirmed) {
+        return;
+      }
+      if (structuredPreview.pageChanged && !structuredPreview.staleConfirmed) {
+        return;
+      }
+
+      let target: SaveFieldsRecordInput['target'];
+      if (selectedFieldsTarget === NEW_FIELDS_DATASET_VALUE) {
+        const normalized = normalizeDatasetName(newFieldsDatasetName);
+        if (normalized.length < 1 || normalized.length > MAX_DATASET_NAME_CHARS) {
+          setFieldsSaveFeedback({ kind: 'error', message: t('save.errorInvalidName') });
+          return;
+        }
+        target = { kind: 'new', name: normalized };
+      } else {
+        const targetDs = datasets.find((ds) => ds.id === selectedFieldsTarget);
+        if (!targetDs || targetDs.kind !== 'fields') {
+          setFieldsSaveFeedback({ kind: 'error', message: t('fieldsSave.kindMismatch') });
+          return;
+        }
+        if (!areFieldSchemasCompatible(targetDs.columns, structuredPreview.columns)) {
+          setFieldsSaveFeedback({ kind: 'error', message: t('fieldsSave.schemaIncompatible') });
+          return;
+        }
+        target = { kind: 'existing', datasetId: targetDs.id };
+      }
+
+      payload = {
+        operationId: nextId('fop'),
+        target,
+        title: snap.pageTitle,
+        columns: structuredPreview.columns,
+        values: snap.fields.map((f) => ({
+          fieldId: f.fieldId,
+          value: f.value,
+          status: f.status,
+          rawValue: f.rawValue,
+          warnings: [...f.warnings],
+        })),
+        warnings: [...snap.warnings],
+        sanitizedUrl: snap.sanitizedUrl,
+        capturedAt: snap.extractedAt,
+      };
+    }
+
+    const epochAtStart = structuredPreviewEpochRef.current;
+    setSavingFields(true);
+    setFieldsSaveFeedback(null);
+    setStructuredPreview((prev) => (prev ? { ...prev, pendingSave: payload } : null));
+
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'SAVE_FIELDS_RECORD',
+        payload,
+      });
+
+      if (epochAtStart !== structuredPreviewEpochRef.current) {
+        return;
+      }
+
+      const parsed = SaveFieldsRecordResponseSchema.safeParse(raw);
+      if (!parsed.success || parsed.data.operationId !== payload.operationId) {
+        setFieldsSaveFeedback({ kind: 'error', message: t('save.ambiguousHint') });
+        return;
+      }
+
+      if (parsed.data.ok && parsed.data.status === 'saved' && parsed.data.dataset) {
+        const savedDataset = parsed.data.dataset;
+        const savedSig = `existing:${savedDataset.id}::${snap.extractedAt}::${snap.totalChars}`;
+        setSelectedFieldsTarget(savedDataset.id);
+        setNewFieldsDatasetName('');
+        setStructuredPreview((prev) =>
+          prev
+            ? {
+                ...prev,
+                pendingSave: null,
+                lastSavedSignature: savedSig,
+              }
+            : null,
+        );
+        setFieldsSaveFeedback({
+          kind: 'success',
+          message: parsed.data.alreadySaved
+            ? t('save.alreadySavedStatus', { name: savedDataset.name })
+            : savedDataset.recordCount === 1
+              ? t('save.savedStatusOne', { name: savedDataset.name })
+              : t('save.savedStatus', {
+                  name: savedDataset.name,
+                  count: savedDataset.recordCount,
+                }),
+        });
+        void refreshDatasets();
+        return;
+      }
+
+      if (parsed.data.status === 'name-conflict') {
+        setStructuredPreview((prev) => (prev ? { ...prev, pendingSave: null } : null));
+        setFieldsSaveFeedback({
+          kind: 'error',
+          message: t('save.errorNameConflict'),
+          conflictDatasetId: parsed.data.existingDatasetId,
+        });
+        return;
+      }
+
+      if (parsed.data.status === 'schema-mismatch') {
+        setStructuredPreview((prev) => (prev ? { ...prev, pendingSave: null } : null));
+        setFieldsSaveFeedback({
+          kind: 'error',
+          message:
+            parsed.data.message === 'dataset-kind-mismatch'
+              ? t('fieldsSave.kindMismatch')
+              : t('fieldsSave.schemaIncompatible'),
+        });
+        return;
+      }
+
+      if (parsed.data.status === 'conflict') {
+        setStructuredPreview((prev) => (prev ? { ...prev, pendingSave: null } : null));
+        setFieldsSaveFeedback({ kind: 'error', message: t('save.errorConflict') });
+        return;
+      }
+
+      if (parsed.data.status === 'validation-error') {
+        setStructuredPreview((prev) => (prev ? { ...prev, pendingSave: null } : null));
+        setFieldsSaveFeedback({
+          kind: 'error',
+          message: parsed.data.message || t('save.errorGeneric'),
+        });
+        return;
+      }
+
+      setFieldsSaveFeedback({ kind: 'error', message: t('save.ambiguousHint') });
+    } catch {
+      if (epochAtStart !== structuredPreviewEpochRef.current) {
+        return;
+      }
+      setFieldsSaveFeedback({ kind: 'error', message: t('save.ambiguousHint') });
+    } finally {
+      setSavingFields(false);
+    }
+  };
+
   const handleModeSwitch = (nextMode: ExtractMode) => {
-    if (nextMode === extractMode || saveLocked) {
+    if (nextMode === extractMode || saveLocked || fieldsSaveLocked) {
       return;
     }
     if (activeSelectionTokenRef.current) {
@@ -1340,8 +1563,17 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   };
 
   const saveLocked = saving || Boolean(preview?.pendingSave);
+  const fieldsSaveLocked = savingFields || Boolean(structuredPreview?.pendingSave);
+  const textDatasets = datasets.filter((ds): ds is TextDataset => ds.kind === 'text');
+  const fieldsDatasets = datasets.filter((ds): ds is FieldsDataset => ds.kind === 'fields');
   const canCapture =
-    !busy && !loading && !saveLocked && !extractingFields && !isContextStale && context?.status === 'ready';
+    !busy &&
+    !loading &&
+    !saveLocked &&
+    !fieldsSaveLocked &&
+    !extractingFields &&
+    !isContextStale &&
+    context?.status === 'ready';
   const canSave =
     preview !== null &&
     !busy &&
@@ -1430,7 +1662,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             type="button"
             className={`dh-mode-btn ${extractMode === 'text' ? 'dh-mode-btn-active' : ''}`}
             aria-pressed={extractMode === 'text'}
-            disabled={saveLocked}
+            disabled={saveLocked || fieldsSaveLocked}
             onClick={() => handleModeSwitch('text')}
           >
             {t('nav.modeText')}
@@ -1439,7 +1671,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             type="button"
             className={`dh-mode-btn ${extractMode === 'fields' ? 'dh-mode-btn-active' : ''}`}
             aria-pressed={extractMode === 'fields'}
-            disabled={saveLocked}
+            disabled={saveLocked || fieldsSaveLocked}
             onClick={() => handleModeSwitch('fields')}
           >
             {t('nav.modeFields')}
@@ -1463,8 +1695,14 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
 
         {extractMode === 'fields' && (
           <FieldPickerView
-            canInteract={!isContextStale && context?.status === 'ready' && !saveLocked}
+            canInteract={!isContextStale && context?.status === 'ready' && !saveLocked && !fieldsSaveLocked}
+            saveLocked={saveLocked}
             fields={fields}
+            fieldsDatasets={fieldsDatasets}
+            selectedTarget={selectedFieldsTarget}
+            newDatasetName={newFieldsDatasetName}
+            savingFields={savingFields}
+            saveFeedback={fieldsSaveFeedback}
             pickingFieldId={pickingFieldId}
             busy={pickerBusy || busy}
             extracting={extractingFields}
@@ -1481,6 +1719,28 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             onCancelSelection={() => void handleCancelSelection()}
             onValidateSelector={(fieldId) => void handleValidateSelector(fieldId)}
             onExtractFields={() => void handleExtractFields()}
+            onSelectTarget={(next) => {
+              setSelectedFieldsTarget(next);
+              setFieldsSaveFeedback(null);
+              setStructuredPreview((prev) => (prev ? { ...prev, staleConfirmed: false } : null));
+            }}
+            onChangeNewDatasetName={(next) => {
+              setNewFieldsDatasetName(next);
+              setFieldsSaveFeedback(null);
+              setStructuredPreview((prev) => (prev ? { ...prev, staleConfirmed: false } : null));
+            }}
+            onTogglePartialConfirm={(checked) =>
+              setStructuredPreview((prev) => (prev ? { ...prev, partialConfirmed: checked } : null))
+            }
+            onToggleStaleConfirm={(checked) =>
+              setStructuredPreview((prev) => (prev ? { ...prev, staleConfirmed: checked } : null))
+            }
+            onSaveFields={() => void handleSaveFields()}
+            onUseConflictDataset={(datasetId) => {
+              setSelectedFieldsTarget(datasetId);
+              setFieldsSaveFeedback(null);
+              setStructuredPreview((prev) => (prev ? { ...prev, pendingSave: null } : null));
+            }}
           />
         )}
 
@@ -1607,7 +1867,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
                 }}
               >
                 <option value={NEW_DATASET_VALUE}>{t('save.newOption')}</option>
-                {datasets.map((ds) => (
+                {textDatasets.map((ds) => (
                   <option key={ds.id} value={ds.id}>
                     {ds.name} ({ds.recordCount})
                   </option>
