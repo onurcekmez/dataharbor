@@ -8,7 +8,11 @@ export default defineUnlistedScript(() => {
   const scope = globalThis as Record<string, unknown>;
   if (!scope.__DATAHARBOR_FIELDS__) {
     scope.__DATAHARBOR_FIELDS__ = {
-      extract(fields: FieldExtractionRequestItem[], expectedUrl: string) {
+      extract(
+        fields: FieldExtractionRequestItem[],
+        expectedUrl: string,
+        requireElementIdentity = true,
+      ) {
         if (window.location.href !== expectedUrl) {
           return { ok: false, status: 'stale-context', message: 'url-changed' };
         }
@@ -16,7 +20,10 @@ export default defineUnlistedScript(() => {
           | { resolveRef?: (selectionRefId: string) => Element | null }
           | undefined;
         return extractAllFields(fields, document, window.location.href, document.title ?? '', {
-          resolveElementRef: (selectionRefId) => pickerApi?.resolveRef?.(selectionRefId) ?? null,
+          resolveElementRef: requireElementIdentity
+            ? (selectionRefId) => pickerApi?.resolveRef?.(selectionRefId) ?? null
+            : undefined,
+          requireElementIdentity,
         });
       },
     };

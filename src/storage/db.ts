@@ -5,13 +5,17 @@ import {
   type Run,
   type StoredRecord,
 } from '../core/contracts/storage';
+import type { Template } from '../core/contracts/templates';
 
+/** IndexedDB migration version — kept separate from persisted entity and export schema versions. */
+export const DB_SCHEMA_VERSION = 3;
 export const DEFAULT_DB_NAME = 'dataharbor';
 
 export class DataHarborDB extends Dexie {
   datasets!: EntityTable<Dataset, 'id'>;
   runs!: EntityTable<Run, 'id'>;
   records!: EntityTable<StoredRecord, 'id'>;
+  templates!: EntityTable<Template, 'id'>;
 
   constructor(name = DEFAULT_DB_NAME) {
     super(name);
@@ -56,6 +60,14 @@ export class DataHarborDB extends Dexie {
             }
           });
       });
+
+    // v3 adds the `templates` store without rewriting existing datasets, runs, or records.
+    this.version(DB_SCHEMA_VERSION).stores({
+      datasets: 'id, &normalizedKey, name, updatedAt',
+      runs: 'id, datasetId, &operationId, createdAt',
+      records: 'id, datasetId, runId, &operationId, [datasetId+savedAt]',
+      templates: 'id, &normalizedKey, siteRule.origin, name, updatedAt',
+    });
   }
 }
 

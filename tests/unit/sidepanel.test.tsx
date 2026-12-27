@@ -1274,6 +1274,7 @@ describe('Quick Capture side panel UI', () => {
             type: 'ELEMENT_SELECTED',
             context: tok1,
             preview: {
+              selectionRefId: 'ref_title',
               selector: '#title',
               strategy: 'id',
               status: 'unique',
@@ -1306,6 +1307,7 @@ describe('Quick Capture side panel UI', () => {
             type: 'ELEMENT_SELECTED',
             context: tok2,
             preview: {
+              selectionRefId: 'ref_price',
               selector: '#price',
               strategy: 'id',
               status: 'unique',
@@ -1570,6 +1572,7 @@ describe('Quick Capture side panel UI', () => {
             type: 'ELEMENT_SELECTED',
             context: activeToken,
             preview: {
+              selectionRefId: 'ref_el_mismatch',
               selector: '#el',
               strategy: 'id',
               status: 'unique',
@@ -2135,5 +2138,240 @@ describe('Quick Capture side panel UI', () => {
     expect(savedOps).toHaveLength(2);
     expect(savedOps[0]).toBe(savedOps[1]);
     expect(container.textContent).toContain('Saved to "Products" (1 record).');
+  });
+
+  it('suggests matching templates without auto-extraction, preserves manual draft, and locks snapshot provenance', async () => {
+    const tpl1 = {
+      id: 'tpl_1',
+      schemaVersion: 1,
+      revision: 1,
+      name: 'Jobs Template A',
+      normalizedKey: 'https://example.com|/jobs|jobs template a',
+      mode: 'fields',
+      siteRule: { origin: 'https://example.com', pathPrefix: '/jobs' },
+      fields: [
+        { id: 'f_title', name: 'Title', selector: 'h1', selectorStrategy: 'id', extractionType: 'visible-text', dataType: 'text', warnings: [] },
+      ],
+      createdAt: '2026-12-27T14:00:00.000Z',
+      updatedAt: '2026-12-27T14:00:00.000Z',
+    };
+    const tpl2 = {
+      ...tpl1,
+      id: 'tpl_2',
+      name: 'Jobs Template B',
+      normalizedKey: 'https://example.com|/jobs|jobs template b',
+    };
+    const templateExtractCalls: Array<{ templateId: string; templateRevision: number }> = [];
+    const captured: { payload: { template?: { templateId: string; templateName: string; templateRevision: number } } | null } = {
+      payload: null,
+    };
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; context?: unknown; templateId?: string; templateRevision?: number; payload?: { operationId: string; template?: { templateId: string; templateName: string; templateRevision: number } } }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 20,
+            frameId: 0,
+            documentId: 'doc-20',
+            pageUrl: 'https://example.com/jobs/42',
+            sanitizedUrl: 'https://example.com/jobs/42',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'LIST_TEMPLATES') {
+          return Promise.resolve({ ok: true, templates: [tpl1, tpl2] });
+        }
+        if (msg.type === 'EXTRACT_WITH_TEMPLATE') {
+          templateExtractCalls.push({
+            templateId: msg.templateId!,
+            templateRevision: msg.templateRevision!,
+          });
+          return Promise.resolve({
+            ok: true,
+            status: 'extracted',
+            context: msg.context,
+            snapshot: {
+              pageTitle: 'Job 42',
+              sanitizedUrl: 'https://example.com/jobs/42',
+              totalChars: 17,
+              maxTotalChars: 100000,
+              maxFieldChars: 10000,
+              maxFields: 25,
+              warnings: [],
+              extractedAt: '2026-12-27T15:00:00.000Z',
+              template: { templateId: 'tpl_1', templateRevision: 1, templateName: 'Jobs Template A' },
+              fields: [
+                { fieldId: 'f_title', name: 'Title', extractionType: 'visible-text', dataType: 'text', selector: 'h1', status: 'ok', matchCount: 1, value: 'Frontend Engineer', rawValue: null, warnings: [] },
+              ],
+            },
+          });
+        }
+        if (msg.type === 'SAVE_FIELDS_RECORD') {
+          captured.payload = msg.payload ?? null;
+          return Promise.resolve({
+            ok: true,
+            status: 'saved',
+            operationId: msg.payload!.operationId,
+            alreadySaved: false,
+            dataset: {
+              id: 'ds_tpl_saved',
+              schemaVersion: 2,
+              name: 'Saved',
+              normalizedKey: 'fields:saved',
+              kind: 'fields',
+              columns: [{ id: 'f_title', name: 'Title', extractionType: 'visible-text', dataType: 'text' }],
+              recordCount: 1,
+              createdAt: '2026-12-27T15:01:00.000Z',
+              updatedAt: '2026-12-27T15:01:00.000Z',
+            },
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('Fields').click();
+    });
+    // Suggestions shown without auto-extraction.
+    expect(container.textContent).toContain('Jobs Template A');
+    expect(templateExtractCalls).toHaveLength(0);
+
+    // Select template A and explicitly extract preview.
+    const selectBtns = Array.from(container.querySelectorAll('button')).filter(
+      (b) => b.textContent === 'Select',
+    );
+    act(() => {
+      selectBtns[0]!.click();
+    });
+    expect(templateExtractCalls).toHaveLength(0);
+
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    await flushPromises();
+    expect(templateExtractCalls).toEqual([{ templateId: 'tpl_1', templateRevision: 1 }]);
+    expect(container.textContent).toContain('Frontend Engineer');
+
+    // Selecting Template B afterwards must NOT mutate the extracted snapshot's provenance.
+    const selectB = Array.from(container.querySelectorAll('button')).filter(
+      (b) => b.textContent === 'Select',
+    )[0]!;
+    act(() => {
+      selectB.click();
+    });
+    const dsInput = container.querySelector('input[placeholder="e.g. Reading notes"]') as HTMLInputElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    act(() => {
+      setter?.call(dsInput, 'Saved');
+      dsInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      getButton('Save structured record').click();
+    });
+    await flushPromises();
+    expect(captured.payload?.template).toEqual({
+      templateId: 'tpl_1',
+      templateRevision: 1,
+      templateName: 'Jobs Template A',
+    });
+
+    // Returning to manual fields preserves manual draft.
+    act(() => {
+      getButton('Back to manual fields').click();
+    });
+    expect(container.querySelector('input[aria-label="Field name"]')).toBeTruthy();
+  });
+
+  it('rejects EXTRACT_WITH_TEMPLATE response when returned template identity or revision mismatches', async () => {
+    const tpl = {
+      id: 'tpl_expected',
+      schemaVersion: 1,
+      revision: 1,
+      name: 'Expected Template',
+      normalizedKey: 'https://example.com|/jobs|expected template',
+      mode: 'fields',
+      siteRule: { origin: 'https://example.com', pathPrefix: '/jobs' },
+      fields: [
+        { id: 'f_title', name: 'Title', selector: 'h1', selectorStrategy: 'id', extractionType: 'visible-text', dataType: 'text', warnings: [] },
+      ],
+      createdAt: '2026-12-27T14:00:00.000Z',
+      updatedAt: '2026-12-27T14:00:00.000Z',
+    };
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; context?: unknown }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 21,
+            frameId: 0,
+            documentId: 'doc-21',
+            pageUrl: 'https://example.com/jobs/99',
+            sanitizedUrl: 'https://example.com/jobs/99',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'LIST_TEMPLATES') {
+          return Promise.resolve({ ok: true, templates: [tpl] });
+        }
+        if (msg.type === 'EXTRACT_WITH_TEMPLATE') {
+          return Promise.resolve({
+            ok: true,
+            status: 'extracted',
+            context: msg.context,
+            snapshot: {
+              pageTitle: 'Job 99',
+              sanitizedUrl: 'https://example.com/jobs/99',
+              totalChars: 10,
+              maxTotalChars: 100000,
+              maxFieldChars: 10000,
+              maxFields: 25,
+              warnings: [],
+              extractedAt: '2026-12-27T15:10:00.000Z',
+              template: { templateId: 'tpl_expected', templateRevision: 2, templateName: 'Expected Template' },
+              fields: [
+                { fieldId: 'f_title', name: 'Title', extractionType: 'visible-text', dataType: 'text', selector: 'h1', status: 'ok', matchCount: 1, value: 'WRONG_REV_VALUE', rawValue: null, warnings: [] },
+              ],
+            },
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('Fields').click();
+    });
+    act(() => {
+      getButton('Select').click();
+    });
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Extraction response did not match the requested fields.');
+    expect(container.textContent).not.toContain('WRONG_REV_VALUE');
   });
 });

@@ -29,9 +29,19 @@ import {
 import {
   listDatasets,
   listRecordsByDataset,
+  listTemplates,
+  getTemplateById,
   saveFieldsRecord,
+  saveTemplate,
   saveTextRecord,
 } from '../src/storage/repository';
+import {
+  ListTemplatesResponseSchema,
+  SaveTemplateResponseSchema,
+  matchesSiteRule,
+  type TemplateProvenance,
+} from '../src/core/contracts/templates';
+import { isSuspiciousSelector } from '../src/core/extraction/selectorEngine';
 import { classifyTabUrl } from '../src/browser/permissions';
 import { OVERLAY_HOST_ID } from '../src/browser/probeOverlay';
 
@@ -717,7 +727,20 @@ async function runPickerOnTab(
 async function runFieldExtractionOnTab(
   fields: FieldExtractionRequestItem[],
   context: PageContextToken,
+  options?: { requireElementIdentity: boolean; templateProvenance?: TemplateProvenance },
 ): Promise<ExtractFieldsResponse> {
+  const requireIdentity = options?.requireElementIdentity ?? true;
+
+  // Manual picker extraction strictly requires ephemeral element identity for every field.
+  if (requireIdentity && fields.some((field) => !field.selectionRefId)) {
+    return ExtractFieldsResponseSchema.parse({
+      ok: false,
+      status: 'error',
+      context,
+      message: 'missing-element-identity',
+    });
+  }
+
   let tab: chrome.tabs.Tab;
   try {
     tab = await chrome.tabs.get(context.tabId);
@@ -766,11 +789,12 @@ async function runFieldExtractionOnTab(
   }
 
   // Strip optional `undefined` properties before passing args to chrome.scripting.executeScript.
+  // Never pass selectionRefId during reusable template extraction.
   const serializableFields = fields.map((field) => ({
     id: field.id,
     name: field.name,
     selector: field.selector,
-    selectionRefId: field.selectionRefId ?? null,
+    selectionRefId: requireIdentity ? (field.selectionRefId ?? null) : null,
     extractionType: field.extractionType,
     dataType: field.dataType,
     numberLocale: field.numberLocale ?? null,
@@ -816,12 +840,14 @@ async function runFieldExtractionOnTab(
           warnings: string[];
         }>,
         expectedUrl: string,
+        requireElementIdentityFlag: boolean,
       ) => {
         const api = (globalThis as Record<string, unknown>).__DATAHARBOR_FIELDS__ as
           | {
               extract: (
                 req: FieldExtractionRequestItem[],
                 url: string,
+                requireIdentity: boolean,
               ) => Record<string, unknown>;
             }
           | undefined;
@@ -832,15 +858,15 @@ async function runFieldExtractionOnTab(
           id: item.id,
           name: item.name,
           selector: item.selector,
-          selectionRefId: item.selectionRefId ?? undefined,
+          selectionRefId: requireElementIdentityFlag ? (item.selectionRefId ?? undefined) : undefined,
           extractionType: item.extractionType,
           dataType: item.dataType,
           numberLocale: item.numberLocale ?? undefined,
           warnings: item.warnings,
         }));
-        return api.extract(normalizedItems, expectedUrl);
+        return api.extract(normalizedItems, expectedUrl, requireElementIdentityFlag);
       },
-      args: [serializableFields, context.pageUrl],
+      args: [serializableFields, context.pageUrl, requireIdentity],
     });
 
     const rawResult = dispatch?.result as Record<string, unknown> | undefined;
@@ -911,6 +937,7 @@ async function runFieldExtractionOnTab(
         maxFields: rawResult.maxFields,
         warnings: rawResult.warnings,
         extractedAt: rawResult.extractedAt,
+        ...(options?.templateProvenance ? { template: { ...options.templateProvenance } } : {}),
       },
     });
   } catch (error) {
@@ -926,6 +953,94 @@ async function runFieldExtractionOnTab(
       message: msg,
     });
   }
+}
+
+async function runTemplateExtractionOnTab(
+  templateId: string,
+  templateRevision: number,
+  context: PageContextToken,
+): Promise<ExtractFieldsResponse> {
+  const template = await getTemplateById(templateId);
+  if (!template) {
+    return ExtractFieldsResponseSchema.parse({
+      ok: false,
+      status: 'template-not-found',
+      context,
+      message: 'template-not-found',
+    });
+  }
+  if (template.revision !== templateRevision) {
+    return ExtractFieldsResponseSchema.parse({
+      ok: false,
+      status: 'revision-mismatch',
+      context,
+      message: 'revision-mismatch',
+    });
+  }
+
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(context.tabId);
+  } catch {
+    return ExtractFieldsResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      context,
+      message: 'tab-changed',
+    });
+  }
+  if (!tab.active) {
+    return ExtractFieldsResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      context,
+      message: 'tab-not-active',
+    });
+  }
+  const check = classifyTabUrl(tab.url);
+  if (!check.supported) {
+    return ExtractFieldsResponseSchema.parse({
+      ok: false,
+      status: check.reason === 'permission-missing' ? 'permission-denied' : 'unsupported-page',
+      context,
+      message: check.reason,
+    });
+  }
+  if (!matchesSiteRule(template.siteRule, tab.url)) {
+    return ExtractFieldsResponseSchema.parse({
+      ok: false,
+      status: 'site-mismatch',
+      context,
+      message: 'site-mismatch',
+    });
+  }
+  if (template.fields.some((f) => isSuspiciousSelector(f.selector))) {
+    return ExtractFieldsResponseSchema.parse({
+      ok: false,
+      status: 'invalid-selector',
+      context,
+      message: 'suspicious-selector',
+    });
+  }
+
+  const requestFields: FieldExtractionRequestItem[] = template.fields.map((f) => ({
+    id: f.id,
+    name: f.name,
+    selector: f.selector,
+    extractionType: f.extractionType,
+    dataType: f.dataType,
+    numberLocale: f.dataType === 'number' ? f.numberLocale ?? 'en' : undefined,
+    warnings: [...f.warnings],
+  }));
+
+  return runFieldExtractionOnTab(requestFields, context, {
+    requireElementIdentity: false,
+    templateProvenance: {
+      templateId: template.id,
+      templateRevision: template.revision,
+      templateName: template.name,
+    },
+  });
 }
 
 async function releaseSelectionRefOnTab(
@@ -1494,7 +1609,59 @@ export default defineBackground(() => {
     }
 
     if (request.type === 'EXTRACT_FIELDS') {
-      runFieldExtractionOnTab(request.fields, request.context)
+      runFieldExtractionOnTab(request.fields, request.context, { requireElementIdentity: true })
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            ExtractFieldsResponseSchema.parse({
+              ok: false,
+              status: 'error',
+              context: request.context,
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'SAVE_TEMPLATE') {
+      saveTemplate(request.payload)
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            SaveTemplateResponseSchema.parse({
+              ok: false,
+              status: 'storage-error',
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'LIST_TEMPLATES') {
+      listTemplates()
+        .then((templates) =>
+          sendResponse(ListTemplatesResponseSchema.parse({ ok: true, templates })),
+        )
+        .catch((error) =>
+          sendResponse(
+            ListTemplatesResponseSchema.parse({
+              ok: false,
+              templates: [],
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'EXTRACT_WITH_TEMPLATE') {
+      runTemplateExtractionOnTab(
+        request.templateId,
+        request.templateRevision,
+        request.context,
+      )
         .then(sendResponse)
         .catch((error) =>
           sendResponse(

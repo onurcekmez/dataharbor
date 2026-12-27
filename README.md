@@ -2,7 +2,7 @@
 
 A free, open-source (MIT), local-first, visual no-code browser extension for extracting structured web data from user-authorized pages.
 
-> **Status:** Early development. Readable page text capture, selected text capture, editable preview, visual element picking with CSS selector generation/validation, structured field extraction with typed previews, local dataset persistence for both text and structured records, JSON/Markdown exports, and persistent light/dark themes are implemented. Reusable templates, list extraction, and advanced exports (CSV, XLSX, AI-ready Markdown) are not yet implemented. See [docs/PROJECT_STATE.md](docs/PROJECT_STATE.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status:** Early development. Readable page text capture, selected text capture, editable preview, visual element picking with CSS selector generation/validation, structured field extraction with typed previews, reusable field extraction templates (create, discover, run), local dataset persistence for text and structured records, JSON/Markdown exports, and persistent light/dark themes are implemented. Template editing/management, list extraction, and advanced exports (CSV, XLSX, AI-ready Markdown) are not yet implemented. See [docs/PROJECT_STATE.md](docs/PROJECT_STATE.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Current capabilities
 
@@ -13,20 +13,21 @@ A free, open-source (MIT), local-first, visual no-code browser extension for ext
 - **Quick Capture — Selected Text:** captures only the visible text inside the user's current selection and reports an explicit error when empty
 - Live DOM visibility and privacy filtering: excludes CSS-hidden elements (`display: none`, `visibility: hidden/collapse`, `content-visibility: hidden`, `opacity: 0`), non-summary descendants of closed `<details>`, form inputs/passwords, `contenteditable` fields, scripts, and styles
 - Editable plain-text preview with sanitized source URL, `Edited` indicator, reset-to-original control, `100,000`-character limit, and stale-context protection across tab switches and navigations
-- **Local dataset persistence (IndexedDB / Dexie):** versioned schema (`v2` with non-destructive `v1` upgrade) for `text` and `fields` datasets, runs, and records with atomic transactions, normalized unique dataset names, strict column-schema compatibility checks, cross-kind guards, idempotent `operationId` handling, and conflict detection (CSS selectors, raw URLs, query strings, fragments, ephemeral picker refs, and `originalText` are never persisted)
+- **Local dataset persistence (IndexedDB / Dexie):** versioned schema (`v3` with non-destructive `v1`/`v2` upgrades) for `text` and `fields` datasets, runs, records, and templates with atomic transactions, normalized unique dataset names, strict column-schema compatibility checks, cross-kind guards, idempotent `operationId` handling, and conflict detection (raw URLs, query strings, fragments, ephemeral picker refs, and `originalText` are never persisted)
 - **Reviewed text and structured record saving:** saves only approved snapshots with explicit partial-record and stale-source confirmations, `fields-changed` re-extraction enforcement, and safe immutable retry identity; switching between `Extract` and `Datasets` preserves unsaved previews
 - **Saved dataset inspection:** browse saved `Text` and `Fields` datasets and records independently of active-tab permissions, with readable typed label/value rows and localized EN/TR data-type, status, and warning labels
 - **JSON and Markdown exports:** copy or download dataset/record exports with explicit scope labels, independent export schema versions (text `v1`, structured `v2`), ordered column schemas, typed values/`null`/`rawValue`, safe Markdown metadata escaping, and dynamic text fencing (internal operation metadata is omitted)
 - **Visual element picker (`Extract` → `Fields`):** on-demand Shadow DOM highlight overlay with localized EN/TR banner, click/submit suppression, scroll/resize geometry updates, Escape/Cancel cleanup, bounded `SIDE_PANEL` lease cleanup across service worker idle termination, and single-session `chrome.storage.session` tracking
 - **CSS selector generation and validation:** zero-dependency deterministic selector engine with CSS escaping, dynamic-class and suspicious-value filtering, live uniqueness verification (no silent first-match), fragile-selector warnings, ephemeral target identity checks (`removed`/`hidden`/`replaced`) with explicit reference release on reselection/removal, and privacy-filtered element previews (sanitized HTTP/HTTPS URLs only; hidden and editable content excluded)
 - **Structured field extraction and typed previews (`Extract` → `Fields`):** multi-field editor supporting immutable field IDs, unique normalized names, reordering, removal, and extraction types (`visible-text`, `link-url`, `image-url`) with data types (`text`, `number` with strict EN/TR parsing and precision checks, explicit `http://`/`https://` `url`); enforces live element identity, per-field/total size limits including raw values, and distinct status badges (`Extracted`, `Missing (null)`, `Ambiguous`, `Invalid number`, `Invalid URL`, `Excluded`, `Limit exceeded`, `Fragile selector`)
+- **Reusable field templates:** save validated, non-suspicious field rule sets scoped to an exact HTTP/HTTPS origin and optional segment-boundary path prefix (`templates` store in IndexedDB `v3`); matching templates appear as suggestions only (no automatic extraction or extra host permissions), preserve manual drafts, run through a separate background-resolved extraction path with strict manual-vs-template trust separation, and record optional `template` provenance on compatible datasets and exports
 - Persistent **Light** and **Dark** themes using semantic design tokens (follows OS preference on first use)
 - Runtime **English** (default) and **Turkish** UI localization (`i18next` / `react-i18next`)
 - Automated checks via ESLint, TypeScript, Vitest (`jsdom` + `fake-indexeddb`), Playwright (isolated Chromium), and GitHub Actions CI
 
 ## Planned scope (not yet implemented)
 
-- Reusable templates and selector persistence across pages
+- Template editing, duplication, deletion, selector repair, and JSON import/export
 - Repeating list extraction
 - Dataset editing, deduplication, safe CSV, and AI-ready Markdown exports
 - Selected open tabs, run history, full-page dashboard, and XLSX evaluation

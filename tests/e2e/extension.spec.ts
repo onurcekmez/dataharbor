@@ -549,23 +549,98 @@ test('background EXTRACT_FIELDS runs content-fields.js in real Chromium DOM with
       });
     }, token);
 
-    expect(res.ok, JSON.stringify(res)).toBe(true);
-    expect(res.status).toBe('extracted');
-    expect(res.snapshot.fields[0].value).toBe(longText);
-    expect(res.snapshot.fields[0].value).not.toContain('SECRET_HIDDEN');
-    expect(res.snapshot.fields[1]).toMatchObject({ status: 'ok', value: 1250.75 });
-    expect(res.snapshot.fields[2]).toMatchObject({ status: 'ok', value: 1250.75 });
-    expect(res.snapshot.fields[3]).toMatchObject({ status: 'invalid-number', value: null, rawValue: '$99.00' });
-    expect(res.snapshot.fields[4]).toMatchObject({ status: 'ok', value: 'https://example.com/apply' });
-    expect(res.snapshot.fields[5]).toMatchObject({ status: 'ambiguous', matchCount: 2, value: null });
-    expect(res.snapshot.fields[6]).toMatchObject({ status: 'missing', value: null });
+    // Manual EXTRACT_FIELDS without selectionRefId MUST be rejected.
+    expect(res).toMatchObject({ ok: false, status: 'error', message: 'missing-element-identity' });
+
+    // Save a reusable template scoped to /detail and run EXTRACT_WITH_TEMPLATE via background IPC.
+    const tplSave = await panel.evaluate(async (origin) => {
+      return chrome.runtime.sendMessage({
+        type: 'SAVE_TEMPLATE',
+        payload: {
+          name: 'Detail E2E Template',
+          siteRule: { origin, pathPrefix: '/detail' },
+          fields: [
+            { id: 'f-desc', name: 'Description', selector: '#desc', selectorStrategy: 'id', extractionType: 'visible-text', dataType: 'text', warnings: [] },
+            { id: 'f-en', name: 'Price EN', selector: '#price-en', selectorStrategy: 'id', extractionType: 'visible-text', dataType: 'number', numberLocale: 'en', warnings: [] },
+            { id: 'f-tr', name: 'Price TR', selector: '#price-tr', selectorStrategy: 'id', extractionType: 'visible-text', dataType: 'number', numberLocale: 'tr', warnings: [] },
+            { id: 'f-bad', name: 'Bad Price', selector: '#price-bad', selectorStrategy: 'id', extractionType: 'visible-text', dataType: 'number', numberLocale: 'en', warnings: [] },
+            { id: 'f-link', name: 'Link', selector: '#apply', selectorStrategy: 'id', extractionType: 'link-url', dataType: 'url', warnings: [] },
+            { id: 'f-dup', name: 'Dup', selector: '.dup', selectorStrategy: 'class', extractionType: 'visible-text', dataType: 'text', warnings: [] },
+            { id: 'f-miss', name: 'Missing', selector: '.missing', selectorStrategy: 'class', extractionType: 'visible-text', dataType: 'text', warnings: [] },
+          ],
+        },
+      });
+    }, server.url);
+    expect(tplSave, JSON.stringify(tplSave)).toMatchObject({ ok: true, status: 'saved' });
+    const tplId = tplSave.template.id as string;
+
+    const tplRes = await panel.evaluate(
+      async ({ ctx, id }) => {
+        return chrome.runtime.sendMessage({
+          type: 'EXTRACT_WITH_TEMPLATE',
+          templateId: id,
+          templateRevision: 1,
+          context: ctx,
+        });
+      },
+      { ctx: token, id: tplId },
+    );
+
+    expect(tplRes.ok, JSON.stringify(tplRes)).toBe(true);
+    expect(tplRes.status).toBe('extracted');
+    expect(tplRes.snapshot.template).toEqual({
+      templateId: tplId,
+      templateRevision: 1,
+      templateName: 'Detail E2E Template',
+    });
+    expect(tplRes.snapshot.fields[0].value).toBe(longText);
+    expect(tplRes.snapshot.fields[0].value).not.toContain('SECRET_HIDDEN');
+    expect(tplRes.snapshot.fields[1]).toMatchObject({ status: 'ok', value: 1250.75 });
+    expect(tplRes.snapshot.fields[2]).toMatchObject({ status: 'ok', value: 1250.75 });
+    expect(tplRes.snapshot.fields[3]).toMatchObject({ status: 'invalid-number', value: null, rawValue: '$99.00' });
+    expect(tplRes.snapshot.fields[4]).toMatchObject({ status: 'ok', value: 'https://example.com/apply' });
+    expect(tplRes.snapshot.fields[5]).toMatchObject({ status: 'ambiguous', matchCount: 2, value: null });
+    expect(tplRes.snapshot.fields[6]).toMatchObject({ status: 'missing', value: null });
+
+    // Wrong revision must be rejected.
+    const badRev = await panel.evaluate(
+      async ({ ctx, id }) => {
+        return chrome.runtime.sendMessage({
+          type: 'EXTRACT_WITH_TEMPLATE',
+          templateId: id,
+          templateRevision: 99,
+          context: ctx,
+        });
+      },
+      { ctx: token, id: tplId },
+    );
+    expect(badRev).toMatchObject({ ok: false, status: 'revision-mismatch' });
+
+    // Wrong path scope (/detail-private) must be rejected by segment-boundary matching.
+    await fixturePage.goto(`${server.url}/detail-private`);
+    const badSite = await panel.evaluate(
+      async ({ ctx, id, nextUrl }) => {
+        return chrome.runtime.sendMessage({
+          type: 'EXTRACT_WITH_TEMPLATE',
+          templateId: id,
+          templateRevision: 1,
+          context: { ...ctx, pageUrl: nextUrl },
+        });
+      },
+      { ctx: token, id: tplId, nextUrl: `${server.url}/detail-private` },
+    );
+    expect(badSite).toMatchObject({ ok: false, status: 'site-mismatch' });
+
+    // Return to /detail for subsequent identity & persistence checks.
+    await fixturePage.goto(`${server.url}/detail`);
+    await fixturePage.bringToFront();
 
     // Stale URL must be rejected without running extraction on a mismatched context.
     const staleRes = await panel.evaluate(async (ctx) => {
       return chrome.runtime.sendMessage({
         type: 'EXTRACT_FIELDS',
         context: { ...ctx, pageUrl: `${ctx.pageUrl}?changed=1` },
-        fields: [{ id: 'f-en', name: 'Price EN', selector: '#price-en', extractionType: 'visible-text', dataType: 'number', numberLocale: 'en' }],
+        fields: [{ id: 'f-en', name: 'Price EN', selector: '#price-en', selectionRefId: 'ref_stale_check', extractionType: 'visible-text', dataType: 'number', numberLocale: 'en' }],
       });
     }, token);
     expect(staleRes).toMatchObject({ ok: false, status: 'stale-context' });
@@ -750,6 +825,12 @@ test('background EXTRACT_FIELDS runs content-fields.js in real Chromium DOM with
       await expect(reopenedPanel.getByText('49.5')).toBeVisible();
       await expect(reopenedPanel.getByText('Missing (null)')).toBeVisible();
       await expect(reopenedPanel.getByText('null', { exact: true })).toBeVisible();
+
+      const persistedTemplates = await reopenedPanel.evaluate(async () => {
+        return chrome.runtime.sendMessage({ type: 'LIST_TEMPLATES' });
+      });
+      expect(persistedTemplates.ok).toBe(true);
+      expect(persistedTemplates.templates.some((t: { name: string }) => t.name === 'Detail E2E Template')).toBe(true);
     } finally {
       await restarted.close();
     }

@@ -40,6 +40,16 @@ import {
   type SaveTextRecordInput,
   type TextDataset,
 } from '../../src/core/contracts/storage';
+import {
+  ListTemplatesResponseSchema,
+  SaveTemplateResponseSchema,
+  deriveDefaultSiteRule,
+  matchesSiteRule,
+  normalizePathPrefix,
+  normalizeTemplateName,
+  type Template,
+} from '../../src/core/contracts/templates';
+import { isSuspiciousSelector } from '../../src/core/extraction/selectorEngine';
 import { i18next, saveLocale } from '../../src/i18n';
 import { applyTheme, saveTheme, type ThemeMode } from '../../src/ui/theme';
 import { DatasetsView } from '../../src/ui/DatasetsView';
@@ -145,6 +155,18 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const [savingFields, setSavingFields] = useState(false);
   const [fieldsSaveFeedback, setFieldsSaveFeedback] = useState<FieldsSaveFeedback | null>(null);
 
+  const [templates, setTemplates] = useState<Template[]>([]);
+  const [selectedTemplate, setSelectedTemplate] = useState<Template | null>(null);
+  const [templateSaveOpen, setTemplateSaveOpen] = useState(false);
+  const [templateName, setTemplateName] = useState('');
+  const [templatePathPrefix, setTemplatePathPrefix] = useState('');
+  const [templateScopeConfirmed, setTemplateScopeConfirmed] = useState(false);
+  const [savingTemplate, setSavingTemplate] = useState(false);
+  const [templateFeedback, setTemplateFeedback] = useState<{
+    kind: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
   const sessionGenRef = useRef(0);
   const activeOpIdRef = useRef<string | null>(null);
   const activeTabIdRef = useRef<number | null>(null);
@@ -196,6 +218,18 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       setDatasetsLoading(false);
     }
   }, [t]);
+
+  const refreshTemplates = useCallback(async () => {
+    try {
+      const raw = await chrome.runtime.sendMessage({ type: 'LIST_TEMPLATES' });
+      const parsed = ListTemplatesResponseSchema.safeParse(raw);
+      if (parsed.success && parsed.data.ok) {
+        setTemplates(parsed.data.templates);
+      }
+    } catch {
+      // Non-fatal: manual extraction remains usable even if template list fails to load.
+    }
+  }, []);
 
   const invalidateContext = useCallback(() => {
     const selectionToken = activeSelectionTokenRef.current;
@@ -339,6 +373,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
 
     void refreshContext();
     void refreshDatasets();
+    void refreshTemplates();
 
     const handleTabActivated = () => {
       invalidateContext();
@@ -458,7 +493,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       chrome.runtime?.onMessage?.removeListener(handleRuntimeMessage);
       port?.disconnect();
     };
-  }, [invalidateContext, refreshContext, refreshDatasets, releaseSelectionRef]);
+  }, [invalidateContext, refreshContext, refreshDatasets, refreshTemplates, releaseSelectionRef]);
 
   const handleLanguageChange = async (next: Locale) => {
     setLocale(next);
@@ -1176,6 +1211,116 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       return;
     }
 
+    const gen = sessionGenRef.current;
+    const requestId = nextId('extf');
+    const token: PageContextToken = {
+      tabId: context.tabId,
+      frameId: context.frameId,
+      documentId: context.documentId,
+      pageUrl: context.pageUrl,
+      requestId,
+      sessionGen: gen,
+    };
+
+    if (selectedTemplate) {
+      const tpl = selectedTemplate;
+      if (!matchesSiteRule(tpl.siteRule, context.pageUrl)) {
+        setExtractFieldsError(t('templates.errorSiteMismatch'));
+        return;
+      }
+
+      extractFieldsOpIdRef.current = requestId;
+      setExtractingFields(true);
+      setExtractFieldsError(null);
+
+      try {
+        const raw = await chrome.runtime.sendMessage({
+          type: 'EXTRACT_WITH_TEMPLATE',
+          templateId: tpl.id,
+          templateRevision: tpl.revision,
+          context: token,
+        });
+        if (gen !== sessionGenRef.current || extractFieldsOpIdRef.current !== requestId) {
+          return;
+        }
+        const parsed = ExtractFieldsResponseSchema.safeParse(raw);
+        if (!parsed.success) {
+          setExtractFieldsError(t('fields.errorExtractGeneric'));
+          return;
+        }
+        if (!checkContextMatch(token, parsed.data.context).matches) {
+          return;
+        }
+        if (parsed.data.ok && parsed.data.status === 'extracted' && parsed.data.snapshot) {
+          const snapTpl = parsed.data.snapshot.template;
+          const returnedFields = parsed.data.snapshot.fields;
+          const matchesTemplate =
+            Boolean(snapTpl) &&
+            snapTpl!.templateId === tpl.id &&
+            snapTpl!.templateRevision === tpl.revision &&
+            snapTpl!.templateName === tpl.name &&
+            returnedFields.length === tpl.fields.length &&
+            returnedFields.every((res, idx) => res.fieldId === tpl.fields[idx]!.id);
+          if (!matchesTemplate) {
+            setExtractFieldsError(t('fields.errorExtractMismatch'));
+            return;
+          }
+          const columns: FieldColumn[] = normalizeFieldColumns(
+            tpl.fields.map((f) => ({
+              id: f.id,
+              name: f.name,
+              extractionType: f.extractionType,
+              dataType: f.dataType,
+              ...(f.dataType === 'number' ? { numberLocale: f.numberLocale ?? 'en' } : {}),
+            })),
+          );
+          structuredPreviewEpochRef.current += 1;
+          setFieldsSaveFeedback(null);
+          setStructuredPreview({
+            snapshot: parsed.data.snapshot,
+            columns,
+            pageChanged: false,
+            fieldsChanged: false,
+            partialConfirmed: false,
+            staleConfirmed: false,
+            pendingSave: null,
+            lastSavedSignature: null,
+          });
+          return;
+        }
+        if (parsed.data.status === 'site-mismatch') {
+          setExtractFieldsError(t('templates.errorSiteMismatch'));
+        } else if (parsed.data.status === 'revision-mismatch') {
+          setExtractFieldsError(t('templates.errorRevisionMismatch'));
+        } else if (parsed.data.status === 'template-not-found') {
+          setExtractFieldsError(t('templates.errorNotFound'));
+        } else if (parsed.data.status === 'stale-context') {
+          setIsContextStale(true);
+          setStructuredPreview((prev) =>
+            prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+          );
+          setExtractFieldsError(t('fields.errorStale'));
+        } else if (parsed.data.status === 'permission-denied') {
+          setContext((prev) => (prev ? { ...prev, status: 'permission-denied' } : prev));
+          setExtractFieldsError(t('context.permissionDenied'));
+        } else if (parsed.data.status === 'limit-exceeded') {
+          setExtractFieldsError(t('fields.errorLimitExceeded'));
+        } else {
+          setExtractFieldsError(t('fields.errorExtractGeneric'));
+        }
+      } catch {
+        if (gen === sessionGenRef.current && extractFieldsOpIdRef.current === requestId) {
+          setExtractFieldsError(t('fields.errorExtractGeneric'));
+        }
+      } finally {
+        if (gen === sessionGenRef.current && extractFieldsOpIdRef.current === requestId) {
+          extractFieldsOpIdRef.current = null;
+          setExtractingFields(false);
+        }
+      }
+      return;
+    }
+
     if (fields.length === 0) {
       return;
     }
@@ -1205,6 +1350,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       (field) =>
         !field.selection ||
         field.selection.isStale ||
+        !field.selection.preview.selectionRefId ||
         !checkContextMatch(field.selection.sourceContext, currentTarget).matches,
     );
     if (hasStaleField) {
@@ -1213,6 +1359,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           if (!field.selection) return field;
           const matches =
             !field.selection.isStale &&
+            Boolean(field.selection.preview.selectionRefId) &&
             checkContextMatch(field.selection.sourceContext, currentTarget).matches;
           return matches
             ? field
@@ -1233,17 +1380,6 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       numberLocale: field.dataType === 'number' ? field.numberLocale : undefined,
       warnings: field.selection!.preview.warnings.filter((w) => w === 'fragile-selector'),
     }));
-
-    const gen = sessionGenRef.current;
-    const requestId = nextId('extf');
-    const token: PageContextToken = {
-      tabId: context.tabId,
-      frameId: context.frameId,
-      documentId: context.documentId,
-      pageUrl: context.pageUrl,
-      requestId,
-      sessionGen: gen,
-    };
 
     extractFieldsOpIdRef.current = requestId;
     setExtractingFields(true);
@@ -1400,6 +1536,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         warnings: [...snap.warnings],
         sanitizedUrl: snap.sanitizedUrl,
         capturedAt: snap.extractedAt,
+        ...(snap.template ? { template: { ...snap.template } } : {}),
       };
     }
 
@@ -1501,6 +1638,112 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     }
   };
 
+  const handleSaveTemplate = async () => {
+    if (
+      savingTemplate ||
+      !context ||
+      context.status !== 'ready' ||
+      !context.origin ||
+      !context.pageUrl ||
+      isContextStale ||
+      !templateScopeConfirmed
+    ) {
+      return;
+    }
+    const normName = normalizeTemplateName(templateName);
+    if (normName.length < 1 || normName.length > 120) {
+      setTemplateFeedback({ kind: 'error', message: t('templates.errorInvalidName') });
+      return;
+    }
+    const prefixCheck = normalizePathPrefix(templatePathPrefix || undefined);
+    if (!prefixCheck.ok) {
+      setTemplateFeedback({ kind: 'error', message: t('templates.errorInvalidScope') });
+      return;
+    }
+
+    const currentTarget = {
+      tabId: context.tabId ?? -1,
+      frameId: context.frameId,
+      documentId: context.documentId,
+      pageUrl: context.pageUrl,
+    };
+    const allReady =
+      fields.length > 0 &&
+      fields.every((f) => {
+        const name = normalizeTemplateName(f.name);
+        return (
+          name.length > 0 &&
+          !hasDuplicateFieldName(fields, name, f.id) &&
+          f.selection !== null &&
+          !f.selection.isStale &&
+          f.selection.preview.status === 'unique' &&
+          f.selection.preview.matchesTarget &&
+          !isSuspiciousSelector(f.selection.preview.selector) &&
+          checkContextMatch(f.selection.sourceContext, currentTarget).matches
+        );
+      });
+    if (!allReady) {
+      setTemplateFeedback({ kind: 'error', message: t('templates.errorNotReady') });
+      return;
+    }
+
+    setSavingTemplate(true);
+    setTemplateFeedback(null);
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'SAVE_TEMPLATE',
+        payload: {
+          name: normName,
+          siteRule: {
+            origin: context.origin,
+            ...(prefixCheck.value ? { pathPrefix: prefixCheck.value } : {}),
+          },
+          fields: fields.map((f) => ({
+            id: f.id,
+            name: normalizeFieldName(f.name),
+            selector: f.selection!.preview.selector,
+            selectorStrategy: f.selection!.preview.strategy,
+            extractionType: f.extractionType,
+            dataType: f.dataType,
+            ...(f.dataType === 'number' ? { numberLocale: f.numberLocale } : {}),
+            warnings: f.selection!.preview.warnings.filter(
+              (w): w is 'fragile-selector' => w === 'fragile-selector',
+            ),
+          })),
+        },
+      });
+      const parsed = SaveTemplateResponseSchema.safeParse(raw);
+      if (!parsed.success) {
+        setTemplateFeedback({ kind: 'error', message: t('templates.errorGeneric') });
+        return;
+      }
+      if (parsed.data.ok && parsed.data.status === 'saved' && parsed.data.template) {
+        setTemplateFeedback({
+          kind: 'success',
+          message: t('templates.savedStatus', { name: parsed.data.template.name }),
+        });
+        setTemplateSaveOpen(false);
+        setTemplateName('');
+        setTemplateScopeConfirmed(false);
+        void refreshTemplates();
+        return;
+      }
+      if (parsed.data.status === 'name-conflict') {
+        setTemplateFeedback({ kind: 'error', message: t('templates.errorNameConflict') });
+        return;
+      }
+      if (parsed.data.status === 'validation-error' && parsed.data.message === 'suspicious-selector') {
+        setTemplateFeedback({ kind: 'error', message: t('templates.errorSuspiciousSelector') });
+        return;
+      }
+      setTemplateFeedback({ kind: 'error', message: t('templates.errorGeneric') });
+    } catch {
+      setTemplateFeedback({ kind: 'error', message: t('templates.errorGeneric') });
+    } finally {
+      setSavingTemplate(false);
+    }
+  };
+
   const handleModeSwitch = (nextMode: ExtractMode) => {
     if (nextMode === extractMode || saveLocked || fieldsSaveLocked) {
       return;
@@ -1562,6 +1805,12 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     return <span className="dh-status dh-status-ready">{t('context.ready')}</span>;
   };
 
+  const matchingTemplates =
+    context?.status === 'ready' && context.pageUrl && !isContextStale
+      ? templates.filter((tpl) => matchesSiteRule(tpl.siteRule, context.pageUrl))
+      : [];
+  const defaultSiteRule =
+    context?.status === 'ready' && context.pageUrl ? deriveDefaultSiteRule(context.pageUrl) : null;
   const saveLocked = saving || Boolean(preview?.pendingSave);
   const fieldsSaveLocked = savingFields || Boolean(structuredPreview?.pendingSave);
   const textDatasets = datasets.filter((ds): ds is TextDataset => ds.kind === 'text');
@@ -1697,6 +1946,16 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           <FieldPickerView
             canInteract={!isContextStale && context?.status === 'ready' && !saveLocked && !fieldsSaveLocked}
             saveLocked={saveLocked}
+            currentOrigin={context?.origin ?? null}
+            defaultPathPrefix={defaultSiteRule?.pathPrefix ?? ''}
+            matchingTemplates={matchingTemplates}
+            selectedTemplate={selectedTemplate}
+            templateSaveOpen={templateSaveOpen}
+            templateName={templateName}
+            templatePathPrefix={templatePathPrefix}
+            templateScopeConfirmed={templateScopeConfirmed}
+            savingTemplate={savingTemplate}
+            templateFeedback={templateFeedback}
             fields={fields}
             fieldsDatasets={fieldsDatasets}
             selectedTarget={selectedFieldsTarget}
@@ -1741,6 +2000,35 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
               setFieldsSaveFeedback(null);
               setStructuredPreview((prev) => (prev ? { ...prev, pendingSave: null } : null));
             }}
+            onSelectTemplate={(tpl) => {
+              // Keep manual field draft and existing snapshot provenance intact when switching templates.
+              setSelectedTemplate(tpl);
+              setExtractFieldsError(null);
+              setTemplateSaveOpen(false);
+            }}
+            onClearTemplate={() => {
+              setSelectedTemplate(null);
+              setExtractFieldsError(null);
+            }}
+            onToggleTemplateSaveOpen={(open) => {
+              setTemplateSaveOpen(open);
+              setTemplateFeedback(null);
+              if (open) {
+                setTemplatePathPrefix(defaultSiteRule?.pathPrefix ?? '');
+                setTemplateScopeConfirmed(false);
+              }
+            }}
+            onChangeTemplateName={(name) => {
+              setTemplateName(name);
+              setTemplateFeedback(null);
+            }}
+            onChangeTemplatePathPrefix={(prefix) => {
+              setTemplatePathPrefix(prefix);
+              setTemplateScopeConfirmed(false);
+              setTemplateFeedback(null);
+            }}
+            onToggleTemplateScopeConfirm={(checked) => setTemplateScopeConfirmed(checked)}
+            onSaveTemplate={() => void handleSaveTemplate()}
           />
         )}
 

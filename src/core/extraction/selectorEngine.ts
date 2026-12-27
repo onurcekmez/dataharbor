@@ -96,6 +96,315 @@ function isSuspiciousValue(value: string): boolean {
   return SUSPICIOUS_VALUE_PATTERNS.some((pattern) => pattern.test(trimmed));
 }
 
+const ALLOWED_PERSISTED_ATTRS = new Set<string>(SAFE_SEMANTIC_ATTRS);
+const EXCLUDED_PERSISTED_TAGS = new Set<string>([
+  'input',
+  'textarea',
+  'select',
+  'option',
+  'script',
+  'style',
+  'noscript',
+  'template',
+  'iframe',
+  'frame',
+  'object',
+  'embed',
+]);
+const MAX_PERSISTED_SELECTOR_PARTS = 12;
+
+function isIdentChar(ch: string): boolean {
+  const cp = ch.codePointAt(0);
+  if (cp === undefined) {
+    return false;
+  }
+  return /[a-zA-Z0-9_-]/.test(ch) || cp >= 0x80;
+}
+
+function isIdentStartChar(ch: string): boolean {
+  const cp = ch.codePointAt(0);
+  if (cp === undefined) {
+    return false;
+  }
+  return /[a-zA-Z_]/.test(ch) || cp >= 0x80;
+}
+
+/**
+ * Consumes a single CSS escape sequence starting at `start` (where `input[start] === '\\'`),
+ * following CSS Syntax Level 3 hex escape rules (1-6 hex digits + optional single trailing whitespace).
+ */
+function consumeCssEscape(input: string, start: number): number | null {
+  if (start + 1 >= input.length) {
+    return null;
+  }
+  const next = input[start + 1]!;
+  if (next === '\n' || next === '\r' || next === '\f') {
+    return null;
+  }
+  if (/[0-9a-fA-F]/.test(next)) {
+    let j = start + 1;
+    while (j < input.length && j < start + 7 && /[0-9a-fA-F]/.test(input[j]!)) {
+      j += 1;
+    }
+    if (j < input.length && /[ \t\r\n\f]/.test(input[j]!)) {
+      j += 1;
+    }
+    return j;
+  }
+  return start + 2;
+}
+
+function decodeCssEscapes(raw: string): string {
+  // Decode CSS hex escapes (\HH or \HHHHHH + optional single trailing whitespace) and single-char escapes.
+  return raw
+    .replace(/\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?/g, (_m, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) {
+        return '\uFFFD';
+      }
+      return String.fromCodePoint(code);
+    })
+    .replace(/\\(.)/g, '$1');
+}
+
+function hasValidIdentStart(input: string, start: number): boolean {
+  const first = input[start];
+  if (!first) {
+    return false;
+  }
+  if (first === '\\') {
+    return consumeCssEscape(input, start) !== null;
+  }
+  if (isIdentStartChar(first)) {
+    return true;
+  }
+  if (first === '-') {
+    const second = input[start + 1];
+    if (!second) {
+      return false;
+    }
+    if (second === '\\') {
+      return consumeCssEscape(input, start + 1) !== null;
+    }
+    return isIdentStartChar(second) || second === '-';
+  }
+  return false;
+}
+
+function readCssIdent(input: string, start: number): { value: string; next: number } | null {
+  if (!hasValidIdentStart(input, start)) {
+    return null;
+  }
+  let i = start;
+  while (i < input.length) {
+    const ch = input[i]!;
+    if (ch === '\\') {
+      const afterEscape = consumeCssEscape(input, i);
+      if (afterEscape === null) {
+        return null;
+      }
+      i = afterEscape;
+      continue;
+    }
+    if (isIdentChar(ch)) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  if (i === start) {
+    return null;
+  }
+  return { value: input.slice(start, i), next: i };
+}
+
+function parsePersistedCompoundSelector(part: string): boolean {
+  if (!part) {
+    return false;
+  }
+  let i = 0;
+  let hasSimple = false;
+
+  // Optional leading tag name
+  if (/[a-zA-Z]/.test(part[i]!)) {
+    let j = i;
+    while (j < part.length && /[a-zA-Z0-9-]/.test(part[j]!)) {
+      j += 1;
+    }
+    const tag = part.slice(i, j).toLowerCase();
+    if (EXCLUDED_PERSISTED_TAGS.has(tag)) {
+      return false;
+    }
+    hasSimple = true;
+    i = j;
+  }
+
+  while (i < part.length) {
+    const ch = part[i]!;
+    if (ch === '#') {
+      const ident = readCssIdent(part, i + 1);
+      if (!ident) {
+        return false;
+      }
+      const decoded = decodeCssEscapes(ident.value);
+      if (!isStableId(decoded)) {
+        return false;
+      }
+      hasSimple = true;
+      i = ident.next;
+    } else if (ch === '.') {
+      const ident = readCssIdent(part, i + 1);
+      if (!ident) {
+        return false;
+      }
+      const decoded = decodeCssEscapes(ident.value);
+      if (!isStableClass(decoded)) {
+        return false;
+      }
+      hasSimple = true;
+      i = ident.next;
+    } else if (ch === '[') {
+      // Strictly allow only [allowedAttr="double-quoted-safe-value"]
+      const attrMatch = part
+        .slice(i)
+        .match(/^\[([a-zA-Z-]+)="((?:\\.|[^"\\])*)"\]/);
+      if (!attrMatch) {
+        return false;
+      }
+      const attrName = attrMatch[1]!.toLowerCase();
+      if (!ALLOWED_PERSISTED_ATTRS.has(attrName)) {
+        return false;
+      }
+      const decodedVal = decodeCssEscapes(attrMatch[2]!);
+      if (isSuspiciousValue(decodedVal)) {
+        return false;
+      }
+      hasSimple = true;
+      i += attrMatch[0].length;
+    } else if (ch === ':') {
+      const nthMatch = part.slice(i).match(/^:nth-of-type\(([1-9]\d{0,3})\)/);
+      if (!nthMatch) {
+        return false;
+      }
+      hasSimple = true;
+      i += nthMatch[0].length;
+    } else {
+      return false;
+    }
+  }
+
+  return hasSimple;
+}
+
+function splitPersistedSelectorParts(selector: string): string[] | null {
+  const parts: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  let inBrackets = false;
+  let lastWasChild = false;
+
+  for (let i = 0; i < selector.length; i += 1) {
+    const ch = selector[i]!;
+    if (ch === '\\') {
+      const afterEscape = consumeCssEscape(selector, i);
+      if (afterEscape === null) {
+        return null;
+      }
+      current += selector.slice(i, afterEscape);
+      lastWasChild = false;
+      i = afterEscape - 1;
+      continue;
+    }
+    if (inQuotes) {
+      current += ch;
+      if (ch === '"') {
+        inQuotes = false;
+      }
+      continue;
+    }
+    if (inBrackets) {
+      current += ch;
+      if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ']') {
+        inBrackets = false;
+      }
+      continue;
+    }
+    if (ch === '[') {
+      inBrackets = true;
+      lastWasChild = false;
+      current += ch;
+      continue;
+    }
+    if (ch === ']' || ch === '"' || ch === "'" || ch === ',' || ch === ';' || ch === '{' || ch === '}') {
+      return null;
+    }
+    if (ch === '>') {
+      if (current.trim().length > 0) {
+        parts.push(current.trim());
+        current = '';
+      }
+      if (parts.length === 0 || lastWasChild) {
+        return null;
+      }
+      lastWasChild = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current.trim().length > 0) {
+        parts.push(current.trim());
+        current = '';
+      }
+      continue;
+    }
+    lastWasChild = false;
+    current += ch;
+  }
+
+  if (inQuotes || inBrackets || lastWasChild) {
+    return null;
+  }
+  if (current.trim().length > 0) {
+    parts.push(current.trim());
+  }
+  return parts.length > 0 && parts.length <= MAX_PERSISTED_SELECTOR_PARTS ? parts : null;
+}
+
+/**
+ * Validates that a CSS selector conforms strictly to the safe subset produced by
+ * DataHarbor's selector engine (tag, stable #id, stable .class, double-quoted allowed
+ * semantic attributes, :nth-of-type(N), and descendant / `>` combinators).
+ */
+export function isValidPersistedSelector(selector: string): boolean {
+  const trimmed = selector.trim();
+  if (!trimmed || trimmed.length > MAX_SELECTOR_LENGTH || /[\r\n\0]/.test(trimmed)) {
+    return false;
+  }
+  if (
+    /https?:\/\//i.test(trimmed) ||
+    /javascript:|data:|vbscript:/i.test(trimmed) ||
+    /[?&](token|key|auth|session|sig|code|secret|email|user)=/i.test(trimmed) ||
+    /[^\s@"'[\]]+@[^\s@"'[\]]+\.[^\s@"'[\]]+/.test(trimmed) ||
+    /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(trimmed) ||
+    /\b(bearer|jwt|token|secret|password|session)\b/i.test(trimmed)
+  ) {
+    return false;
+  }
+  const parts = splitPersistedSelectorParts(trimmed);
+  if (!parts) {
+    return false;
+  }
+  return parts.every(parsePersistedCompoundSelector);
+}
+
+/**
+ * Checks whether a persisted CSS selector is invalid or may contain sensitive/dynamic values.
+ */
+export function isSuspiciousSelector(selector: string): boolean {
+  return !isValidPersistedSelector(selector);
+}
+
 function isStableId(id: string): boolean {
   const trimmed = id.trim();
   if (!trimmed || trimmed.length > 48) {

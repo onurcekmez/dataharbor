@@ -14,6 +14,7 @@ import {
   MAX_FIELDS,
   StructuredPreviewSnapshotSchema,
 } from './fields';
+import { SaveTemplateInputSchema } from './templates';
 import { MAX_SELECTOR_LENGTH } from '../extraction/selectorEngine';
 
 export { CaptureModeSchema, CaptureStrategySchema, sanitizePageUrl };
@@ -113,6 +114,22 @@ export const ExtractFieldsRequestSchema = z.object({
   context: PageContextTokenSchema,
 });
 
+export const SaveTemplateRequestSchema = z.object({
+  type: z.literal('SAVE_TEMPLATE'),
+  payload: SaveTemplateInputSchema,
+});
+
+export const ListTemplatesRequestSchema = z.object({
+  type: z.literal('LIST_TEMPLATES'),
+});
+
+export const ExtractWithTemplateRequestSchema = z.object({
+  type: z.literal('EXTRACT_WITH_TEMPLATE'),
+  templateId: z.string().min(1).max(128),
+  templateRevision: z.number().int().positive(),
+  context: PageContextTokenSchema,
+});
+
 export const ReleaseSelectionRefRequestSchema = z.object({
   type: z.literal('RELEASE_SELECTION_REF'),
   selectionRefId: z.string().min(1).max(128),
@@ -149,6 +166,9 @@ export const RuntimeRequestSchema = z.discriminatedUnion('type', [
   CancelSelectionRequestSchema,
   ValidateSelectorRequestSchema,
   ExtractFieldsRequestSchema,
+  SaveTemplateRequestSchema,
+  ListTemplatesRequestSchema,
+  ExtractWithTemplateRequestSchema,
   ReleaseSelectionRefRequestSchema,
   CheckSelectionLeaseRequestSchema,
   ElementSelectedEventSchema,
@@ -225,6 +245,10 @@ export const ExtractFieldsStatusSchema = z.enum([
   'permission-denied',
   'unsupported-page',
   'limit-exceeded',
+  'template-not-found',
+  'revision-mismatch',
+  'site-mismatch',
+  'invalid-selector',
   'error',
 ]);
 export type ExtractFieldsStatus = z.infer<typeof ExtractFieldsStatusSchema>;

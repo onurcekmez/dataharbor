@@ -23,6 +23,16 @@ import {
   type StoredTextRecord,
   type TextDataset,
 } from '../core/contracts/storage';
+import {
+  SaveTemplateInputSchema,
+  SaveTemplateResponseSchema,
+  TEMPLATE_SCHEMA_VERSION,
+  buildTemplateNormalizedKey,
+  matchesSiteRule,
+  normalizeTemplateFieldName,
+  type SaveTemplateResponse,
+  type Template,
+} from '../core/contracts/templates';
 import { type DataHarborDB, getSharedDb } from './db';
 
 function generateId(prefix: string): string {
@@ -251,7 +261,7 @@ export async function saveFieldsRecord(
   const safeUrl = sanitizeStoredProvenanceUrl(input.sanitizedUrl);
 
   try {
-    return await db.transaction('rw', [db.datasets, db.runs, db.records], async () => {
+    return await db.transaction('rw', [db.datasets, db.runs, db.records, db.templates], async () => {
       const existingRecord = await db.records.where('operationId').equals(input.operationId).first();
       const existingRun = await db.runs.where('operationId').equals(input.operationId).first();
 
@@ -280,6 +290,56 @@ export async function saveFieldsRecord(
           record: existingRecord,
           run: existingRun,
         });
+      }
+
+      // Validate template provenance strictly for NEW records so past records remain idempotent
+      // even if templates are revised or deleted in future releases.
+      if (input.template) {
+        const tpl = await db.templates.get(input.template.templateId);
+        if (!tpl) {
+          return SaveFieldsRecordResponseSchema.parse({
+            ok: false,
+            status: 'validation-error',
+            operationId: input.operationId,
+            message: 'template-not-found',
+          });
+        }
+        if (
+          tpl.revision !== input.template.templateRevision ||
+          tpl.name !== input.template.templateName
+        ) {
+          return SaveFieldsRecordResponseSchema.parse({
+            ok: false,
+            status: 'validation-error',
+            operationId: input.operationId,
+            message: 'template-provenance-mismatch',
+          });
+        }
+        const expectedCols = normalizeFieldColumns(
+          tpl.fields.map((f) => ({
+            id: f.id,
+            name: f.name,
+            extractionType: f.extractionType,
+            dataType: f.dataType,
+            ...(f.dataType === 'number' ? { numberLocale: f.numberLocale ?? 'en' } : {}),
+          })),
+        );
+        if (!areFieldSchemasCompatible(expectedCols, input.columns)) {
+          return SaveFieldsRecordResponseSchema.parse({
+            ok: false,
+            status: 'schema-mismatch',
+            operationId: input.operationId,
+            message: 'template-schema-mismatch',
+          });
+        }
+        if (!safeUrl || !matchesSiteRule(tpl.siteRule, safeUrl)) {
+          return SaveFieldsRecordResponseSchema.parse({
+            ok: false,
+            status: 'validation-error',
+            operationId: input.operationId,
+            message: 'template-site-mismatch',
+          });
+        }
       }
 
       const now = new Date().toISOString();
@@ -354,6 +414,7 @@ export async function saveFieldsRecord(
         status: 'completed',
         recordCount: 1,
         createdAt: now,
+        ...(input.template ? { template: { ...input.template } } : {}),
       };
 
       const record: StoredFieldsRecord = {
@@ -379,6 +440,7 @@ export async function saveFieldsRecord(
           capturedAt: input.capturedAt,
           savedAt: now,
         },
+        ...(input.template ? { template: { ...input.template } } : {}),
       };
 
       await db.runs.add(run);
@@ -423,4 +485,90 @@ export async function listRecordsByDataset(
 ): Promise<StoredRecord[]> {
   const records = await db.records.where('datasetId').equals(datasetId).toArray();
   return records.sort((a, b) => b.provenance.savedAt.localeCompare(a.provenance.savedAt));
+}
+
+export async function saveTemplate(
+  rawInput: unknown,
+  db: DataHarborDB = getSharedDb(),
+): Promise<SaveTemplateResponse> {
+  const parsed = SaveTemplateInputSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    return SaveTemplateResponseSchema.parse({
+      ok: false,
+      status: 'validation-error',
+      message: parsed.error.issues[0]?.message ?? 'invalid-template',
+    });
+  }
+
+  const input = parsed.data;
+  const normalizedKey = buildTemplateNormalizedKey(input.siteRule, input.name);
+
+  try {
+    return await db.transaction('rw', [db.templates], async () => {
+      const existing = await db.templates.where('normalizedKey').equals(normalizedKey).first();
+      if (existing) {
+        return SaveTemplateResponseSchema.parse({
+          ok: false,
+          status: 'name-conflict',
+          existingTemplateId: existing.id,
+          message: 'template-name-exists',
+        });
+      }
+
+      const now = new Date().toISOString();
+      const template: Template = {
+        id: generateId('tpl'),
+        schemaVersion: TEMPLATE_SCHEMA_VERSION,
+        revision: 1,
+        name: input.name,
+        normalizedKey,
+        mode: 'fields',
+        siteRule: input.siteRule,
+        fields: input.fields.map((f) => ({
+          id: f.id,
+          name: normalizeTemplateFieldName(f.name),
+          selector: f.selector.trim(),
+          selectorStrategy: f.selectorStrategy,
+          extractionType: f.extractionType,
+          dataType: f.dataType,
+          ...(f.dataType === 'number' ? { numberLocale: f.numberLocale ?? 'en' } : {}),
+          warnings: f.warnings.filter((w): w is 'fragile-selector' => w === 'fragile-selector'),
+        })),
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      await db.templates.add(template);
+      return SaveTemplateResponseSchema.parse({
+        ok: true,
+        status: 'saved',
+        template,
+      });
+    });
+  } catch (error) {
+    const err = error as { name?: string; message?: string };
+    if (err?.name === 'ConstraintError') {
+      return SaveTemplateResponseSchema.parse({
+        ok: false,
+        status: 'name-conflict',
+        message: 'template-name-exists',
+      });
+    }
+    return SaveTemplateResponseSchema.parse({
+      ok: false,
+      status: 'storage-error',
+      message: err?.message ?? 'storage-failure',
+    });
+  }
+}
+
+export async function listTemplates(db: DataHarborDB = getSharedDb()): Promise<Template[]> {
+  return db.templates.orderBy('updatedAt').reverse().toArray();
+}
+
+export async function getTemplateById(
+  id: string,
+  db: DataHarborDB = getSharedDb(),
+): Promise<Template | undefined> {
+  return db.templates.get(id);
 }

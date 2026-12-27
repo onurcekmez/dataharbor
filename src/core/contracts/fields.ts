@@ -105,5 +105,12 @@ export const StructuredPreviewSnapshotSchema = z.object({
   maxFields: z.number().int().positive(),
   warnings: z.array(z.string()).max(20),
   extractedAt: z.string().min(1),
+  template: z
+    .object({
+      templateId: z.string().min(1).max(128),
+      templateRevision: z.number().int().positive(),
+      templateName: z.string().min(1).max(120),
+    })
+    .optional(),
 });
 export type StructuredPreviewSnapshot = z.infer<typeof StructuredPreviewSnapshotSchema>;

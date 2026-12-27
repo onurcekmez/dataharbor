@@ -38,6 +38,12 @@ export interface FieldExtractionRequestItem {
 export interface ExtractFieldsOptions {
   /** Resolves an ephemeral element reference captured by the picker to verify exact DOM identity. */
   resolveElementRef?: (selectionRefId: string) => Element | null;
+  /**
+   * When true (manual picker extraction), every field must supply a valid `selectionRefId`
+   * resolving to a live element — selector-only fallback is forbidden.
+   * When false (reusable template extraction), ephemeral refs are ignored.
+   */
+  requireElementIdentity?: boolean;
 }
 
 export interface ExtractedFieldResult {
@@ -291,7 +297,26 @@ function extractFieldValue(
   const localeMeta = field.dataType === 'number' ? field.numberLocale ?? 'en' : undefined;
   let expectedTarget: Element | null = null;
 
-  if (field.selectionRefId) {
+  if (options?.requireElementIdentity && !field.selectionRefId) {
+    return {
+      consumedChars: 0,
+      result: {
+        fieldId: field.id,
+        name: field.name,
+        extractionType: field.extractionType,
+        dataType: field.dataType,
+        numberLocale: localeMeta,
+        selector: field.selector,
+        status: 'missing',
+        matchCount: 0,
+        value: null,
+        rawValue: null,
+        warnings: collectPreservedWarnings(field.warnings, ['target-removed']),
+      },
+    };
+  }
+
+  if (field.selectionRefId && options?.requireElementIdentity !== false) {
     const resolved = options?.resolveElementRef?.(field.selectionRefId) ?? null;
     if (!resolved || !resolved.isConnected) {
       return {

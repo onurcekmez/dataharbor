@@ -462,6 +462,15 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
           <dl className="dh-meta">
             <dt>{t('capture.titleLabel')}</dt>
             <dd className="dh-meta-plain">{selectedRecord.title || t('datasets.untitled')}</dd>
+            {selectedRecord.recordKind === 'fields' && selectedRecord.template && (
+              <>
+                <dt>{t('templates.provenanceLabel')}</dt>
+                <dd className="dh-meta-plain">
+                  {selectedRecord.template.templateName} (
+                  {t('templates.revisionLabel', { rev: selectedRecord.template.templateRevision })})
+                </dd>
+              </>
+            )}
             {selectedRecord.provenance.sanitizedUrl && (
               <>
                 <dt>{t('capture.sourceLabel')}</dt>

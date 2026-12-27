@@ -9,6 +9,7 @@ import {
   type FieldValueStatus,
   type NumberLocale,
 } from '../extraction/fieldExtraction';
+import { TemplateProvenanceSchema } from './templates';
 
 export const CaptureModeSchema = z.enum(['page', 'selection']);
 export type CaptureMode = z.infer<typeof CaptureModeSchema>;
@@ -259,6 +260,7 @@ export const StoredFieldsRecordSchema = z.object({
   values: z.array(StoredFieldValueSchema).min(1).max(MAX_FIELDS),
   warnings: z.array(z.string()).max(20),
   provenance: RecordProvenanceSchema,
+  template: TemplateProvenanceSchema.optional(),
 });
 export type StoredFieldsRecord = z.infer<typeof StoredFieldsRecordSchema>;
 
@@ -280,6 +282,7 @@ export const RunSchema = z.object({
   status: RunStatusSchema,
   recordCount: z.number().int().nonnegative(),
   createdAt: z.string().min(1),
+  template: TemplateProvenanceSchema.optional(),
 });
 export type Run = z.infer<typeof RunSchema>;
 
@@ -322,6 +325,7 @@ export const SaveFieldsRecordInputSchema = z
     warnings: z.array(z.string()).max(20),
     sanitizedUrl: z.string().nullable(),
     capturedAt: z.string().min(1),
+    template: TemplateProvenanceSchema.optional(),
   })
   .superRefine((data, ctx) => {
     const colErr = validateFieldColumnsUnique(data.columns);
@@ -549,7 +553,7 @@ export async function computeSavePayloadHash(input: SaveTextRecordInput): Promis
 }
 
 export async function computeFieldsSavePayloadHash(input: SaveFieldsRecordInput): Promise<string> {
-  const canonical = JSON.stringify({
+  const canonicalObj: Record<string, unknown> = {
     recordKind: 'fields',
     target:
       input.target.kind === 'existing'
@@ -561,6 +565,14 @@ export async function computeFieldsSavePayloadHash(input: SaveFieldsRecordInput)
     warnings: input.warnings,
     sanitizedUrl: sanitizeStoredProvenanceUrl(input.sanitizedUrl),
     capturedAt: input.capturedAt,
-  });
-  return digestCanonical(canonical);
+  };
+  // Include template provenance only when present so legacy non-template hashes stay identical.
+  if (input.template) {
+    canonicalObj.template = {
+      templateId: input.template.templateId,
+      templateRevision: input.template.templateRevision,
+      templateName: input.template.templateName,
+    };
+  }
+  return digestCanonical(JSON.stringify(canonicalObj));
 }

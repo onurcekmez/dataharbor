@@ -18,6 +18,13 @@ import {
   type FieldsDataset,
   type SaveFieldsRecordInput,
 } from '../core/contracts/storage';
+import {
+  MAX_PATH_PREFIX_CHARS,
+  MAX_TEMPLATE_NAME_CHARS,
+  normalizePathPrefix,
+  type Template,
+} from '../core/contracts/templates';
+import { isSuspiciousSelector } from '../core/extraction/selectorEngine';
 import type { PageContextToken } from '../core/contracts/messages';
 import type { SelectionPreview } from '../core/contracts/selection';
 
@@ -60,6 +67,16 @@ export interface FieldsSaveFeedback {
 interface FieldPickerViewProps {
   canInteract: boolean;
   saveLocked: boolean;
+  currentOrigin: string | null;
+  defaultPathPrefix: string;
+  matchingTemplates: Template[];
+  selectedTemplate: Template | null;
+  templateSaveOpen: boolean;
+  templateName: string;
+  templatePathPrefix: string;
+  templateScopeConfirmed: boolean;
+  savingTemplate: boolean;
+  templateFeedback: { kind: 'success' | 'error'; message: string } | null;
   fields: FieldDraft[];
   fieldsDatasets: FieldsDataset[];
   selectedTarget: string;
@@ -91,6 +108,13 @@ interface FieldPickerViewProps {
   onToggleStaleConfirm: (checked: boolean) => void;
   onSaveFields: () => void;
   onUseConflictDataset: (datasetId: string) => void;
+  onSelectTemplate: (template: Template) => void;
+  onClearTemplate: () => void;
+  onToggleTemplateSaveOpen: (open: boolean) => void;
+  onChangeTemplateName: (name: string) => void;
+  onChangeTemplatePathPrefix: (prefix: string) => void;
+  onToggleTemplateScopeConfirm: (checked: boolean) => void;
+  onSaveTemplate: () => void;
 }
 
 function getFieldNameIssue(fields: FieldDraft[], field: FieldDraft): 'empty' | 'duplicate' | null {
@@ -107,6 +131,15 @@ function getFieldNameIssue(fields: FieldDraft[], field: FieldDraft): 'empty' | '
 export function FieldPickerView({
   canInteract,
   saveLocked,
+  currentOrigin,
+  matchingTemplates,
+  selectedTemplate,
+  templateSaveOpen,
+  templateName,
+  templatePathPrefix,
+  templateScopeConfirmed,
+  savingTemplate,
+  templateFeedback,
   fields,
   fieldsDatasets,
   selectedTarget,
@@ -135,14 +168,48 @@ export function FieldPickerView({
   onToggleStaleConfirm,
   onSaveFields,
   onUseConflictDataset,
+  onSelectTemplate,
+  onClearTemplate,
+  onToggleTemplateSaveOpen,
+  onChangeTemplateName,
+  onChangeTemplatePathPrefix,
+  onToggleTemplateScopeConfirm,
+  onSaveTemplate,
 }: FieldPickerViewProps) {
   const { t } = useTranslation();
   const isPicking = pickingFieldId !== null;
   const fieldsSaveLocked = savingFields || Boolean(structuredPreview?.pendingSave);
-  const editLocked = extracting || saveLocked || fieldsSaveLocked;
+  const editLocked = extracting || saveLocked || fieldsSaveLocked || savingTemplate;
   const hasNameIssues = fields.some((field) => getFieldNameIssue(fields, field) !== null);
   const hasUnselectedFields = fields.some((field) => !field.selection?.preview.selector);
   const hasStaleSelections = fields.some((field) => Boolean(field.selection?.isStale));
+  const hasNonUniqueOrInvalid = fields.some(
+    (field) =>
+      !field.selection ||
+      field.selection.preview.status !== 'unique' ||
+      !field.selection.preview.matchesTarget,
+  );
+  const hasSuspiciousSelectors = fields.some(
+    (field) =>
+      Boolean(field.selection?.preview.selector) &&
+      isSuspiciousSelector(field.selection!.preview.selector),
+  );
+  const canOpenSaveTemplate =
+    canInteract &&
+    !isPicking &&
+    !editLocked &&
+    fields.length > 0 &&
+    !hasNameIssues &&
+    !hasUnselectedFields &&
+    !hasStaleSelections &&
+    !hasNonUniqueOrInvalid &&
+    !hasSuspiciousSelectors &&
+    Boolean(currentOrigin);
+  const normalizedPrefixCheck = normalizePathPrefix(templatePathPrefix || undefined);
+  const templateScopeText =
+    currentOrigin && normalizedPrefixCheck.ok
+      ? `${currentOrigin}${normalizedPrefixCheck.value ?? ''}`
+      : currentOrigin ?? '';
   const atMaxFields = fields.length >= MAX_FIELDS;
 
   const strategyLabel = (strategy: SelectionPreview['strategy']): string => {
@@ -229,6 +296,113 @@ export function FieldPickerView({
 
   return (
     <>
+      {matchingTemplates.length > 0 && (
+        <section className="dh-card" aria-labelledby="dh-matching-templates-heading">
+          <div className="dh-card-header">
+            <h2 id="dh-matching-templates-heading" className="dh-card-title">
+              {t('templates.matchingHeading')}
+            </h2>
+          </div>
+          <p className="dh-text-muted">{t('templates.matchingHint')}</p>
+          <ul className="dh-list">
+            {matchingTemplates.map((tpl) => {
+              const isSelected = selectedTemplate?.id === tpl.id;
+              return (
+                <li key={tpl.id} className="dh-result-row">
+                  <div className="dh-card-header">
+                    <span className="dh-list-item-title">{tpl.name}</span>
+                    <span className="dh-status dh-status-neutral">
+                      {t('templates.revisionLabel', { rev: tpl.revision })}
+                    </span>
+                  </div>
+                  <span className="dh-list-item-meta">
+                    {tpl.siteRule.origin}
+                    {tpl.siteRule.pathPrefix ?? ''} · {tpl.fields.length}{' '}
+                    {t('fields.heading').toLocaleLowerCase()}
+                  </span>
+                  <div className="dh-actions">
+                    <button
+                      type="button"
+                      className={`dh-btn dh-btn-small ${isSelected ? 'dh-btn-primary' : ''}`}
+                      disabled={isPicking || editLocked || isSelected}
+                      onClick={() => onSelectTemplate(tpl)}
+                    >
+                      {isSelected ? t('templates.selectedHeading') : t('templates.selectButton')}
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+
+      {selectedTemplate ? (
+        <section className="dh-card" aria-labelledby="dh-selected-template-heading">
+          <div className="dh-card-header">
+            <div className="dh-badge-group">
+              <h2 id="dh-selected-template-heading" className="dh-card-title">
+                {selectedTemplate.name}
+              </h2>
+              <span className="dh-status dh-status-neutral">
+                {t('templates.revisionLabel', { rev: selectedTemplate.revision })}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="dh-btn dh-btn-small"
+              disabled={editLocked}
+              onClick={onClearTemplate}
+            >
+              {t('templates.clearButton')}
+            </button>
+          </div>
+          <dl className="dh-meta">
+            <dt>{t('templates.scopeLabel')}</dt>
+            <dd>
+              {selectedTemplate.siteRule.origin}
+              {selectedTemplate.siteRule.pathPrefix ?? ''}
+            </dd>
+          </dl>
+          <ul className="dh-field-list">
+            {selectedTemplate.fields.map((f) => (
+              <li key={f.id} className="dh-result-row">
+                <div className="dh-card-header">
+                  <strong className="dh-list-item-title">{f.name}</strong>
+                  <div className="dh-badge-group">
+                    <span className="dh-status dh-status-neutral">
+                      {f.dataType === 'number'
+                        ? t('fields.typeNumber')
+                        : f.dataType === 'url'
+                          ? t('fields.typeUrl')
+                          : t('fields.typeText')}
+                    </span>
+                    {f.warnings.includes('fragile-selector') && (
+                      <span className="dh-status dh-status-warning">{t('fields.fragileBadge')}</span>
+                    )}
+                  </div>
+                </div>
+                <code className="dh-code-block">{f.selector}</code>
+              </li>
+            ))}
+          </ul>
+          <div className="dh-actions">
+            <button
+              type="button"
+              className="dh-btn dh-btn-primary"
+              disabled={!canInteract || busy || editLocked}
+              onClick={onExtractFields}
+            >
+              {extracting ? t('fields.extracting') : t('fields.extractButton')}
+            </button>
+          </div>
+          {extractError && (
+            <p className="dh-alert dh-alert-error" role="alert">
+              {extractError}
+            </p>
+          )}
+        </section>
+      ) : (
       <section className="dh-card" aria-labelledby="dh-fields-heading">
         <div className="dh-card-header">
           <h2 id="dh-fields-heading" className="dh-card-title">
@@ -266,7 +440,106 @@ export function FieldPickerView({
           >
             {extracting ? t('fields.extracting') : t('fields.extractButton')}
           </button>
+          <button
+            type="button"
+            className="dh-btn"
+            disabled={!canOpenSaveTemplate}
+            onClick={() => onToggleTemplateSaveOpen(!templateSaveOpen)}
+          >
+            {templateSaveOpen ? t('templates.saveCancelButton') : t('templates.saveOpenButton')}
+          </button>
         </div>
+
+        {hasSuspiciousSelectors && (
+          <p className="dh-alert dh-alert-warning" role="status">
+            {t('templates.errorSuspiciousSelector')}
+          </p>
+        )}
+
+        {templateFeedback && (
+          <p
+            className={`dh-alert ${templateFeedback.kind === 'error' ? 'dh-alert-error' : 'dh-alert-success'}`}
+            role={templateFeedback.kind === 'error' ? 'alert' : 'status'}
+          >
+            {templateFeedback.message}
+          </p>
+        )}
+
+        {templateSaveOpen && (
+          <div className="dh-field-card" aria-labelledby="dh-save-template-heading">
+            <h3 id="dh-save-template-heading" className="dh-card-title">
+              {t('templates.saveHeading')}
+            </h3>
+            <label className="dh-field">
+              <span>{t('templates.nameLabel')}</span>
+              <input
+                type="text"
+                className="dh-input"
+                maxLength={MAX_TEMPLATE_NAME_CHARS}
+                placeholder={t('templates.namePlaceholder')}
+                value={templateName}
+                disabled={savingTemplate}
+                onChange={(event) => onChangeTemplateName(event.target.value)}
+              />
+            </label>
+            <dl className="dh-meta">
+              <dt>{t('templates.originLabel')}</dt>
+              <dd>{currentOrigin ?? '—'}</dd>
+            </dl>
+            <label className="dh-field">
+              <span>{t('templates.pathPrefixLabel')}</span>
+              <input
+                type="text"
+                className="dh-input"
+                maxLength={MAX_PATH_PREFIX_CHARS}
+                placeholder={t('templates.pathPrefixPlaceholder')}
+                value={templatePathPrefix}
+                disabled={savingTemplate}
+                onChange={(event) => onChangeTemplatePathPrefix(event.target.value)}
+              />
+            </label>
+            <p className="dh-text-muted">{t('templates.pathPrefixHint')}</p>
+            {!normalizedPrefixCheck.ok && (
+              <p className="dh-alert dh-alert-error" role="alert">
+                {t('templates.errorInvalidScope')}
+              </p>
+            )}
+            <p className="dh-text-muted">{t('templates.rulesLabel')}:</p>
+            <ul className="dh-list">
+              {fields.map((f) => (
+                <li key={f.id} className="dh-list-item-meta">
+                  <strong>{f.name}</strong> ({f.extractionType} → {f.dataType}):{' '}
+                  <code>{f.selection?.preview.selector ?? '—'}</code>
+                </li>
+              ))}
+            </ul>
+            <label className="dh-checkbox-row">
+              <input
+                type="checkbox"
+                checked={templateScopeConfirmed}
+                disabled={savingTemplate}
+                onChange={(event) => onToggleTemplateScopeConfirm(event.target.checked)}
+              />
+              <span>{t('templates.scopeConfirm', { scope: templateScopeText })}</span>
+            </label>
+            <div className="dh-actions">
+              <button
+                type="button"
+                className="dh-btn dh-btn-primary dh-btn-small"
+                disabled={
+                  !canOpenSaveTemplate ||
+                  savingTemplate ||
+                  !templateScopeConfirmed ||
+                  !normalizedPrefixCheck.ok ||
+                  templateName.trim().length === 0
+                }
+                onClick={onSaveTemplate}
+              >
+                {savingTemplate ? t('templates.saving') : t('templates.saveConfirmButton')}
+              </button>
+            </div>
+          </div>
+        )}
 
         {atMaxFields && (
           <p className="dh-alert dh-alert-warning" role="status">
@@ -552,6 +825,7 @@ export function FieldPickerView({
           </ul>
         )}
       </section>
+      )}
 
       <section className="dh-card" aria-labelledby="dh-structured-preview-heading">
         <div className="dh-card-header">
@@ -587,6 +861,18 @@ export function FieldPickerView({
             <dl className="dh-meta">
               <dt>{t('capture.titleLabel')}</dt>
               <dd className="dh-meta-plain">{structuredPreview.snapshot.pageTitle || '—'}</dd>
+              {structuredPreview.snapshot.template && (
+                <>
+                  <dt>{t('templates.provenanceLabel')}</dt>
+                  <dd className="dh-meta-plain">
+                    {structuredPreview.snapshot.template.templateName} (
+                    {t('templates.revisionLabel', {
+                      rev: structuredPreview.snapshot.template.templateRevision,
+                    })}
+                    )
+                  </dd>
+                </>
+              )}
               {structuredPreview.snapshot.sanitizedUrl && (
                 <>
                   <dt>{t('capture.sourceLabel')}</dt>
