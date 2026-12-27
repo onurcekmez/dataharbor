@@ -1,4 +1,15 @@
 import { useTranslation } from 'react-i18next';
+import {
+  MAX_FIELDS,
+  MAX_FIELD_NAME_CHARS,
+  hasDuplicateFieldName,
+  normalizeFieldName,
+  type ExtractedFieldResult,
+  type FieldDataType,
+  type FieldExtractionType,
+  type NumberLocale,
+  type StructuredPreviewSnapshot,
+} from '../core/contracts/fields';
 import type { PageContextToken } from '../core/contracts/messages';
 import type { SelectionPreview } from '../core/contracts/selection';
 
@@ -8,32 +19,85 @@ export interface SelectedElementState {
   isStale: boolean;
 }
 
+export interface FieldDraft {
+  id: string;
+  name: string;
+  extractionType: FieldExtractionType;
+  dataType: FieldDataType;
+  numberLocale: NumberLocale;
+  selection: SelectedElementState | null;
+  validating: boolean;
+  error: string | null;
+}
+
+export type PreviewStaleReason = 'page-changed' | 'fields-changed';
+
+export interface StructuredPreviewState {
+  snapshot: StructuredPreviewSnapshot;
+  staleReason: PreviewStaleReason | null;
+}
+
 interface FieldPickerViewProps {
   canInteract: boolean;
-  selecting: boolean;
+  fields: FieldDraft[];
+  pickingFieldId: string | null;
   busy: boolean;
-  validating: boolean;
-  selected: SelectedElementState | null;
+  extracting: boolean;
+  structuredPreview: StructuredPreviewState | null;
   errorMessage: string | null;
+  extractError: string | null;
   statusMessage: string | null;
-  onStartSelection: () => void;
+  onAddField: () => void;
+  onRenameField: (fieldId: string, name: string) => void;
+  onUpdateFieldType: (
+    fieldId: string,
+    patch: Partial<Pick<FieldDraft, 'extractionType' | 'dataType' | 'numberLocale'>>,
+  ) => void;
+  onMoveField: (fieldId: string, direction: 'up' | 'down') => void;
+  onRemoveField: (fieldId: string) => void;
+  onStartSelection: (fieldId: string) => void;
   onCancelSelection: () => void;
-  onValidateSelector: () => void;
+  onValidateSelector: (fieldId: string) => void;
+  onExtractFields: () => void;
+}
+
+function getFieldNameIssue(fields: FieldDraft[], field: FieldDraft): 'empty' | 'duplicate' | null {
+  const normalized = normalizeFieldName(field.name);
+  if (!normalized) {
+    return 'empty';
+  }
+  if (hasDuplicateFieldName(fields, normalized, field.id)) {
+    return 'duplicate';
+  }
+  return null;
 }
 
 export function FieldPickerView({
   canInteract,
-  selecting,
+  fields,
+  pickingFieldId,
   busy,
-  validating,
-  selected,
+  extracting,
+  structuredPreview,
   errorMessage,
+  extractError,
   statusMessage,
+  onAddField,
+  onRenameField,
+  onUpdateFieldType,
+  onMoveField,
+  onRemoveField,
   onStartSelection,
   onCancelSelection,
   onValidateSelector,
+  onExtractFields,
 }: FieldPickerViewProps) {
   const { t } = useTranslation();
+  const isPicking = pickingFieldId !== null;
+  const hasNameIssues = fields.some((field) => getFieldNameIssue(fields, field) !== null);
+  const hasUnselectedFields = fields.some((field) => !field.selection?.preview.selector);
+  const hasStaleSelections = fields.some((field) => Boolean(field.selection?.isStale));
+  const atMaxFields = fields.length >= MAX_FIELDS;
 
   const strategyLabel = (strategy: SelectionPreview['strategy']): string => {
     if (strategy === 'id') return t('fields.strategyId');
@@ -43,11 +107,33 @@ export function FieldPickerView({
     return t('fields.strategyStructural');
   };
 
+  const warningLabel = (warning: string): string | null => {
+    if (warning === 'fragile-selector') return t('fields.warningFragile');
+    if (warning === 'target-removed') return t('fields.warningTargetRemoved');
+    if (warning === 'target-hidden') return t('fields.warningTargetHidden');
+    if (warning === 'target-replaced') return t('fields.warningTargetReplaced');
+    if (warning === 'multiple-links-skipped') return t('fields.warningMultipleLinks');
+    if (warning === 'multiple-images-skipped') return t('fields.warningMultipleImages');
+    if (warning === 'unsafe-link-skipped') return t('fields.warningUnsafeLink');
+    if (warning === 'unsafe-image-skipped') return t('fields.warningUnsafeImage');
+    if (warning === 'missing-match') return t('fields.warningMissingMatch');
+    if (warning === 'missing-value') return t('fields.warningMissingValue');
+    if (warning === 'multiple-matches') return t('fields.warningMultipleMatches');
+    if (warning === 'invalid-number') return t('fields.warningInvalidNumber');
+    if (warning === 'number-precision-loss') return t('fields.warningNumberPrecision');
+    if (warning === 'invalid-url') return t('fields.warningInvalidUrl');
+    if (warning === 'excluded-target') return t('fields.warningExcludedTarget');
+    if (warning === 'value-too-large') return t('fields.warningValueTooLarge');
+    if (warning === 'total-size-limit-exceeded') return t('fields.warningTotalLimit');
+    if (warning === 'invalid-selector-syntax' || warning === 'empty-selector' || warning === 'selector-too-long') {
+      return t('fields.matchInvalid');
+    }
+    return null;
+  };
+
   const renderMatchBadge = (preview: SelectionPreview) => {
     if (preview.status === 'unique') {
-      return (
-        <span className="dh-status dh-status-ready">{t('fields.matchUnique')}</span>
-      );
+      return <span className="dh-status dh-status-ready">{t('fields.matchUnique')}</span>;
     }
     if (preview.status === 'ambiguous') {
       return (
@@ -57,47 +143,125 @@ export function FieldPickerView({
       );
     }
     if (preview.status === 'missing') {
-      return (
-        <span className="dh-status dh-status-error">{t('fields.matchMissing')}</span>
-      );
+      return <span className="dh-status dh-status-error">{t('fields.matchMissing')}</span>;
     }
     return <span className="dh-status dh-status-error">{t('fields.matchInvalid')}</span>;
   };
 
+  const renderResultBadge = (result: ExtractedFieldResult) => {
+    if (result.status === 'ok') {
+      return <span className="dh-status dh-status-ready">{t('fields.resultOk')}</span>;
+    }
+    if (result.status === 'missing') {
+      return <span className="dh-status dh-status-warning">{t('fields.resultMissing')}</span>;
+    }
+    if (result.status === 'ambiguous') {
+      return (
+        <span className="dh-status dh-status-error">
+          {result.matchCount > 1
+            ? t('fields.matchAmbiguous', { count: result.matchCount })
+            : t('fields.resultAmbiguous')}
+        </span>
+      );
+    }
+    if (result.status === 'invalid-number') {
+      return <span className="dh-status dh-status-warning">{t('fields.resultInvalidNumber')}</span>;
+    }
+    if (result.status === 'invalid-url') {
+      return <span className="dh-status dh-status-warning">{t('fields.resultInvalidUrl')}</span>;
+    }
+    if (result.status === 'excluded-target') {
+      return <span className="dh-status dh-status-error">{t('fields.resultExcluded')}</span>;
+    }
+    if (result.status === 'limit-exceeded') {
+      return <span className="dh-status dh-status-error">{t('fields.resultLimitExceeded')}</span>;
+    }
+    return <span className="dh-status dh-status-error">{t('fields.matchInvalid')}</span>;
+  };
+
+  const pickingField = fields.find((f) => f.id === pickingFieldId) ?? null;
+
   return (
     <>
       <section className="dh-card" aria-labelledby="dh-fields-heading">
-        <h2 id="dh-fields-heading" className="dh-card-title">
-          {t('fields.heading')}
-        </h2>
+        <div className="dh-card-header">
+          <h2 id="dh-fields-heading" className="dh-card-title">
+            {t('fields.heading')}
+          </h2>
+          <span className="dh-text-muted">
+            {t('fields.countLabel', { count: fields.length, max: MAX_FIELDS })}
+          </span>
+        </div>
         <p className="dh-text-muted">{t('fields.description')}</p>
+
         <div className="dh-actions">
-          {!selecting && (
+          <button
+            type="button"
+            className="dh-btn"
+            disabled={atMaxFields || isPicking || extracting}
+            onClick={onAddField}
+          >
+            {t('fields.addButton')}
+          </button>
+          <button
+            type="button"
+            className="dh-btn dh-btn-primary"
+            disabled={
+              !canInteract ||
+              isPicking ||
+              busy ||
+              extracting ||
+              fields.length === 0 ||
+              hasNameIssues ||
+              hasUnselectedFields ||
+              hasStaleSelections
+            }
+            onClick={onExtractFields}
+          >
+            {extracting ? t('fields.extracting') : t('fields.extractButton')}
+          </button>
+        </div>
+
+        {atMaxFields && (
+          <p className="dh-alert dh-alert-warning" role="status">
+            {t('fields.maxFieldsReached', { max: MAX_FIELDS })}
+          </p>
+        )}
+
+        {isPicking && (
+          <div className="dh-alert dh-alert-warning dh-picker-active-banner" role="status">
+            <span>
+              {t('fields.selectingForField', { name: pickingField?.name || t('fields.untitledField') })}
+            </span>
             <button
               type="button"
-              className="dh-btn dh-btn-primary"
-              disabled={!canInteract || busy}
-              onClick={onStartSelection}
-            >
-              {selected ? t('fields.reselectButton') : t('fields.startButton')}
-            </button>
-          )}
-          {selecting && (
-            <button
-              type="button"
-              className="dh-btn"
+              className="dh-btn dh-btn-small"
               disabled={busy}
               onClick={onCancelSelection}
             >
               {t('fields.cancelButton')}
             </button>
-          )}
-        </div>
-        {selecting && (
-          <p className="dh-text-muted" role="status">
-            {t('fields.selectingHint')}
+          </div>
+        )}
+
+        {hasNameIssues && fields.length > 0 && (
+          <p className="dh-alert dh-alert-error" role="alert">
+            {t('fields.fixNamesHint')}
           </p>
         )}
+
+        {!hasNameIssues && hasUnselectedFields && fields.length > 0 && (
+          <p className="dh-alert dh-alert-warning" role="status">
+            {t('fields.selectAllHint')}
+          </p>
+        )}
+
+        {!hasNameIssues && !hasUnselectedFields && hasStaleSelections && canInteract && (
+          <p className="dh-alert dh-alert-warning" role="status">
+            {t('fields.reselectStaleHint')}
+          </p>
+        )}
+
         {statusMessage && (
           <p className="dh-text-muted" role="status">
             {statusMessage}
@@ -108,109 +272,337 @@ export function FieldPickerView({
             {errorMessage}
           </p>
         )}
+        {extractError && (
+          <p className="dh-alert dh-alert-error" role="alert">
+            {extractError}
+          </p>
+        )}
+
+        {fields.length === 0 && <p className="dh-text-muted">{t('fields.emptyFields')}</p>}
+
+        {fields.length > 0 && (
+          <ul className="dh-field-list">
+            {fields.map((field, index) => {
+              const nameIssue = getFieldNameIssue(fields, field);
+              const isThisPicking = pickingFieldId === field.id;
+              const sel = field.selection;
+              const selWarnings = sel?.preview.warnings ?? [];
+              const displayWarnings = selWarnings.filter((w) => warningLabel(w) !== null);
+
+              return (
+                <li key={field.id} className="dh-field-card" data-field-id={field.id}>
+                  <div className="dh-field-card-top">
+                    <label className="dh-field dh-field-name-input">
+                      <span className="dh-sr-only">{t('fields.nameLabel')}</span>
+                      <input
+                        type="text"
+                        className="dh-input"
+                        maxLength={MAX_FIELD_NAME_CHARS}
+                        placeholder={t('fields.namePlaceholder')}
+                        aria-label={t('fields.nameLabel')}
+                        aria-invalid={nameIssue !== null}
+                        value={field.name}
+                        disabled={extracting}
+                        onChange={(event) => onRenameField(field.id, event.target.value)}
+                      />
+                    </label>
+                    <div className="dh-field-order-controls">
+                      <button
+                        type="button"
+                        className="dh-btn dh-btn-small"
+                        aria-label={t('fields.moveUpAria', { name: field.name || t('fields.untitledField') })}
+                        title={t('fields.moveUp')}
+                        disabled={index === 0 || extracting || isPicking}
+                        onClick={() => onMoveField(field.id, 'up')}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        className="dh-btn dh-btn-small"
+                        aria-label={t('fields.moveDownAria', { name: field.name || t('fields.untitledField') })}
+                        title={t('fields.moveDown')}
+                        disabled={index === fields.length - 1 || extracting || isPicking}
+                        onClick={() => onMoveField(field.id, 'down')}
+                      >
+                        ↓
+                      </button>
+                      <button
+                        type="button"
+                        className="dh-btn dh-btn-small"
+                        aria-label={t('fields.removeAria', { name: field.name || t('fields.untitledField') })}
+                        title={t('fields.removeButton')}
+                        disabled={extracting}
+                        onClick={() => onRemoveField(field.id)}
+                      >
+                        {t('fields.removeButton')}
+                      </button>
+                    </div>
+                  </div>
+
+                  {nameIssue === 'empty' && (
+                    <p className="dh-field-inline-error" role="alert">
+                      {t('fields.errorEmptyName')}
+                    </p>
+                  )}
+                  {nameIssue === 'duplicate' && (
+                    <p className="dh-field-inline-error" role="alert">
+                      {t('fields.errorDuplicateName')}
+                    </p>
+                  )}
+
+                  <div className="dh-field-type-grid">
+                    <label className="dh-field">
+                      <span>{t('fields.extractionTypeLabel')}</span>
+                      <select
+                        className="dh-select"
+                        value={field.extractionType}
+                        disabled={extracting}
+                        onChange={(event) =>
+                          onUpdateFieldType(field.id, {
+                            extractionType: event.target.value as FieldExtractionType,
+                          })
+                        }
+                      >
+                        <option value="visible-text">{t('fields.extVisibleText')}</option>
+                        <option value="link-url">{t('fields.extLinkUrl')}</option>
+                        <option value="image-url">{t('fields.extImageUrl')}</option>
+                      </select>
+                    </label>
+                    <label className="dh-field">
+                      <span>{t('fields.dataTypeLabel')}</span>
+                      <select
+                        className="dh-select"
+                        value={field.dataType}
+                        disabled={extracting}
+                        onChange={(event) =>
+                          onUpdateFieldType(field.id, {
+                            dataType: event.target.value as FieldDataType,
+                          })
+                        }
+                      >
+                        <option value="text">{t('fields.typeText')}</option>
+                        <option value="number">{t('fields.typeNumber')}</option>
+                        <option value="url">{t('fields.typeUrl')}</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  {field.dataType === 'number' && (
+                    <label className="dh-field">
+                      <span>{t('fields.numberLocaleLabel')}</span>
+                      <select
+                        className="dh-select"
+                        value={field.numberLocale}
+                        disabled={extracting}
+                        onChange={(event) =>
+                          onUpdateFieldType(field.id, {
+                            numberLocale: event.target.value as NumberLocale,
+                          })
+                        }
+                      >
+                        <option value="en">{t('fields.numberLocaleEn')}</option>
+                        <option value="tr">{t('fields.numberLocaleTr')}</option>
+                      </select>
+                    </label>
+                  )}
+
+                  <div className="dh-field-match-row">
+                    {sel ? (
+                      renderMatchBadge(sel.preview)
+                    ) : (
+                      <span className="dh-status dh-status-neutral">{t('fields.notSelected')}</span>
+                    )}
+                    {sel?.isStale && (
+                      <span className="dh-status dh-status-warning">{t('fields.staleBadge')}</span>
+                    )}
+                    {sel?.preview.warnings.includes('fragile-selector') && (
+                      <span className="dh-status dh-status-warning">{t('fields.fragileBadge')}</span>
+                    )}
+                  </div>
+
+                  {sel && (
+                    <dl className="dh-meta">
+                      <dt>{t('fields.selectorLabel')}</dt>
+                      <dd className="dh-code-block">{sel.preview.selector || '—'}</dd>
+                      <dt>{t('fields.strategyLabel')}</dt>
+                      <dd className="dh-meta-plain">{strategyLabel(sel.preview.strategy)}</dd>
+                      <dt>{t('fields.shortPreviewLabel')}</dt>
+                      <dd className="dh-meta-plain">
+                        {field.extractionType === 'link-url'
+                          ? sel.preview.linkUrl || '—'
+                          : field.extractionType === 'image-url'
+                            ? sel.preview.imageUrl || '—'
+                            : sel.preview.textPreview || '—'}
+                      </dd>
+                    </dl>
+                  )}
+
+                  {displayWarnings.map((warning) => {
+                    const text = warningLabel(warning);
+                    const isError =
+                      warning === 'target-removed' ||
+                      warning === 'target-hidden' ||
+                      warning === 'target-replaced';
+                    return (
+                      <p
+                        key={warning}
+                        className={`dh-alert ${isError ? 'dh-alert-error' : 'dh-alert-warning'}`}
+                        role={isError ? 'alert' : 'status'}
+                      >
+                        {text}
+                      </p>
+                    );
+                  })}
+
+                  {field.error && (
+                    <p className="dh-alert dh-alert-error" role="alert">
+                      {field.error}
+                    </p>
+                  )}
+
+                  <div className="dh-actions">
+                    {isThisPicking ? (
+                      <button
+                        type="button"
+                        className="dh-btn dh-btn-small"
+                        disabled={busy}
+                        onClick={onCancelSelection}
+                      >
+                        {t('fields.cancelButton')}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="dh-btn dh-btn-small"
+                        disabled={!canInteract || busy || isPicking || extracting}
+                        onClick={() => onStartSelection(field.id)}
+                      >
+                        {sel ? t('fields.reselectButton') : t('fields.pickButton')}
+                      </button>
+                    )}
+                    {sel && (
+                      <button
+                        type="button"
+                        className="dh-btn dh-btn-small"
+                        disabled={
+                          !canInteract ||
+                          sel.isStale ||
+                          busy ||
+                          isPicking ||
+                          extracting ||
+                          field.validating ||
+                          !sel.preview.selector
+                        }
+                        onClick={() => onValidateSelector(field.id)}
+                      >
+                        {field.validating ? t('fields.validating') : t('fields.validateButton')}
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </section>
 
-      <section className="dh-card" aria-labelledby="dh-selected-heading">
+      <section className="dh-card" aria-labelledby="dh-structured-preview-heading">
         <div className="dh-card-header">
-          <h2 id="dh-selected-heading" className="dh-card-title">
-            {t('fields.previewHeading')}
+          <h2 id="dh-structured-preview-heading" className="dh-card-title">
+            {t('fields.structuredPreviewHeading')}
           </h2>
-          {selected && renderMatchBadge(selected.preview)}
+          {structuredPreview && (
+            <span className="dh-text-muted">
+              {t('capture.charsLabel', {
+                count: structuredPreview.snapshot.totalChars,
+                max: structuredPreview.snapshot.maxTotalChars,
+              })}
+            </span>
+          )}
         </div>
 
-        {!selected && <p className="dh-text-muted">{t('fields.emptyPreview')}</p>}
+        {!structuredPreview && (
+          <p className="dh-text-muted">{t('fields.emptyStructuredPreview')}</p>
+        )}
 
-        {selected && (
+        {structuredPreview && (
           <>
-            {selected.isStale && (
+            {structuredPreview.staleReason === 'page-changed' && (
               <p className="dh-alert dh-alert-warning" role="status">
                 {t('context.stale')}
               </p>
             )}
+            {structuredPreview.staleReason === 'fields-changed' && (
+              <p className="dh-alert dh-alert-warning" role="status">
+                {t('fields.previewOutdatedFields')}
+              </p>
+            )}
             <dl className="dh-meta">
-              <dt>{t('fields.tagLabel')}</dt>
-              <dd>{selected.preview.tagName}</dd>
-              <dt>{t('fields.strategyLabel')}</dt>
-              <dd className="dh-meta-plain">{strategyLabel(selected.preview.strategy)}</dd>
-              <dt>{t('fields.selectorLabel')}</dt>
-              <dd className="dh-code-block">{selected.preview.selector || '—'}</dd>
+              <dt>{t('capture.titleLabel')}</dt>
+              <dd className="dh-meta-plain">{structuredPreview.snapshot.pageTitle || '—'}</dd>
+              {structuredPreview.snapshot.sanitizedUrl && (
+                <>
+                  <dt>{t('capture.sourceLabel')}</dt>
+                  <dd>{structuredPreview.snapshot.sanitizedUrl}</dd>
+                </>
+              )}
             </dl>
-            <div className="dh-field">
-              <span>{t('fields.textLabel')}</span>
-              <pre className="dh-pre dh-pre-compact">{selected.preview.textPreview || '—'}</pre>
-            </div>
-            {(selected.preview.linkUrl || selected.preview.imageUrl) && (
-              <dl className="dh-meta">
-                {selected.preview.linkUrl && (
-                  <>
-                    <dt>{t('fields.linkLabel')}</dt>
-                    <dd>{selected.preview.linkUrl}</dd>
-                  </>
-                )}
-                {selected.preview.imageUrl && (
-                  <>
-                    <dt>{t('fields.imageLabel')}</dt>
-                    <dd>{selected.preview.imageUrl}</dd>
-                  </>
-                )}
-              </dl>
-            )}
-            {selected.preview.warnings.includes('fragile-selector') && (
-              <p className="dh-alert dh-alert-warning" role="status">
-                {t('fields.warningFragile')}
-              </p>
-            )}
-            {selected.preview.warnings.includes('target-removed') && (
+            {structuredPreview.snapshot.warnings.includes('total-size-limit-exceeded') && (
               <p className="dh-alert dh-alert-error" role="alert">
-                {t('fields.warningTargetRemoved')}
+                {t('fields.warningTotalLimit')}
               </p>
             )}
-            {selected.preview.warnings.includes('target-hidden') && (
-              <p className="dh-alert dh-alert-error" role="alert">
-                {t('fields.warningTargetHidden')}
-              </p>
-            )}
-            {selected.preview.warnings.includes('target-replaced') && (
-              <p className="dh-alert dh-alert-error" role="alert">
-                {t('fields.warningTargetReplaced')}
-              </p>
-            )}
-            {selected.preview.warnings.includes('multiple-links-skipped') && (
-              <p className="dh-alert dh-alert-warning" role="status">
-                {t('fields.warningMultipleLinks')}
-              </p>
-            )}
-            {selected.preview.warnings.includes('multiple-images-skipped') && (
-              <p className="dh-alert dh-alert-warning" role="status">
-                {t('fields.warningMultipleImages')}
-              </p>
-            )}
-            {selected.preview.warnings.includes('unsafe-link-skipped') && (
-              <p className="dh-alert dh-alert-warning" role="status">
-                {t('fields.warningUnsafeLink')}
-              </p>
-            )}
-            {selected.preview.warnings.includes('unsafe-image-skipped') && (
-              <p className="dh-alert dh-alert-warning" role="status">
-                {t('fields.warningUnsafeImage')}
-              </p>
-            )}
-            <div className="dh-actions">
-              <button
-                type="button"
-                className="dh-btn dh-btn-small"
-                disabled={
-                  !canInteract ||
-                  selected.isStale ||
-                  busy ||
-                  validating ||
-                  !selected.preview.selector
-                }
-                onClick={onValidateSelector}
-              >
-                {validating ? t('fields.validating') : t('fields.validateButton')}
-              </button>
-            </div>
+            <ul className="dh-field-list">
+              {structuredPreview.snapshot.fields.map((result) => (
+                <li key={result.fieldId} className="dh-result-row">
+                  <div className="dh-card-header">
+                    <strong className="dh-list-item-title">{result.name}</strong>
+                    <div className="dh-badge-group">
+                      {renderResultBadge(result)}
+                      {result.warnings.includes('fragile-selector') && (
+                        <span className="dh-status dh-status-warning">{t('fields.fragileBadge')}</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="dh-result-value">
+                    {result.status === 'ok' ? (
+                      result.extractionType === 'visible-text' && result.dataType === 'text' ? (
+                        <pre className="dh-pre dh-pre-compact">{String(result.value)}</pre>
+                      ) : (
+                        <code className="dh-code-block">{String(result.value)}</code>
+                      )
+                    ) : (
+                      <span className="dh-null-value">null</span>
+                    )}
+                  </div>
+                  {result.rawValue !== null && (
+                    <dl className="dh-meta">
+                      <dt>{t('fields.rawValueLabel')}</dt>
+                      <dd className="dh-meta-plain">{result.rawValue}</dd>
+                    </dl>
+                  )}
+                  {result.warnings.map((w) => {
+                    const label = warningLabel(w);
+                    if (!label) return null;
+                    const isErr =
+                      w === 'multiple-matches' ||
+                      w === 'excluded-target' ||
+                      w === 'value-too-large' ||
+                      w === 'total-size-limit-exceeded';
+                    return (
+                      <p
+                        key={w}
+                        className={`dh-alert ${isErr ? 'dh-alert-error' : 'dh-alert-warning'}`}
+                        role={isErr ? 'alert' : 'status'}
+                      >
+                        {label}
+                      </p>
+                    );
+                  })}
+                </li>
+              ))}
+            </ul>
           </>
         )}
       </section>

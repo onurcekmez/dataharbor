@@ -8,6 +8,11 @@ import {
   type CaptureStrategy,
 } from './storage';
 import { PickerMessagesSchema, SelectionPreviewSchema } from './selection';
+import {
+  FieldExtractionRequestItemSchema,
+  MAX_FIELDS,
+  StructuredPreviewSnapshotSchema,
+} from './fields';
 import { MAX_SELECTOR_LENGTH } from '../extraction/selectorEngine';
 
 export { CaptureModeSchema, CaptureStrategySchema, sanitizePageUrl };
@@ -96,6 +101,18 @@ export const ValidateSelectorRequestSchema = z.object({
   context: PageContextTokenSchema,
 });
 
+export const ExtractFieldsRequestSchema = z.object({
+  type: z.literal('EXTRACT_FIELDS'),
+  fields: z.array(FieldExtractionRequestItemSchema).min(1).max(MAX_FIELDS),
+  context: PageContextTokenSchema,
+});
+
+export const ReleaseSelectionRefRequestSchema = z.object({
+  type: z.literal('RELEASE_SELECTION_REF'),
+  selectionRefId: z.string().min(1).max(128),
+  context: PageContextTokenSchema,
+});
+
 export const ElementSelectedEventSchema = z.object({
   type: z.literal('ELEMENT_SELECTED'),
   context: PageContextTokenSchema,
@@ -124,6 +141,8 @@ export const RuntimeRequestSchema = z.discriminatedUnion('type', [
   StartSelectionRequestSchema,
   CancelSelectionRequestSchema,
   ValidateSelectorRequestSchema,
+  ExtractFieldsRequestSchema,
+  ReleaseSelectionRefRequestSchema,
   CheckSelectionLeaseRequestSchema,
   ElementSelectedEventSchema,
   SelectionCancelledEventSchema,
@@ -192,6 +211,25 @@ export const CaptureTextResponseSchema = z.object({
   message: z.string().optional(),
 });
 export type CaptureTextResponse = z.infer<typeof CaptureTextResponseSchema>;
+
+export const ExtractFieldsStatusSchema = z.enum([
+  'extracted',
+  'stale-context',
+  'permission-denied',
+  'unsupported-page',
+  'limit-exceeded',
+  'error',
+]);
+export type ExtractFieldsStatus = z.infer<typeof ExtractFieldsStatusSchema>;
+
+export const ExtractFieldsResponseSchema = z.object({
+  ok: z.boolean(),
+  status: ExtractFieldsStatusSchema,
+  context: PageContextTokenSchema,
+  snapshot: StructuredPreviewSnapshotSchema.optional(),
+  message: z.string().optional(),
+});
+export type ExtractFieldsResponse = z.infer<typeof ExtractFieldsResponseSchema>;
 
 export const ProbeResultStatusSchema = z.enum([
   'active',

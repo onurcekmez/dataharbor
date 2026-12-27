@@ -40,6 +40,8 @@ export interface ElementPickerController {
     reason?: 'token-mismatch';
   };
   validate: (selector: string, selectionRefId?: string) => SelectorValidationResult;
+  resolveRef: (selectionRefId: string) => Element | null;
+  releaseRef: (selectionRefId: string) => void;
   isMounted: () => boolean;
   getHighlightedRect: () => { top: number; left: number; width: number; height: number } | null;
 }
@@ -54,7 +56,8 @@ const DEFAULT_PICKER_MESSAGES: PickerMessages = {
 };
 
 const UNSUPPORTED_TAGS = new Set(['IFRAME', 'FRAME', 'OBJECT', 'EMBED', 'CANVAS']);
-const MAX_EPHEMERAL_REFS = 16;
+// Must be >= MAX_FIELDS (25) with headroom so reselecting one field does not evict other active refs.
+export const MAX_EPHEMERAL_REFS = 32;
 
 function createRefId(): string {
   if (globalThis.crypto?.randomUUID) {
@@ -91,17 +94,21 @@ export function createElementPickerController(callbacks: PickerCallbacks): Eleme
   let navigationHandler: (() => void) | null = null;
 
   const rememberElement = (el: Element): string => {
-    const id = createRefId();
-    elementRefs.set(id, new WeakRef(el));
-    // Prune oldest/dead references so memory stays bounded.
+    // First remove garbage-collected refs, then enforce capacity strictly on oldest entries.
     for (const [key, ref] of elementRefs.entries()) {
-      if (!ref.deref() || elementRefs.size > MAX_EPHEMERAL_REFS) {
+      if (!ref.deref()) {
         elementRefs.delete(key);
       }
-      if (elementRefs.size <= MAX_EPHEMERAL_REFS && ref.deref()) {
+    }
+    while (elementRefs.size >= MAX_EPHEMERAL_REFS) {
+      const oldestKey = elementRefs.keys().next().value;
+      if (oldestKey === undefined) {
         break;
       }
+      elementRefs.delete(oldestKey);
     }
+    const id = createRefId();
+    elementRefs.set(id, new WeakRef(el));
     return id;
   };
 
@@ -546,6 +553,17 @@ export function createElementPickerController(callbacks: PickerCallbacks): Eleme
       }
 
       return validateSelector(selector, document);
+    },
+    resolveRef(selectionRefId: string): Element | null {
+      const el = elementRefs.get(selectionRefId)?.deref() ?? null;
+      if (!el) {
+        elementRefs.delete(selectionRefId);
+        return null;
+      }
+      return el;
+    },
+    releaseRef(selectionRefId: string): void {
+      elementRefs.delete(selectionRefId);
     },
     isMounted() {
       return Boolean(ownedHost && ownedHost.isConnected);

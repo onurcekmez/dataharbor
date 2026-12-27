@@ -388,7 +388,7 @@ export function generateAndVerifySelector(
   };
 }
 
-function sanitizeSafeHttpLink(raw: string | null, baseUrl: string): string | null {
+export function sanitizeSafeHttpLink(raw: string | null, baseUrl: string): string | null {
   if (!raw) {
     return null;
   }
@@ -407,7 +407,7 @@ function sanitizeSafeHttpLink(raw: string | null, baseUrl: string): string | nul
   }
 }
 
-function findSingleVisibleCandidate(
+export function findSingleVisibleCandidate(
   root: Element,
   selector: 'a[href]' | 'img[src]',
   attrName: 'href' | 'src',

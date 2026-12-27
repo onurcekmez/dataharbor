@@ -1,15 +1,18 @@
 import {
   ActiveContextPayloadSchema,
   CaptureTextResponseSchema,
+  ExtractFieldsResponseSchema,
   ProbeResponseSchema,
   RuntimeRequestSchema,
   checkContextMatch,
   type ActiveContextPayload,
   type CaptureMode,
   type CaptureTextResponse,
+  type ExtractFieldsResponse,
   type PageContextToken,
   type ProbeResponse,
 } from '../src/core/contracts/messages';
+import type { FieldExtractionRequestItem } from '../src/core/contracts/fields';
 import {
   ListDatasetsResponseSchema,
   ListRecordsResponseSchema,
@@ -705,6 +708,277 @@ async function runPickerOnTab(
   }
 }
 
+async function runFieldExtractionOnTab(
+  fields: FieldExtractionRequestItem[],
+  context: PageContextToken,
+): Promise<ExtractFieldsResponse> {
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(context.tabId);
+  } catch {
+    return ExtractFieldsResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      context,
+      message: 'tab-changed',
+    });
+  }
+
+  if (!tab.active) {
+    return ExtractFieldsResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      context,
+      message: 'tab-not-active',
+    });
+  }
+
+  const check = classifyTabUrl(tab.url);
+  if (!check.supported) {
+    return ExtractFieldsResponseSchema.parse({
+      ok: false,
+      status: check.reason === 'permission-missing' ? 'permission-denied' : 'unsupported-page',
+      context,
+      message: check.reason,
+    });
+  }
+
+  const currentPageUrl = tab.url ?? '';
+  const urlCheck = checkContextMatch(context, {
+    tabId: tab.id ?? -1,
+    frameId: context.frameId,
+    documentId: context.documentId,
+    pageUrl: currentPageUrl,
+  });
+  if (!urlCheck.matches) {
+    return ExtractFieldsResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      context,
+      message: urlCheck.reason,
+    });
+  }
+
+  // Strip optional `undefined` properties before passing args to chrome.scripting.executeScript.
+  const serializableFields = fields.map((field) => ({
+    id: field.id,
+    name: field.name,
+    selector: field.selector,
+    selectionRefId: field.selectionRefId ?? null,
+    extractionType: field.extractionType,
+    dataType: field.dataType,
+    numberLocale: field.numberLocale ?? null,
+    warnings: field.warnings ?? [],
+  }));
+
+  try {
+    const target = buildInjectionTarget(context);
+    const injected = await chrome.scripting.executeScript({
+      target,
+      files: ['content-fields.js'],
+    });
+    const firstInjection = injected[0] as
+      | (chrome.scripting.InjectionResult<unknown> & { documentId?: string })
+      | undefined;
+
+    const docCheck = checkContextMatch(context, {
+      tabId: tab.id ?? -1,
+      frameId: firstInjection?.frameId ?? context.frameId,
+      documentId: firstInjection?.documentId,
+      pageUrl: currentPageUrl,
+    });
+    if (!docCheck.matches) {
+      return ExtractFieldsResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        context,
+        message: docCheck.reason,
+      });
+    }
+
+    const [dispatch] = await chrome.scripting.executeScript({
+      target,
+      func: (
+        items: Array<{
+          id: string;
+          name: string;
+          selector: string;
+          selectionRefId: string | null;
+          extractionType: FieldExtractionRequestItem['extractionType'];
+          dataType: FieldExtractionRequestItem['dataType'];
+          numberLocale: 'en' | 'tr' | null;
+          warnings: string[];
+        }>,
+        expectedUrl: string,
+      ) => {
+        const api = (globalThis as Record<string, unknown>).__DATAHARBOR_FIELDS__ as
+          | {
+              extract: (
+                req: FieldExtractionRequestItem[],
+                url: string,
+              ) => Record<string, unknown>;
+            }
+          | undefined;
+        if (!api) {
+          return { ok: false, status: 'error', message: 'fields-extractor-not-ready' };
+        }
+        const normalizedItems: FieldExtractionRequestItem[] = items.map((item) => ({
+          id: item.id,
+          name: item.name,
+          selector: item.selector,
+          selectionRefId: item.selectionRefId ?? undefined,
+          extractionType: item.extractionType,
+          dataType: item.dataType,
+          numberLocale: item.numberLocale ?? undefined,
+          warnings: item.warnings,
+        }));
+        return api.extract(normalizedItems, expectedUrl);
+      },
+      args: [serializableFields, context.pageUrl],
+    });
+
+    const rawResult = dispatch?.result as Record<string, unknown> | undefined;
+    if (!rawResult || typeof rawResult !== 'object') {
+      return ExtractFieldsResponseSchema.parse({
+        ok: false,
+        status: 'error',
+        context,
+        message: 'empty-fields-result',
+      });
+    }
+
+    // Re-check tab and URL after extraction to reject stale responses.
+    const postTab = await chrome.tabs.get(context.tabId).catch(() => null);
+    const postCheck = postTab
+      ? checkContextMatch(context, {
+          tabId: postTab.id ?? -1,
+          frameId: context.frameId,
+          documentId: context.documentId,
+          pageUrl: postTab.url ?? '',
+        })
+      : { matches: false as const, reason: 'tab-changed' as const };
+    if (!postTab || !postTab.active || !postCheck.matches) {
+      return ExtractFieldsResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        context,
+        message: !postTab || !postTab.active ? 'tab-changed' : postCheck.matches ? 'tab-changed' : postCheck.reason,
+      });
+    }
+
+    if (rawResult.status === 'stale-context') {
+      return ExtractFieldsResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        context,
+        message: typeof rawResult.message === 'string' ? rawResult.message : 'url-changed',
+      });
+    }
+    if (rawResult.status === 'limit-exceeded') {
+      return ExtractFieldsResponseSchema.parse({
+        ok: false,
+        status: 'limit-exceeded',
+        context,
+        message: typeof rawResult.message === 'string' ? rawResult.message : 'limit-exceeded',
+      });
+    }
+    if (rawResult.status !== 'extracted' || rawResult.ok !== true) {
+      return ExtractFieldsResponseSchema.parse({
+        ok: false,
+        status: 'error',
+        context,
+        message: typeof rawResult.message === 'string' ? rawResult.message : 'fields-extract-failed',
+      });
+    }
+
+    return ExtractFieldsResponseSchema.parse({
+      ok: true,
+      status: 'extracted',
+      context,
+      snapshot: {
+        pageTitle: rawResult.pageTitle,
+        sanitizedUrl: rawResult.sanitizedUrl,
+        fields: rawResult.fields,
+        totalChars: rawResult.totalChars,
+        maxTotalChars: rawResult.maxTotalChars,
+        maxFieldChars: rawResult.maxFieldChars,
+        maxFields: rawResult.maxFields,
+        warnings: rawResult.warnings,
+        extractedAt: rawResult.extractedAt,
+      },
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const isPermission =
+      msg.includes('Cannot access contents') ||
+      msg.includes('Extensions manifest must request permission') ||
+      msg.includes('Missing host permission');
+    return ExtractFieldsResponseSchema.parse({
+      ok: false,
+      status: isPermission ? 'permission-denied' : 'error',
+      context,
+      message: msg,
+    });
+  }
+}
+
+async function releaseSelectionRefOnTab(
+  selectionRefId: string,
+  context: PageContextToken,
+): Promise<{ ok: boolean }> {
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(context.tabId);
+  } catch {
+    return { ok: false };
+  }
+
+  const check = classifyTabUrl(tab.url);
+  if (!check.supported) {
+    return { ok: false };
+  }
+
+  const urlCheck = checkContextMatch(context, {
+    tabId: tab.id ?? -1,
+    frameId: context.frameId,
+    documentId: context.documentId,
+    pageUrl: tab.url ?? '',
+  });
+  if (!urlCheck.matches) {
+    return { ok: false };
+  }
+
+  try {
+    const target = buildInjectionTarget(context);
+    const [res] = await chrome.scripting.executeScript({
+      target,
+      func: (refId: string, expectedUrl: string) => {
+        if (window.location.href !== expectedUrl) {
+          return false;
+        }
+        const api = (globalThis as Record<string, unknown>).__DATAHARBOR_PICKER__ as
+          | { releaseRef?: (id: string) => void }
+          | undefined;
+        if (!api?.releaseRef) {
+          return false;
+        }
+        api.releaseRef(refId);
+        return true;
+      },
+      args: [selectionRefId, context.pageUrl],
+    });
+    const injectionDoc = (
+      res as (chrome.scripting.InjectionResult<unknown> & { documentId?: string }) | undefined
+    )?.documentId;
+    if (context.documentId && injectionDoc && injectionDoc !== context.documentId) {
+      return { ok: false };
+    }
+    return { ok: res?.result === true };
+  } catch {
+    return { ok: false };
+  }
+}
+
 async function validateSelectorOnTab(
   selector: string,
   selectionRefId: string | undefined,
@@ -1194,6 +1468,29 @@ export default defineBackground(() => {
             }),
           ),
         );
+      return true;
+    }
+
+    if (request.type === 'EXTRACT_FIELDS') {
+      runFieldExtractionOnTab(request.fields, request.context)
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            ExtractFieldsResponseSchema.parse({
+              ok: false,
+              status: 'error',
+              context: request.context,
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'RELEASE_SELECTION_REF') {
+      releaseSelectionRefOnTab(request.selectionRefId, request.context)
+        .then(sendResponse)
+        .catch(() => sendResponse({ ok: false }));
       return true;
     }
 

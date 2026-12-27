@@ -438,3 +438,239 @@ test('background executes START_SELECTION and CANCEL_SELECTION through chrome.sc
     fs.rmSync(testExtDir, { recursive: true, force: true });
   }
 });
+
+test('background EXTRACT_FIELDS runs content-fields.js in real Chromium DOM with full text, EN/TR numbers, hidden filtering, and ambiguous rejection', async () => {
+  const longText = 'B'.repeat(380);
+  const fieldsHtml = `<!doctype html>
+    <html lang="en">
+      <head>
+        <meta charset="UTF-8" />
+        <title>Fields E2E Fixture</title>
+        <style>.css-hidden { display: none; }</style>
+      </head>
+      <body>
+        <main>
+          <div id="desc"><p>${longText}</p><span class="css-hidden">SECRET_HIDDEN</span></div>
+          <span id="price-en">1,250.75</span>
+          <span id="price-tr">1.250,75</span>
+          <span id="price-bad">$99.00</span>
+          <a id="apply" href="https://example.com/apply?token=secret#frag">Apply</a>
+          <span class="dup">First</span>
+          <span class="dup">Second</span>
+        </main>
+      </body>
+    </html>`;
+
+  const server = await new Promise<{ url: string; close: () => Promise<void> }>((resolve) => {
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(fieldsHtml);
+    });
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      resolve({
+        url: `http://127.0.0.1:${port}`,
+        close: () => new Promise((done) => srv.close(() => done())),
+      });
+    });
+  });
+
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-fields-'));
+  const testExtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-fields-ext-'));
+  fs.cpSync(EXTENSION_DIR, testExtDir, { recursive: true });
+  const testManifestPath = path.join(testExtDir, 'manifest.json');
+  const testManifest = JSON.parse(fs.readFileSync(testManifestPath, 'utf8')) as {
+    host_permissions?: string[];
+  };
+  testManifest.host_permissions = [`${server.url}/*`];
+  fs.writeFileSync(testManifestPath, JSON.stringify(testManifest));
+
+  const context = await chromium.launchPersistentContext(userDataDir, {
+    channel: 'chromium',
+    headless: true,
+    args: [`--disable-extensions-except=${testExtDir}`, `--load-extension=${testExtDir}`],
+  });
+
+  try {
+    let [sw] = context.serviceWorkers();
+    if (!sw) {
+      sw = await context.waitForEvent('serviceworker');
+    }
+    const extensionId = new URL(sw.url()).host;
+
+    const fixturePage = await context.newPage();
+    await fixturePage.goto(`${server.url}/detail`);
+    await fixturePage.bringToFront();
+
+    const panel = await context.newPage();
+    await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+
+    const tabId = await sw.evaluate(async (targetUrl: string) => {
+      const tabs = await chrome.tabs.query({ url: targetUrl });
+      return tabs[0]?.id ?? -1;
+    }, `${server.url}/detail`);
+    expect(tabId).toBeGreaterThan(-1);
+
+    await sw.evaluate(async (id: number) => {
+      await chrome.tabs.update(id, { active: true });
+    }, tabId);
+
+    const token = {
+      tabId,
+      frameId: 0,
+      pageUrl: `${server.url}/detail`,
+      requestId: 'e2e-fields-1',
+      sessionGen: 1,
+    };
+
+    const res = await panel.evaluate(async (ctx) => {
+      return chrome.runtime.sendMessage({
+        type: 'EXTRACT_FIELDS',
+        context: ctx,
+        fields: [
+          { id: 'f-desc', name: 'Description', selector: '#desc', extractionType: 'visible-text', dataType: 'text' },
+          { id: 'f-en', name: 'Price EN', selector: '#price-en', extractionType: 'visible-text', dataType: 'number', numberLocale: 'en' },
+          { id: 'f-tr', name: 'Price TR', selector: '#price-tr', extractionType: 'visible-text', dataType: 'number', numberLocale: 'tr' },
+          { id: 'f-bad', name: 'Bad Price', selector: '#price-bad', extractionType: 'visible-text', dataType: 'number', numberLocale: 'en' },
+          { id: 'f-link', name: 'Link', selector: '#apply', extractionType: 'link-url', dataType: 'url' },
+          { id: 'f-dup', name: 'Dup', selector: '.dup', extractionType: 'visible-text', dataType: 'text' },
+          { id: 'f-miss', name: 'Missing', selector: '.missing', extractionType: 'visible-text', dataType: 'text' },
+        ],
+      });
+    }, token);
+
+    expect(res.ok, JSON.stringify(res)).toBe(true);
+    expect(res.status).toBe('extracted');
+    expect(res.snapshot.fields[0].value).toBe(longText);
+    expect(res.snapshot.fields[0].value).not.toContain('SECRET_HIDDEN');
+    expect(res.snapshot.fields[1]).toMatchObject({ status: 'ok', value: 1250.75 });
+    expect(res.snapshot.fields[2]).toMatchObject({ status: 'ok', value: 1250.75 });
+    expect(res.snapshot.fields[3]).toMatchObject({ status: 'invalid-number', value: null, rawValue: '$99.00' });
+    expect(res.snapshot.fields[4]).toMatchObject({ status: 'ok', value: 'https://example.com/apply' });
+    expect(res.snapshot.fields[5]).toMatchObject({ status: 'ambiguous', matchCount: 2, value: null });
+    expect(res.snapshot.fields[6]).toMatchObject({ status: 'missing', value: null });
+
+    // Stale URL must be rejected without running extraction on a mismatched context.
+    const staleRes = await panel.evaluate(async (ctx) => {
+      return chrome.runtime.sendMessage({
+        type: 'EXTRACT_FIELDS',
+        context: { ...ctx, pageUrl: `${ctx.pageUrl}?changed=1` },
+        fields: [{ id: 'f-en', name: 'Price EN', selector: '#price-en', extractionType: 'visible-text', dataType: 'number', numberLocale: 'en' }],
+      });
+    }, token);
+    expect(staleRes).toMatchObject({ ok: false, status: 'stale-context' });
+
+    // Pick a real element via START_SELECTION, replace its DOM node with the same ID, and verify
+    // EXTRACT_FIELDS detects target-replaced rather than silently accepting the replacement node.
+    const pickToken = { ...token, requestId: 'e2e-identity-pick' };
+    await panel.evaluate(async (ctx) => {
+      await chrome.runtime.sendMessage({ type: 'START_SELECTION', context: ctx });
+    }, pickToken);
+    const pickedPromise = panel.evaluate(async () => {
+      return new Promise<{ selectionRefId?: string; selector: string }>((resolve) => {
+        const listener = (msg: { type?: string; preview?: { selectionRefId?: string; selector: string } }) => {
+          if (msg.type === 'ELEMENT_SELECTED' && msg.preview) {
+            chrome.runtime.onMessage.removeListener(listener);
+            resolve(msg.preview);
+          }
+        };
+        chrome.runtime.onMessage.addListener(listener);
+      });
+    });
+    await fixturePage.locator('#price-en').click();
+    const picked = await pickedPromise;
+    expect(picked.selectionRefId).toBeTruthy();
+
+    await fixturePage.evaluate(() => {
+      const orig = document.getElementById('price-en')!;
+      const clone = document.createElement('span');
+      clone.id = 'price-en';
+      clone.textContent = '9,999.99';
+      orig.id = 'price-en-detached';
+      orig.parentElement!.insertBefore(clone, orig);
+    });
+
+    const identityRes = await panel.evaluate(
+      async ({ ctx, refId, sel }) => {
+        return chrome.runtime.sendMessage({
+          type: 'EXTRACT_FIELDS',
+          context: { ...ctx, requestId: 'e2e-identity-extract' },
+          fields: [
+            {
+              id: 'f-id',
+              name: 'Price Identity',
+              selector: sel,
+              selectionRefId: refId,
+              extractionType: 'visible-text',
+              dataType: 'number',
+              numberLocale: 'en',
+            },
+          ],
+        });
+      },
+      { ctx: token, refId: picked.selectionRefId, sel: picked.selector },
+    );
+    expect(identityRes.snapshot.fields[0]).toMatchObject({
+      status: 'missing',
+      value: null,
+      warnings: ['target-replaced'],
+    });
+
+    // Release the ephemeral reference via background RELEASE_SELECTION_REF (stale URL rejected, matching context clears).
+    const staleRelease = await panel.evaluate(
+      async ({ ctx, refId }) => {
+        return chrome.runtime.sendMessage({
+          type: 'RELEASE_SELECTION_REF',
+          selectionRefId: refId,
+          context: { ...ctx, pageUrl: `${ctx.pageUrl}?other=1` },
+        });
+      },
+      { ctx: token, refId: picked.selectionRefId },
+    );
+    expect(staleRelease).toMatchObject({ ok: false });
+
+    const releaseOk = await panel.evaluate(
+      async ({ ctx, refId }) => {
+        return chrome.runtime.sendMessage({
+          type: 'RELEASE_SELECTION_REF',
+          selectionRefId: refId,
+          context: ctx,
+        });
+      },
+      { ctx: token, refId: picked.selectionRefId },
+    );
+    expect(releaseOk).toMatchObject({ ok: true });
+
+    const afterRelease = await panel.evaluate(
+      async ({ ctx, refId, sel }) => {
+        return chrome.runtime.sendMessage({
+          type: 'EXTRACT_FIELDS',
+          context: { ...ctx, requestId: 'e2e-after-release' },
+          fields: [
+            {
+              id: 'f-after',
+              name: 'After Release',
+              selector: sel,
+              selectionRefId: refId,
+              extractionType: 'visible-text',
+              dataType: 'number',
+              numberLocale: 'en',
+            },
+          ],
+        });
+      },
+      { ctx: token, refId: picked.selectionRefId, sel: picked.selector },
+    );
+    expect(afterRelease.snapshot.fields[0]).toMatchObject({
+      status: 'missing',
+      value: null,
+      warnings: ['target-removed'],
+    });
+  } finally {
+    await context.close();
+    await server.close();
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+    fs.rmSync(testExtDir, { recursive: true, force: true });
+  }
+});

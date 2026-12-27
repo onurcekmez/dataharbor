@@ -5,6 +5,7 @@ import {
   ActiveContextPayloadSchema,
   CaptureTextResponseSchema,
   ElementSelectedEventSchema,
+  ExtractFieldsResponseSchema,
   SelectionCancelledEventSchema,
   checkContextMatch,
   type ActiveContextPayload,
@@ -14,6 +15,11 @@ import {
   type Locale,
   type PageContextToken,
 } from '../../src/core/contracts/messages';
+import {
+  MAX_FIELDS,
+  hasDuplicateFieldName,
+  normalizeFieldName,
+} from '../../src/core/contracts/fields';
 import {
   SelectionActionResponseSchema,
   SelectorValidationResponseSchema,
@@ -30,7 +36,11 @@ import {
 import { i18next, saveLocale } from '../../src/i18n';
 import { applyTheme, saveTheme, type ThemeMode } from '../../src/ui/theme';
 import { DatasetsView } from '../../src/ui/DatasetsView';
-import { FieldPickerView, type SelectedElementState } from '../../src/ui/FieldPickerView';
+import {
+  FieldPickerView,
+  type FieldDraft,
+  type StructuredPreviewState,
+} from '../../src/ui/FieldPickerView';
 
 interface AppProps {
   initialLocale: Locale;
@@ -62,6 +72,13 @@ function nextId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function nextFieldUuid(): string {
+  if (globalThis.crypto?.randomUUID) {
+    return globalThis.crypto.randomUUID();
+  }
+  return `field-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 function makeContentSignature(text: string, targetKey: string): string {
   return `${targetKey}::${text}`;
 }
@@ -73,10 +90,23 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const [locale, setLocale] = useState<Locale>(initialLocale);
   const [theme, setTheme] = useState<ThemeMode>(initialTheme);
 
-  const [selecting, setSelecting] = useState(false);
+  const [pickingFieldId, setPickingFieldId] = useState<string | null>(null);
   const [pickerBusy, setPickerBusy] = useState(false);
-  const [validatingSelector, setValidatingSelector] = useState(false);
-  const [selectedElement, setSelectedElement] = useState<SelectedElementState | null>(null);
+  const [fields, setFields] = useState<FieldDraft[]>(() => [
+    {
+      id: nextFieldUuid(),
+      name: t('fields.defaultFieldName', { index: 1 }),
+      extractionType: 'visible-text',
+      dataType: 'text',
+      numberLocale: initialLocale,
+      selection: null,
+      validating: false,
+      error: null,
+    },
+  ]);
+  const [extractingFields, setExtractingFields] = useState(false);
+  const [extractFieldsError, setExtractFieldsError] = useState<string | null>(null);
+  const [structuredPreview, setStructuredPreview] = useState<StructuredPreviewState | null>(null);
   const [pickerError, setPickerError] = useState<string | null>(null);
   const [pickerStatus, setPickerStatus] = useState<string | null>(null);
   const [selectionCancelFailed, setSelectionCancelFailed] = useState(false);
@@ -106,13 +136,33 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const activeTabIdRef = useRef<number | null>(null);
   const previewEpochRef = useRef(0);
   const activeSelectionTokenRef = useRef<PageContextToken | null>(null);
-  const selectionEpochRef = useRef(0);
-  const validationOpIdRef = useRef<string | null>(null);
+  const activePickingFieldIdRef = useRef<string | null>(null);
+  const fieldsRef = useRef<FieldDraft[]>(fields);
+  fieldsRef.current = fields;
+  const fieldEpochsRef = useRef<Record<string, number>>({});
+  const fieldValidationOpIdsRef = useRef<Record<string, string>>({});
+  const extractFieldsOpIdRef = useRef<string | null>(null);
   const activeViewRef = useRef<{ tab: PanelTab; mode: ExtractMode }>({
     tab: 'extract',
     mode: 'text',
   });
   activeViewRef.current = { tab: activeTab, mode: extractMode };
+
+  const releaseSelectionRef = useCallback(
+    (selectionRefId: string | undefined, sourceContext: PageContextToken | undefined) => {
+      if (!selectionRefId || !sourceContext || !chrome.runtime?.sendMessage) {
+        return;
+      }
+      chrome.runtime
+        .sendMessage({
+          type: 'RELEASE_SELECTION_REF',
+          selectionRefId,
+          context: sourceContext,
+        })
+        .catch(() => undefined);
+    },
+    [],
+  );
 
   const refreshDatasets = useCallback(async () => {
     setDatasetsLoading(true);
@@ -135,16 +185,26 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const invalidateContext = useCallback(() => {
     const selectionToken = activeSelectionTokenRef.current;
     activeSelectionTokenRef.current = null;
+    activePickingFieldIdRef.current = null;
+    extractFieldsOpIdRef.current = null;
+    fieldValidationOpIdsRef.current = {};
     sessionGenRef.current += 1;
     activeOpIdRef.current = null;
     setBusy(false);
     setLoading(false);
-    setSelecting(false);
+    setPickingFieldId(null);
     setPickerBusy(false);
-    setValidatingSelector(false);
+    setExtractingFields(false);
     setIsContextStale(true);
     setPreview((prev) => (prev ? { ...prev, isStale: true, staleConfirmed: false } : null));
-    setSelectedElement((prev) => (prev ? { ...prev, isStale: true } : null));
+    setFields((prev) =>
+      prev.map((field) => ({
+        ...field,
+        validating: false,
+        selection: field.selection ? { ...field.selection, isStale: true } : null,
+      })),
+    );
+    setStructuredPreview((prev) => (prev ? { ...prev, staleReason: 'page-changed' } : null));
 
     if (selectionToken && chrome.runtime?.sendMessage) {
       chrome.runtime
@@ -170,6 +230,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           return;
         }
         activeSelectionTokenRef.current = null;
+        activePickingFieldIdRef.current = null;
         setSelectionCancelFailed(false);
       } catch {
         setSelectionCancelFailed(true);
@@ -177,10 +238,14 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         return;
       }
     }
-    setSelecting(false);
+    setPickingFieldId(null);
     setPickerBusy(false);
     setPickerError(null);
     setPickerStatus(null);
+    extractFieldsOpIdRef.current = null;
+    fieldValidationOpIdsRef.current = {};
+    setExtractingFields(false);
+    setFields((prev) => prev.map((field) => (field.validating ? { ...field, validating: false } : field)));
 
     const gen = sessionGenRef.current + 1;
     const requestId = nextId('ctx');
@@ -204,6 +269,29 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       if (parsed.success && parsed.data.requestId === requestId && parsed.data.sessionGen === gen) {
         activeTabIdRef.current = parsed.data.tabId;
         setContext(parsed.data);
+        // Keep field definitions, but require reselection whenever the active document/URL changes.
+        setFields((prev) =>
+          prev.map((field) => {
+            if (!field.selection) return field;
+            const sameContext =
+              parsed.data.status === 'ready' &&
+              parsed.data.tabId !== null &&
+              parsed.data.pageUrl !== null &&
+              checkContextMatch(field.selection.sourceContext, {
+                tabId: parsed.data.tabId,
+                frameId: parsed.data.frameId,
+                documentId: parsed.data.documentId,
+                pageUrl: parsed.data.pageUrl,
+              }).matches;
+            return sameContext
+              ? field
+              : {
+                  ...field,
+                  validating: false,
+                  selection: { ...field.selection, isStale: true },
+                };
+          }),
+        );
       } else {
         setErrorMessage(t('capture.errorGeneric'));
       }
@@ -271,19 +359,46 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           sessionGen: selectedEvent.data.context.sessionGen,
         });
         if (senderMatches && contextMatch.matches) {
+          const targetFieldId = activePickingFieldIdRef.current;
           activeSelectionTokenRef.current = null;
-          selectionEpochRef.current += 1;
-          validationOpIdRef.current = null;
-          setSelecting(false);
+          activePickingFieldIdRef.current = null;
+          setPickingFieldId(null);
           setPickerBusy(false);
-          setValidatingSelector(false);
           setPickerError(null);
           setPickerStatus(null);
-          setSelectedElement({
-            preview: selectedEvent.data.preview,
-            sourceContext: selectedEvent.data.context,
-            isStale: false,
-          });
+          if (targetFieldId) {
+            const existingField = fieldsRef.current.find((field) => field.id === targetFieldId);
+            const previousRefId = existingField?.selection?.preview.selectionRefId;
+            const previousSourceContext = existingField?.selection?.sourceContext;
+            const nextRefId = selectedEvent.data.preview.selectionRefId;
+
+            fieldEpochsRef.current[targetFieldId] = (fieldEpochsRef.current[targetFieldId] ?? 0) + 1;
+            delete fieldValidationOpIdsRef.current[targetFieldId];
+            setFields((prev) =>
+              prev.map((field) =>
+                field.id === targetFieldId
+                  ? {
+                      ...field,
+                      validating: false,
+                      error: null,
+                      selection: {
+                        preview: selectedEvent.data.preview,
+                        sourceContext: selectedEvent.data.context,
+                        isStale: false,
+                      },
+                    }
+                  : field,
+              ),
+            );
+            setStructuredPreview((prev) =>
+              prev ? { ...prev, staleReason: prev.staleReason ?? 'fields-changed' } : null,
+            );
+
+            // Release superseded ephemeral ref strictly after the replacement selection succeeds.
+            if (previousRefId && previousRefId !== nextRefId) {
+              releaseSelectionRef(previousRefId, previousSourceContext);
+            }
+          }
         }
         return;
       }
@@ -303,8 +418,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         });
         if (senderMatches && contextMatch.matches) {
           activeSelectionTokenRef.current = null;
+          activePickingFieldIdRef.current = null;
           setSelectionCancelFailed(false);
-          setSelecting(false);
+          setPickingFieldId(null);
           setPickerBusy(false);
           setPickerStatus(
             cancelledEvent.data.reason === 'lease-expired'
@@ -325,7 +441,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       chrome.runtime?.onMessage?.removeListener(handleRuntimeMessage);
       port?.disconnect();
     };
-  }, [invalidateContext, refreshContext, refreshDatasets]);
+  }, [invalidateContext, refreshContext, refreshDatasets, releaseSelectionRef]);
 
   const handleLanguageChange = async (next: Locale) => {
     setLocale(next);
@@ -637,11 +753,121 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     }
   };
 
-  const handleStartSelection = async () => {
+  const handleAddField = () => {
+    if (fields.length >= MAX_FIELDS) {
+      return;
+    }
+    setFields((prev) => {
+      if (prev.length >= MAX_FIELDS) {
+        return prev;
+      }
+      let idx = prev.length + 1;
+      let name = t('fields.defaultFieldName', { index: idx });
+      while (hasDuplicateFieldName(prev, name)) {
+        idx += 1;
+        name = t('fields.defaultFieldName', { index: idx });
+      }
+      return [
+        ...prev,
+        {
+          id: nextFieldUuid(),
+          name,
+          extractionType: 'visible-text',
+          dataType: 'text',
+          numberLocale: locale,
+          selection: null,
+          validating: false,
+          error: null,
+        },
+      ];
+    });
+    setStructuredPreview((prev) =>
+      prev ? { ...prev, staleReason: prev.staleReason ?? 'fields-changed' } : null,
+    );
+    setExtractFieldsError(null);
+  };
+
+  const handleRenameField = (fieldId: string, name: string) => {
+    setFields((prev) =>
+      prev.map((field) => (field.id === fieldId ? { ...field, name, error: null } : field)),
+    );
+    setStructuredPreview((prev) =>
+      prev ? { ...prev, staleReason: prev.staleReason ?? 'fields-changed' } : null,
+    );
+  };
+
+  const handleUpdateFieldType = (
+    fieldId: string,
+    patch: Partial<Pick<FieldDraft, 'extractionType' | 'dataType' | 'numberLocale'>>,
+  ) => {
+    setFields((prev) =>
+      prev.map((field) => {
+        if (field.id !== fieldId) return field;
+        const nextExtractionType = patch.extractionType ?? field.extractionType;
+        let nextDataType = patch.dataType ?? field.dataType;
+        // Auto-switch text -> url when choosing link/image extraction, without overriding number.
+        if (
+          patch.extractionType &&
+          (patch.extractionType === 'link-url' || patch.extractionType === 'image-url') &&
+          !patch.dataType &&
+          field.dataType === 'text'
+        ) {
+          nextDataType = 'url';
+        }
+        return {
+          ...field,
+          extractionType: nextExtractionType,
+          dataType: nextDataType,
+          numberLocale: patch.numberLocale ?? field.numberLocale,
+          error: null,
+        };
+      }),
+    );
+    setStructuredPreview((prev) =>
+      prev ? { ...prev, staleReason: prev.staleReason ?? 'fields-changed' } : null,
+    );
+  };
+
+  const handleMoveField = (fieldId: string, direction: 'up' | 'down') => {
+    setFields((prev) => {
+      const idx = prev.findIndex((f) => f.id === fieldId);
+      if (idx === -1) return prev;
+      const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const next = [...prev];
+      const temp = next[idx]!;
+      next[idx] = next[targetIdx]!;
+      next[targetIdx] = temp;
+      return next;
+    });
+    setStructuredPreview((prev) =>
+      prev ? { ...prev, staleReason: prev.staleReason ?? 'fields-changed' } : null,
+    );
+  };
+
+  const handleRemoveField = (fieldId: string) => {
+    const removedField = fieldsRef.current.find((f) => f.id === fieldId);
+    const removedRefId = removedField?.selection?.preview.selectionRefId;
+    const removedSourceContext = removedField?.selection?.sourceContext;
+
+    if (activePickingFieldIdRef.current === fieldId) {
+      void handleCancelSelection();
+    }
+    delete fieldEpochsRef.current[fieldId];
+    delete fieldValidationOpIdsRef.current[fieldId];
+    setFields((prev) => prev.filter((f) => f.id !== fieldId));
+    setStructuredPreview((prev) =>
+      prev ? { ...prev, staleReason: prev.staleReason ?? 'fields-changed' } : null,
+    );
+    releaseSelectionRef(removedRefId, removedSourceContext);
+  };
+
+  const handleStartSelection = async (fieldId: string) => {
     if (
       pickerBusy ||
       saving ||
       loading ||
+      extractingFields ||
       preview?.pendingSave ||
       !context ||
       context.status !== 'ready' ||
@@ -663,10 +889,12 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     };
 
     activeSelectionTokenRef.current = token;
+    activePickingFieldIdRef.current = fieldId;
     setSelectionCancelFailed(false);
     setPickerBusy(true);
     setPickerError(null);
     setPickerStatus(null);
+    setFields((prev) => prev.map((f) => (f.id === fieldId ? { ...f, error: null } : f)));
 
     try {
       const raw = await chrome.runtime.sendMessage({
@@ -696,10 +924,11 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         return;
       }
       if (parsed.success && parsed.data.ok && parsed.data.status === 'active') {
-        setSelecting(true);
+        setPickingFieldId(fieldId);
       } else {
         activeSelectionTokenRef.current = null;
-        setSelecting(false);
+        activePickingFieldIdRef.current = null;
+        setPickingFieldId(null);
         if (parsed.success && parsed.data.status === 'stale-context') {
           setIsContextStale(true);
           setPickerError(t('fields.errorStale'));
@@ -713,7 +942,8 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     } catch {
       if (activeSelectionTokenRef.current?.requestId === requestId) {
         activeSelectionTokenRef.current = null;
-        setSelecting(false);
+        activePickingFieldIdRef.current = null;
+        setPickingFieldId(null);
         setPickerError(t('fields.errorGeneric'));
       }
     } finally {
@@ -726,7 +956,8 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const handleCancelSelection = async (): Promise<boolean> => {
     const token = activeSelectionTokenRef.current;
     if (!token) {
-      setSelecting(false);
+      activePickingFieldIdRef.current = null;
+      setPickingFieldId(null);
       return true;
     }
     setPickerBusy(true);
@@ -738,9 +969,10 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       if (cleared) {
         if (activeSelectionTokenRef.current?.requestId === token.requestId) {
           activeSelectionTokenRef.current = null;
+          activePickingFieldIdRef.current = null;
         }
         setSelectionCancelFailed(false);
-        setSelecting(false);
+        setPickingFieldId(null);
         setPickerStatus(t('fields.cancelledStatus'));
         return true;
       }
@@ -756,8 +988,11 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     }
   };
 
-  const handleValidateSelector = async () => {
+  const handleValidateSelector = async (fieldId: string) => {
+    const targetField = fields.find((f) => f.id === fieldId);
+    const selectedElement = targetField?.selection;
     if (
+      !targetField ||
       !selectedElement ||
       selectedElement.isStale ||
       !selectedElement.preview.selector ||
@@ -777,18 +1012,24 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       pageUrl: context.pageUrl,
     });
     if (!originalMatch.matches) {
-      setSelectedElement((prev) => (prev ? { ...prev, isStale: true } : null));
-      setPickerError(t('fields.errorStale'));
+      setFields((prev) =>
+        prev.map((f) =>
+          f.id === fieldId && f.selection
+            ? { ...f, error: t('fields.errorStale'), selection: { ...f.selection, isStale: true } }
+            : f,
+        ),
+      );
       return;
     }
 
     const gen = sessionGenRef.current;
-    const epochAtStart = selectionEpochRef.current;
+    const epochAtStart = fieldEpochsRef.current[fieldId] ?? 0;
     const opId = nextId('val');
-    validationOpIdRef.current = opId;
+    fieldValidationOpIdsRef.current[fieldId] = opId;
 
-    setValidatingSelector(true);
-    setPickerError(null);
+    setFields((prev) =>
+      prev.map((f) => (f.id === fieldId ? { ...f, validating: true, error: null } : f)),
+    );
     setPickerStatus(null);
 
     try {
@@ -798,11 +1039,11 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         selectionRefId: selectedElement.preview.selectionRefId,
         context: selectedElement.sourceContext,
       });
-      // Ignore stale validation responses if context or selected element changed mid-flight.
+      // Ignore stale validation responses if context, field selection, or op changed mid-flight.
       if (
         gen !== sessionGenRef.current ||
-        epochAtStart !== selectionEpochRef.current ||
-        validationOpIdRef.current !== opId
+        epochAtStart !== (fieldEpochsRef.current[fieldId] ?? 0) ||
+        fieldValidationOpIdsRef.current[fieldId] !== opId
       ) {
         return;
       }
@@ -810,51 +1051,229 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       if (!parsed.success || !parsed.data.ok) {
         if (parsed.success && parsed.data.status === 'stale-context') {
           setIsContextStale(true);
-          setSelectedElement((prev) => (prev ? { ...prev, isStale: true } : null));
-          setPickerError(t('fields.errorStale'));
+          setFields((prev) =>
+            prev.map((f) =>
+              f.id === fieldId && f.selection
+                ? {
+                    ...f,
+                    error: t('fields.errorStale'),
+                    selection: { ...f.selection, isStale: true },
+                  }
+                : f,
+            ),
+          );
         } else {
-          setPickerError(t('fields.errorGeneric'));
+          setFields((prev) =>
+            prev.map((f) => (f.id === fieldId ? { ...f, error: t('fields.errorGeneric') } : f)),
+          );
         }
         return;
       }
-      setSelectedElement((prev) => {
-        if (!prev) return null;
-        const nextStatus = parsed.data.selectorStatus ?? prev.preview.status;
-        const incomingWarnings = parsed.data.warnings ?? [];
-        const preservedWarnings = new Set<string>(incomingWarnings);
-        // Preserve fragile-selector and preview-level URL warnings across re-validation.
-        for (const w of prev.preview.warnings) {
-          if (
-            w === 'fragile-selector' ||
-            w === 'unsafe-link-skipped' ||
-            w === 'unsafe-image-skipped' ||
-            w === 'multiple-links-skipped' ||
-            w === 'multiple-images-skipped'
-          ) {
-            preservedWarnings.add(w);
+      setFields((prev) =>
+        prev.map((f) => {
+          if (f.id !== fieldId || !f.selection) return f;
+          const nextStatus = parsed.data.selectorStatus ?? f.selection.preview.status;
+          const incomingWarnings = parsed.data.warnings ?? [];
+          const preservedWarnings = new Set<string>(incomingWarnings);
+          // Preserve fragile-selector and preview-level URL warnings across re-validation.
+          for (const w of f.selection.preview.warnings) {
+            if (
+              w === 'fragile-selector' ||
+              w === 'unsafe-link-skipped' ||
+              w === 'unsafe-image-skipped' ||
+              w === 'multiple-links-skipped' ||
+              w === 'multiple-images-skipped'
+            ) {
+              preservedWarnings.add(w);
+            }
           }
-        }
-        return {
-          ...prev,
-          isStale: false,
-          preview: {
-            ...prev.preview,
-            status: nextStatus,
-            matchCount: parsed.data.matchCount ?? prev.preview.matchCount,
-            matchesTarget: parsed.data.matchesTarget ?? nextStatus === 'unique',
-            warnings: Array.from(preservedWarnings),
-          },
-        };
-      });
+          return {
+            ...f,
+            selection: {
+              ...f.selection,
+              isStale: false,
+              preview: {
+                ...f.selection.preview,
+                status: nextStatus,
+                matchCount: parsed.data.matchCount ?? f.selection.preview.matchCount,
+                matchesTarget: parsed.data.matchesTarget ?? nextStatus === 'unique',
+                warnings: Array.from(preservedWarnings),
+              },
+            },
+          };
+        }),
+      );
       setPickerStatus(t('fields.validatedStatus'));
     } catch {
-      if (gen === sessionGenRef.current && validationOpIdRef.current === opId) {
-        setPickerError(t('fields.errorGeneric'));
+      if (
+        gen === sessionGenRef.current &&
+        fieldValidationOpIdsRef.current[fieldId] === opId
+      ) {
+        setFields((prev) =>
+          prev.map((f) => (f.id === fieldId ? { ...f, error: t('fields.errorGeneric') } : f)),
+        );
       }
     } finally {
-      if (gen === sessionGenRef.current && validationOpIdRef.current === opId) {
-        validationOpIdRef.current = null;
-        setValidatingSelector(false);
+      if (
+        gen === sessionGenRef.current &&
+        fieldValidationOpIdsRef.current[fieldId] === opId
+      ) {
+        delete fieldValidationOpIdsRef.current[fieldId];
+        setFields((prev) =>
+          prev.map((f) => (f.id === fieldId ? { ...f, validating: false } : f)),
+        );
+      }
+    }
+  };
+
+  const handleExtractFields = async () => {
+    if (
+      extractingFields ||
+      pickingFieldId !== null ||
+      saving ||
+      loading ||
+      isContextStale ||
+      !context ||
+      context.status !== 'ready' ||
+      context.tabId === null ||
+      !context.pageUrl
+    ) {
+      return;
+    }
+
+    if (fields.length === 0) {
+      return;
+    }
+
+    const hasNameIssue = fields.some((field) => {
+      const normalized = normalizeFieldName(field.name);
+      return !normalized || hasDuplicateFieldName(fields, normalized, field.id);
+    });
+    if (hasNameIssue) {
+      setExtractFieldsError(t('fields.fixNamesHint'));
+      return;
+    }
+
+    const hasUnselected = fields.some((field) => !field.selection?.preview.selector);
+    if (hasUnselected) {
+      setExtractFieldsError(t('fields.selectAllHint'));
+      return;
+    }
+
+    const currentTarget = {
+      tabId: context.tabId,
+      frameId: context.frameId,
+      documentId: context.documentId,
+      pageUrl: context.pageUrl,
+    };
+    const hasStaleField = fields.some(
+      (field) =>
+        !field.selection ||
+        field.selection.isStale ||
+        !checkContextMatch(field.selection.sourceContext, currentTarget).matches,
+    );
+    if (hasStaleField) {
+      setFields((prev) =>
+        prev.map((field) => {
+          if (!field.selection) return field;
+          const matches =
+            !field.selection.isStale &&
+            checkContextMatch(field.selection.sourceContext, currentTarget).matches;
+          return matches
+            ? field
+            : { ...field, selection: { ...field.selection, isStale: true } };
+        }),
+      );
+      setExtractFieldsError(t('fields.reselectStaleHint'));
+      return;
+    }
+
+    const requestedFields = fields.map((field) => ({
+      id: field.id,
+      name: normalizeFieldName(field.name),
+      selector: field.selection!.preview.selector,
+      selectionRefId: field.selection!.preview.selectionRefId,
+      extractionType: field.extractionType,
+      dataType: field.dataType,
+      numberLocale: field.dataType === 'number' ? field.numberLocale : undefined,
+      warnings: field.selection!.preview.warnings.filter((w) => w === 'fragile-selector'),
+    }));
+
+    const gen = sessionGenRef.current;
+    const requestId = nextId('extf');
+    const token: PageContextToken = {
+      tabId: context.tabId,
+      frameId: context.frameId,
+      documentId: context.documentId,
+      pageUrl: context.pageUrl,
+      requestId,
+      sessionGen: gen,
+    };
+
+    extractFieldsOpIdRef.current = requestId;
+    setExtractingFields(true);
+    setExtractFieldsError(null);
+
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'EXTRACT_FIELDS',
+        fields: requestedFields,
+        context: token,
+      });
+
+      if (gen !== sessionGenRef.current || extractFieldsOpIdRef.current !== requestId) {
+        return;
+      }
+
+      const parsed = ExtractFieldsResponseSchema.safeParse(raw);
+      if (!parsed.success) {
+        setExtractFieldsError(t('fields.errorExtractGeneric'));
+        return;
+      }
+      if (!checkContextMatch(token, parsed.data.context).matches) {
+        return;
+      }
+
+      if (parsed.data.ok && parsed.data.status === 'extracted' && parsed.data.snapshot) {
+        const returnedFields = parsed.data.snapshot.fields;
+        const matchesRequestedSnapshot =
+          returnedFields.length === requestedFields.length &&
+          returnedFields.every((res, idx) => res.fieldId === requestedFields[idx]!.id);
+        if (!matchesRequestedSnapshot) {
+          setExtractFieldsError(t('fields.errorExtractMismatch'));
+          return;
+        }
+        setStructuredPreview({
+          snapshot: parsed.data.snapshot,
+          staleReason: null,
+        });
+        return;
+      }
+
+      if (parsed.data.status === 'stale-context') {
+        setIsContextStale(true);
+        setStructuredPreview((prev) => (prev ? { ...prev, staleReason: 'page-changed' } : null));
+        setExtractFieldsError(t('fields.errorStale'));
+      } else if (parsed.data.status === 'permission-denied') {
+        setContext((prev) => (prev ? { ...prev, status: 'permission-denied' } : prev));
+        setExtractFieldsError(t('context.permissionDenied'));
+      } else if (parsed.data.status === 'limit-exceeded') {
+        setExtractFieldsError(t('fields.errorLimitExceeded'));
+      } else {
+        setExtractFieldsError(
+          parsed.data.message
+            ? `${t('fields.errorExtractGeneric')} (${parsed.data.message})`
+            : t('fields.errorExtractGeneric'),
+        );
+      }
+    } catch {
+      if (gen === sessionGenRef.current && extractFieldsOpIdRef.current === requestId) {
+        setExtractFieldsError(t('fields.errorExtractGeneric'));
+      }
+    } finally {
+      if (gen === sessionGenRef.current && extractFieldsOpIdRef.current === requestId) {
+        extractFieldsOpIdRef.current = null;
+        setExtractingFields(false);
       }
     }
   };
@@ -921,7 +1340,8 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   };
 
   const saveLocked = saving || Boolean(preview?.pendingSave);
-  const canCapture = !busy && !loading && !saveLocked && !isContextStale && context?.status === 'ready';
+  const canCapture =
+    !busy && !loading && !saveLocked && !extractingFields && !isContextStale && context?.status === 'ready';
   const canSave =
     preview !== null &&
     !busy &&
@@ -1044,15 +1464,23 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         {extractMode === 'fields' && (
           <FieldPickerView
             canInteract={!isContextStale && context?.status === 'ready' && !saveLocked}
-            selecting={selecting}
+            fields={fields}
+            pickingFieldId={pickingFieldId}
             busy={pickerBusy || busy}
-            validating={validatingSelector}
-            selected={selectedElement}
+            extracting={extractingFields}
+            structuredPreview={structuredPreview}
             errorMessage={pickerError}
+            extractError={extractFieldsError}
             statusMessage={pickerStatus}
-            onStartSelection={() => void handleStartSelection()}
+            onAddField={handleAddField}
+            onRenameField={handleRenameField}
+            onUpdateFieldType={handleUpdateFieldType}
+            onMoveField={handleMoveField}
+            onRemoveField={handleRemoveField}
+            onStartSelection={(fieldId) => void handleStartSelection(fieldId)}
             onCancelSelection={() => void handleCancelSelection()}
-            onValidateSelector={() => void handleValidateSelector()}
+            onValidateSelector={(fieldId) => void handleValidateSelector(fieldId)}
+            onExtractFields={() => void handleExtractFields()}
           />
         )}
 

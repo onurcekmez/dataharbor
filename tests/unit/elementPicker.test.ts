@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  MAX_EPHEMERAL_REFS,
   MAX_PICKER_LEASE_CHECKS,
   PICKER_HOST_ID,
   PICKER_LEASE_INTERVAL_MS,
   createElementPickerController,
 } from '../../src/browser/elementPicker';
+import { MAX_FIELDS } from '../../src/core/extraction/fieldExtraction';
 import type { PageContextToken } from '../../src/core/contracts/messages';
 
 const makeToken = (requestId: string, sessionGen = 1): PageContextToken => ({
@@ -267,5 +269,61 @@ describe('elementPicker controller', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('keeps ephemeral references alive for all MAX_FIELDS (25) plus reselection headroom', () => {
+    expect(MAX_EPHEMERAL_REFS).toBeGreaterThanOrEqual(MAX_FIELDS);
+    const elements: HTMLParagraphElement[] = [];
+    const refIds: string[] = [];
+    const picker = createElementPickerController({
+      onSelect: (_tok, preview) => {
+        if (preview.selectionRefId) {
+          refIds.push(preview.selectionRefId);
+        }
+      },
+      onCancel: vi.fn(),
+    });
+
+    for (let i = 0; i < MAX_FIELDS; i += 1) {
+      const p = document.createElement('p');
+      p.id = `field-el-${i}`;
+      p.textContent = `Field ${i}`;
+      document.body.appendChild(p);
+      elements.push(p);
+
+      picker.mount(makeToken(`sel-cap-${i}`));
+      p.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    }
+
+    expect(refIds).toHaveLength(MAX_FIELDS);
+    // Perform 10 repeated reselections releasing each superseded ref: field #0 and all 25 active refs stay alive.
+    const activeRefIds = [...refIds];
+    for (let r = 0; r < 10; r += 1) {
+      const idx = r % MAX_FIELDS;
+      const oldRef = activeRefIds[idx]!;
+      picker.mount(makeToken(`sel-cap-reselect-${r}`));
+      elements[idx]!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      const latestRef = refIds[refIds.length - 1]!;
+      expect(latestRef).not.toBe(oldRef);
+      picker.releaseRef(oldRef);
+      expect(picker.resolveRef(oldRef)).toBeNull();
+      activeRefIds[idx] = latestRef;
+    }
+
+    // A cancelled reselection must NOT release the existing active reference.
+    const keptRef = activeRefIds[0]!;
+    picker.mount(makeToken('sel-cap-cancel'));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(picker.resolveRef(keptRef)).toBe(elements[0]);
+
+    for (let i = 0; i < MAX_FIELDS; i += 1) {
+      expect(picker.resolveRef(activeRefIds[i]!)).toBe(elements[i]);
+    }
+
+    // Releasing a removed field frees its ref without affecting remaining fields.
+    const removedRef = activeRefIds[1]!;
+    picker.releaseRef(removedRef);
+    expect(picker.resolveRef(removedRef)).toBeNull();
+    expect(picker.resolveRef(activeRefIds[0]!)).toBe(elements[0]);
   });
 });

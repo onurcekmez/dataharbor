@@ -904,10 +904,10 @@ describe('Quick Capture side panel UI', () => {
     act(() => {
       getButton('Fields').click();
     });
-    expect(container.textContent).toContain('Visual element selection');
+    expect(container.textContent).toContain('Structured fields');
 
     await act(async () => {
-      getButton('Start element selection').click();
+      getButton('Pick element').click();
     });
     await flushPromises();
 
@@ -1018,7 +1018,7 @@ describe('Quick Capture side panel UI', () => {
       getButton('Fields').click();
     });
     act(() => {
-      getButton('Start element selection').click();
+      getButton('Pick element').click();
     });
 
     // Switch to Datasets while START_SELECTION is still in flight -> sends CANCEL_SELECTION.
@@ -1094,7 +1094,7 @@ describe('Quick Capture side panel UI', () => {
       getButton('Fields').click();
     });
     await act(async () => {
-      getButton('Start element selection').click();
+      getButton('Pick element').click();
     });
     await flushPromises();
 
@@ -1146,5 +1146,698 @@ describe('Quick Capture side panel UI', () => {
     });
     await flushPromises();
     expect(container.textContent).toContain('Structural fallback used');
+  });
+
+  it('supports adding, renaming, duplicate check, reordering, removing, and explicit structured preview extraction', async () => {
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; context?: unknown; fields?: Array<{ id: string; name: string }> }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 14,
+            frameId: 0,
+            documentId: 'doc-14',
+            pageUrl: 'https://example.com/product',
+            sanitizedUrl: 'https://example.com/product',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'START_SELECTION') {
+          return Promise.resolve({ ok: true, status: 'active' });
+        }
+        if (msg.type === 'EXTRACT_FIELDS') {
+          return Promise.resolve({
+            ok: true,
+            status: 'extracted',
+            context: msg.context,
+            snapshot: {
+              pageTitle: 'Desk Lamp',
+              sanitizedUrl: 'https://example.com/product',
+              totalChars: 21,
+              maxTotalChars: 100000,
+              maxFieldChars: 10000,
+              maxFields: 25,
+              warnings: [],
+              extractedAt: '2026-12-27T13:00:00.000Z',
+              fields: [
+                {
+                  fieldId: msg.fields?.[0]?.id ?? 'f1',
+                  name: msg.fields?.[0]?.name ?? 'Price',
+                  extractionType: 'visible-text',
+                  dataType: 'number',
+                  numberLocale: 'en',
+                  selector: '#price',
+                  status: 'invalid-number',
+                  matchCount: 1,
+                  value: null,
+                  rawValue: '$49.99',
+                  warnings: ['invalid-number'],
+                },
+                {
+                  fieldId: msg.fields?.[1]?.id ?? 'f2',
+                  name: 'Title',
+                  extractionType: 'visible-text',
+                  dataType: 'text',
+                  selector: '#title',
+                  status: 'ok',
+                  matchCount: 1,
+                  value: 'Wireless Desk Lamp',
+                  rawValue: null,
+                  warnings: ['fragile-selector'],
+                },
+              ],
+            },
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('Fields').click();
+    });
+
+    // Ensure no fake template/dataset save buttons exist in Fields mode.
+    expect(container.textContent).not.toContain('Save template');
+
+    // Add second field and check duplicate name validation blocks extraction.
+    act(() => {
+      getButton('Add field').click();
+    });
+    const getFieldCards = () => Array.from(container.querySelectorAll('[data-field-id]')) as HTMLLIElement[];
+    expect(getFieldCards()).toHaveLength(2);
+    const id1 = getFieldCards()[0]!.getAttribute('data-field-id')!;
+    const id2 = getFieldCards()[1]!.getAttribute('data-field-id')!;
+    expect(id1).not.toBe(id2);
+
+    const setNativeValue = (input: HTMLInputElement, value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+
+    const nameInputs = () => Array.from(container.querySelectorAll('input[aria-label="Field name"]')) as HTMLInputElement[];
+    act(() => {
+      setNativeValue(nameInputs()[0]!, 'Title');
+      setNativeValue(nameInputs()[1]!, 'title');
+    });
+    expect(container.textContent).toContain('Field name must be unique');
+    expect(getButton('Extract preview').disabled).toBe(true);
+
+    // Fix duplicate name -> Rename second to Price and pick both elements.
+    act(() => {
+      setNativeValue(nameInputs()[1]!, 'Price');
+    });
+    const pickButtons = () =>
+      Array.from(container.querySelectorAll('button')).filter((b) => b.textContent === 'Pick element');
+    await act(async () => {
+      pickButtons()[0]!.click();
+    });
+    const start1 = mockChrome.runtime.sendMessage.mock.calls.find(
+      (call) => (call[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const tok1 = (start1?.[0] as { context: Record<string, unknown> }).context;
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: tok1,
+            preview: {
+              selector: '#title',
+              strategy: 'id',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'h1',
+              textPreview: 'Wireless Desk Lamp',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: ['fragile-selector'],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 14 }, frameId: 0, documentId: 'doc-14' },
+        ),
+      );
+    });
+
+    await act(async () => {
+      pickButtons()[0]!.click();
+    });
+    const startCalls = mockChrome.runtime.sendMessage.mock.calls.filter(
+      (call) => (call[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const tok2 = (startCalls[startCalls.length - 1]?.[0] as { context: Record<string, unknown> }).context;
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: tok2,
+            preview: {
+              selector: '#price',
+              strategy: 'id',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'span',
+              textPreview: '$49.99',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 14 }, frameId: 0, documentId: 'doc-14' },
+        ),
+      );
+    });
+
+    // Reorder: move second field ("Price") up -> immutable UUIDs follow their fields.
+    const moveUpBtn = getFieldCards()[1]!.querySelector('button[title="Move up"]') as HTMLButtonElement;
+    act(() => {
+      moveUpBtn.click();
+    });
+    expect(getFieldCards()[0]!.getAttribute('data-field-id')).toBe(id2);
+    expect(getFieldCards()[1]!.getAttribute('data-field-id')).toBe(id1);
+
+    // Run explicit structured preview extraction.
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    await flushPromises();
+
+    expect(container.textContent).toContain('Invalid number');
+    expect(container.textContent).toContain('$49.99');
+    expect(container.textContent).toContain('null');
+    expect(container.textContent).toContain('Wireless Desk Lamp');
+    expect(container.textContent).toContain('Fragile selector');
+
+    // Tab change marks structured preview stale.
+    act(() => {
+      activatedListeners.forEach((cb) => cb());
+    });
+    expect(container.textContent).toContain('Page changed — previous preview is stale');
+
+    // Remove one field cleanly.
+    const removeBtn = getFieldCards()[0]!.querySelector('button[title="Remove"]') as HTMLButtonElement;
+    act(() => {
+      removeBtn.click();
+    });
+    expect(getFieldCards()).toHaveLength(1);
+    expect(getFieldCards()[0]!.getAttribute('data-field-id')).toBe(id1);
+  });
+
+  it('blocks Extract preview for unselected fields, shows fields-changed message on add, and marks selections stale after Refresh Context onto a new page', async () => {
+    let activeUrl = 'https://example.com/page-1';
+    let activeDoc = 'doc-1';
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; context?: unknown; fields?: Array<{ id: string; name: string }> }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 16,
+            frameId: 0,
+            documentId: activeDoc,
+            pageUrl: activeUrl,
+            sanitizedUrl: activeUrl,
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'START_SELECTION') {
+          return Promise.resolve({ ok: true, status: 'active' });
+        }
+        if (msg.type === 'EXTRACT_FIELDS') {
+          return Promise.resolve({
+            ok: true,
+            status: 'extracted',
+            context: msg.context,
+            snapshot: {
+              pageTitle: 'Page 1',
+              sanitizedUrl: activeUrl,
+              totalChars: 5,
+              maxTotalChars: 100000,
+              maxFieldChars: 10000,
+              maxFields: 25,
+              warnings: [],
+              extractedAt: '2026-12-27T14:00:00.000Z',
+              fields: (msg.fields ?? []).map((f) => ({
+                fieldId: f.id,
+                name: f.name,
+                extractionType: 'visible-text',
+                dataType: 'text',
+                selector: '#el',
+                status: 'ok',
+                matchCount: 1,
+                value: 'Hello',
+                rawValue: null,
+                warnings: [],
+              })),
+            },
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('Fields').click();
+    });
+    await act(async () => {
+      getButton('Pick element').click();
+    });
+    const start1 = mockChrome.runtime.sendMessage.mock.calls.find(
+      (call) => (call[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const tok1 = (start1?.[0] as { context: Record<string, unknown> }).context;
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: tok1,
+            preview: {
+              selectionRefId: 'ref_page1',
+              selector: '#el',
+              strategy: 'id',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'div',
+              textPreview: 'Hello',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 16 }, frameId: 0, documentId: 'doc-1' },
+        ),
+      );
+    });
+
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Hello');
+
+    // Adding an unselected field must mark preview outdated due to fields-changed (NOT page changed)
+    // and block Extract preview until all fields are selected.
+    act(() => {
+      getButton('Add field').click();
+    });
+    expect(container.textContent).toContain('Fields changed — extract preview again to refresh.');
+    expect(container.textContent).not.toContain('Page changed — previous preview is stale');
+    expect(container.textContent).toContain('Select an element for every field before extracting.');
+    expect(getButton('Extract preview').disabled).toBe(true);
+
+    // Refreshing context onto a new page keeps field names/settings but marks old selection stale.
+    activeUrl = 'https://example.com/page-2';
+    activeDoc = 'doc-2';
+    act(() => {
+      getButton('Text').click();
+    });
+    await act(async () => {
+      getButton('Refresh context').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Fields').click();
+    });
+    expect(container.textContent).toContain('Stale');
+    expect(getButton('Extract preview').disabled).toBe(true);
+  });
+
+  it('rejects EXTRACT_FIELDS response when returned field IDs do not match requested snapshot', async () => {
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; context?: unknown }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 17,
+            frameId: 0,
+            documentId: 'doc-17',
+            pageUrl: 'https://example.com/mismatch',
+            sanitizedUrl: 'https://example.com/mismatch',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'START_SELECTION') {
+          return Promise.resolve({ ok: true, status: 'active' });
+        }
+        if (msg.type === 'EXTRACT_FIELDS') {
+          return Promise.resolve({
+            ok: true,
+            status: 'extracted',
+            context: msg.context,
+            snapshot: {
+              pageTitle: 'Mismatch',
+              sanitizedUrl: 'https://example.com/mismatch',
+              totalChars: 5,
+              maxTotalChars: 100000,
+              maxFieldChars: 10000,
+              maxFields: 25,
+              warnings: [],
+              extractedAt: '2026-12-27T14:05:00.000Z',
+              fields: [
+                {
+                  fieldId: 'WRONG_FIELD_ID',
+                  name: 'Wrong',
+                  extractionType: 'visible-text',
+                  dataType: 'text',
+                  selector: '#el',
+                  status: 'ok',
+                  matchCount: 1,
+                  value: 'WRONG_VALUE',
+                  rawValue: null,
+                  warnings: [],
+                },
+              ],
+            },
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('Fields').click();
+    });
+    await act(async () => {
+      getButton('Pick element').click();
+    });
+    const startCall = mockChrome.runtime.sendMessage.mock.calls.find(
+      (call) => (call[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const activeToken = (startCall?.[0] as { context: Record<string, unknown> }).context;
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: activeToken,
+            preview: {
+              selector: '#el',
+              strategy: 'id',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'div',
+              textPreview: 'Right',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 17 }, frameId: 0, documentId: 'doc-17' },
+        ),
+      );
+    });
+
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Extraction response did not match the requested fields.');
+    expect(container.textContent).not.toContain('WRONG_VALUE');
+  });
+
+  it('ignores late EXTRACT_FIELDS response after tab switch', async () => {
+    let resolveExtract: ((val: unknown) => void) | null = null;
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 15,
+            frameId: 0,
+            documentId: 'doc-15',
+            pageUrl: 'https://example.com/slow',
+            sanitizedUrl: 'https://example.com/slow',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'START_SELECTION') {
+          return Promise.resolve({ ok: true, status: 'active' });
+        }
+        if (msg.type === 'EXTRACT_FIELDS') {
+          return new Promise((resolve) => {
+            resolveExtract = resolve;
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('Fields').click();
+    });
+    await act(async () => {
+      getButton('Pick element').click();
+    });
+    const startCall = mockChrome.runtime.sendMessage.mock.calls.find(
+      (call) => (call[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const activeToken = (startCall?.[0] as { context: Record<string, unknown> }).context;
+
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: activeToken,
+            preview: {
+              selector: '#slow-title',
+              strategy: 'id',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'h1',
+              textPreview: 'Slow Title',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 15 }, frameId: 0, documentId: 'doc-15' },
+        ),
+      );
+    });
+
+    act(() => {
+      getButton('Extract preview').click();
+    });
+    // Switch tabs while extraction is still in flight.
+    act(() => {
+      activatedListeners.forEach((cb) => cb());
+    });
+    await act(async () => {
+      resolveExtract?.({
+        ok: true,
+        status: 'extracted',
+        context: activeToken,
+        snapshot: {
+          pageTitle: 'STALE_PAGE',
+          sanitizedUrl: 'https://example.com/slow',
+          totalChars: 10,
+          maxTotalChars: 100000,
+          maxFieldChars: 10000,
+          maxFields: 25,
+          warnings: [],
+          extractedAt: '2026-12-27T13:05:00.000Z',
+          fields: [
+            {
+              fieldId: 'f1',
+              name: 'Field 1',
+              extractionType: 'visible-text',
+              dataType: 'text',
+              selector: '#slow-title',
+              status: 'ok',
+              matchCount: 1,
+              value: 'STALE_EXTRACTED_VALUE',
+              rawValue: null,
+              warnings: [],
+            },
+          ],
+        },
+      });
+    });
+    await flushPromises();
+    expect(container.textContent).not.toContain('STALE_EXTRACTED_VALUE');
+  });
+
+  it('releases superseded refs only after successful reselect or remove, never on cancelled reselect', async () => {
+    const releasedCalls: Array<{ type: string; selectionRefId: string; context: Record<string, unknown> }> = [];
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; selectionRefId?: string; context?: Record<string, unknown> }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 18,
+            frameId: 0,
+            documentId: 'doc-18',
+            pageUrl: 'https://example.com/refs',
+            sanitizedUrl: 'https://example.com/refs',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'START_SELECTION') {
+          return Promise.resolve({ ok: true, status: 'active' });
+        }
+        if (msg.type === 'CANCEL_SELECTION') {
+          return Promise.resolve({ ok: true, status: 'cancelled' });
+        }
+        if (msg.type === 'RELEASE_SELECTION_REF') {
+          releasedCalls.push(msg as { type: string; selectionRefId: string; context: Record<string, unknown> });
+          return Promise.resolve({ ok: true });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('Fields').click();
+    });
+
+    // Initial pick -> ref_1
+    await act(async () => {
+      getButton('Pick element').click();
+    });
+    const getLastStartToken = () => {
+      const starts = mockChrome.runtime.sendMessage.mock.calls.filter(
+        (call) => (call[0] as { type: string }).type === 'START_SELECTION',
+      );
+      return (starts[starts.length - 1]?.[0] as { context: Record<string, unknown> }).context;
+    };
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: getLastStartToken(),
+            preview: {
+              selectionRefId: 'ref_1',
+              selector: '#a',
+              strategy: 'id',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'div',
+              textPreview: 'A',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 18 }, frameId: 0, documentId: 'doc-18' },
+        ),
+      );
+    });
+    expect(releasedCalls).toHaveLength(0);
+
+    // Cancelled reselection must NOT release ref_1.
+    await act(async () => {
+      getButton('Reselect element').click();
+    });
+    await act(async () => {
+      getButton('Cancel selection').click();
+    });
+    await flushPromises();
+    expect(releasedCalls).toHaveLength(0);
+
+    // Successful reselection -> ref_2 must release ONLY ref_1.
+    await act(async () => {
+      getButton('Reselect element').click();
+    });
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: getLastStartToken(),
+            preview: {
+              selectionRefId: 'ref_2',
+              selector: '#b',
+              strategy: 'id',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'div',
+              textPreview: 'B',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 18 }, frameId: 0, documentId: 'doc-18' },
+        ),
+      );
+    });
+    expect(releasedCalls).toHaveLength(1);
+    expect(releasedCalls[0]?.selectionRefId).toBe('ref_1');
+
+    // Removing the field must release ref_2.
+    act(() => {
+      (container.querySelector('button[title="Remove"]') as HTMLButtonElement).click();
+    });
+    expect(releasedCalls).toHaveLength(2);
+    expect(releasedCalls[1]?.selectionRefId).toBe('ref_2');
   });
 });
