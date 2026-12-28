@@ -6,6 +6,7 @@ import {
   CaptureTextResponseSchema,
   ElementSelectedEventSchema,
   ExtractFieldsResponseSchema,
+  ListOverlayCancelledEventSchema,
   SelectionCancelledEventSchema,
   checkContextMatch,
   type ActiveContextPayload,
@@ -15,6 +16,7 @@ import {
   type Locale,
   type PageContextToken,
 } from '../../src/core/contracts/messages';
+import { ListScopeResponseSchema } from '../../src/core/contracts/list';
 import {
   MAX_FIELDS,
   hasDuplicateFieldName,
@@ -59,6 +61,7 @@ import { isSuspiciousSelector, isValidPersistedSelector } from '../../src/core/e
 import { i18next, saveLocale } from '../../src/i18n';
 import { applyTheme, saveTheme, type ThemeMode } from '../../src/ui/theme';
 import { DatasetsView } from '../../src/ui/DatasetsView';
+import { ListScopeView, type ListScopeState } from '../../src/ui/ListScopeView';
 import { TemplatesView, type TemplateEditDraft } from '../../src/ui/TemplatesView';
 import {
   FieldPickerView,
@@ -74,7 +77,7 @@ interface AppProps {
 }
 
 type PanelTab = 'extract' | 'templates' | 'datasets';
-type ExtractMode = 'text' | 'fields';
+type ExtractMode = 'text' | 'fields' | 'list';
 
 interface PreviewState {
   snapshot: CaptureSnapshot;
@@ -184,6 +187,12 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     showRefresh?: boolean;
   } | null>(null);
   const [pendingNavTab, setPendingNavTab] = useState<PanelTab | null>(null);
+  const [listScope, setListScope] = useState<ListScopeState | null>(null);
+  const [listPickingSample, setListPickingSample] = useState(false);
+  const [listBusy, setListBusy] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+  const [listStatus, setListStatus] = useState<string | null>(null);
+  const [listClearFailed, setListClearFailed] = useState(false);
 
   const sessionGenRef = useRef(0);
   const activeOpIdRef = useRef<string | null>(null);
@@ -191,7 +200,14 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const previewEpochRef = useRef(0);
   const activeSelectionTokenRef = useRef<PageContextToken | null>(null);
   const activePickingFieldIdRef = useRef<string | null>(null);
-  const activePickerOwnerRef = useRef<'manual' | 'template-repair' | null>(null);
+  const activePickerOwnerRef = useRef<'manual' | 'template-repair' | 'list-sample' | null>(null);
+  const activeListTokenRef = useRef<PageContextToken | null>(null);
+  const listScopeRef = useRef<ListScopeState | null>(listScope);
+  listScopeRef.current = listScope;
+  const listOpSeqRef = useRef(0);
+  const detectListFromSampleRef = useRef<
+    ((selectionRefId: string, token: PageContextToken) => Promise<void>) | null
+  >(null);
   const activeRepairTemplateIdRef = useRef<string | null>(null);
   const activeRepairFieldIdRef = useRef<string | null>(null);
   const editingTemplateDraftRef = useRef<TemplateEditDraft | null>(editingTemplateDraft);
@@ -265,11 +281,14 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
 
   const invalidateContext = useCallback(() => {
     const selectionToken = activeSelectionTokenRef.current;
+    const listToken = activeListTokenRef.current;
     activeSelectionTokenRef.current = null;
+    activeListTokenRef.current = null;
     activePickingFieldIdRef.current = null;
     activePickerOwnerRef.current = null;
     activeRepairTemplateIdRef.current = null;
     activeRepairFieldIdRef.current = null;
+    listOpSeqRef.current += 1;
     extractFieldsOpIdRef.current = null;
     fieldValidationOpIdsRef.current = {};
     sessionGenRef.current += 1;
@@ -278,10 +297,13 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     setLoading(false);
     setPickingFieldId(null);
     setRepairingFieldId(null);
+    setListPickingSample(false);
+    setListBusy(false);
     setPickerBusy(false);
     setExtractingFields(false);
     setIsContextStale(true);
     setPreview((prev) => (prev ? { ...prev, isStale: true, staleConfirmed: false } : null));
+    setListScope((prev) => (prev ? { ...prev, isStale: true, isConfirmed: false, confirmedCount: null } : null));
     setFields((prev) =>
       prev.map((field) => ({
         ...field,
@@ -296,6 +318,11 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     if (selectionToken && chrome.runtime?.sendMessage) {
       chrome.runtime
         .sendMessage({ type: 'CANCEL_SELECTION', context: selectionToken })
+        .catch(() => undefined);
+    }
+    if (listToken && chrome.runtime?.sendMessage) {
+      chrome.runtime
+        .sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: listToken })
         .catch(() => undefined);
     }
   }, []);
@@ -328,8 +355,31 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         return;
       }
     }
+    const previousListToken = activeListTokenRef.current;
+    if (previousListToken && chrome.runtime?.sendMessage) {
+      try {
+        const listClearRaw = await chrome.runtime.sendMessage({
+          type: 'CLEAR_LIST_OVERLAY',
+          context: previousListToken,
+        });
+        const listClearParsed = ListScopeResponseSchema.safeParse(listClearRaw);
+        if (!listClearParsed.success || !listClearParsed.data.ok) {
+          setListClearFailed(true);
+          setListError(t('list.clearFailed'));
+          return;
+        }
+        activeListTokenRef.current = null;
+        setListClearFailed(false);
+      } catch {
+        setListClearFailed(true);
+        setListError(t('list.clearFailed'));
+        return;
+      }
+    }
     setPickingFieldId(null);
     setRepairingFieldId(null);
+    setListPickingSample(false);
+    setListBusy(false);
     setPickerBusy(false);
     setPickerError(null);
     setPickerStatus(null);
@@ -360,6 +410,22 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       if (parsed.success && parsed.data.requestId === requestId && parsed.data.sessionGen === gen) {
         activeTabIdRef.current = parsed.data.tabId;
         setContext(parsed.data);
+        setListScope((prev) => {
+          if (!prev) return null;
+          const sameContext =
+            parsed.data.status === 'ready' &&
+            parsed.data.tabId !== null &&
+            parsed.data.pageUrl !== null &&
+            checkContextMatch(prev.sourceContext, {
+              tabId: parsed.data.tabId,
+              frameId: parsed.data.frameId,
+              documentId: parsed.data.documentId,
+              pageUrl: parsed.data.pageUrl,
+            }).matches;
+          return sameContext
+            ? prev
+            : { ...prev, isStale: true, isConfirmed: false, confirmedCount: null };
+        });
         // Keep field definitions, but require reselection whenever the active document/URL changes.
         setFields((prev) =>
           prev.map((field) => {
@@ -432,6 +498,43 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         return;
       }
 
+      const listCancelledEvent = ListOverlayCancelledEventSchema.safeParse(raw);
+      if (listCancelledEvent.success) {
+        const listToken = activeListTokenRef.current;
+        if (listToken) {
+          const senderMatches =
+            (!chrome.runtime?.id || sender?.id === chrome.runtime.id) &&
+            sender?.tab?.id === listToken.tabId;
+          const contextMatch = checkContextMatch(listToken, {
+            tabId: sender?.tab?.id ?? -1,
+            frameId: sender?.frameId ?? 0,
+            documentId: (sender as { documentId?: string } | undefined)?.documentId,
+            pageUrl: listCancelledEvent.data.context.pageUrl,
+            requestId: listCancelledEvent.data.context.requestId,
+            sessionGen: listCancelledEvent.data.context.sessionGen,
+          });
+          if (senderMatches && contextMatch.matches) {
+            const reason = listCancelledEvent.data.reason;
+            const isScopeTermination =
+              reason === 'lease-expired' || reason === 'panel-closed' || reason === 'navigation';
+            if (listScopeRef.current?.isConfirmed && !isScopeTermination) {
+              return;
+            }
+            activeListTokenRef.current = null;
+            listOpSeqRef.current += 1;
+            setListClearFailed(false);
+            setListBusy(false);
+            setListScope(null);
+            setListStatus(
+              reason === 'lease-expired'
+                ? t('list.overlayLeaseExpiredStatus')
+                : t('list.overlayCancelledStatus'),
+            );
+          }
+        }
+        return;
+      }
+
       const activeToken = activeSelectionTokenRef.current;
       if (!activeToken) {
         return;
@@ -463,6 +566,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           setSelectionCancelFailed(false);
           setPickingFieldId(null);
           setRepairingFieldId(null);
+          setListPickingSample(false);
           setPickerBusy(false);
           setPickerError(null);
           setPickerStatus(null);
@@ -516,6 +620,20 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
                 ),
               };
             });
+            return;
+          }
+
+          if (owner === 'list-sample') {
+            const sampleRefId = selectedEvent.data.preview.selectionRefId;
+            if (!sampleRefId) {
+              setListError(t('list.errorTargetMissing'));
+              return;
+            }
+            if (activeViewRef.current.tab !== 'extract' || activeViewRef.current.mode !== 'list') {
+              releaseSelectionRef(sampleRefId, selectedEvent.data.context);
+              return;
+            }
+            void detectListFromSampleRef.current?.(sampleRefId, selectedEvent.data.context);
             return;
           }
 
@@ -579,6 +697,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           setSelectionCancelFailed(false);
           setPickingFieldId(null);
           setRepairingFieldId(null);
+          setListPickingSample(false);
           setPickerBusy(false);
           const statusMsg =
             cancelledEvent.data.reason === 'lease-expired'
@@ -588,6 +707,8 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             if (cancelledEvent.data.reason === 'lease-expired') {
               setTemplateManageFeedback({ kind: 'error', message: statusMsg });
             }
+          } else if (owner === 'list-sample') {
+            setListStatus(statusMsg);
           } else {
             setPickerStatus(statusMsg);
           }
@@ -1152,6 +1273,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       setSelectionCancelFailed(false);
       setPickingFieldId(null);
       setRepairingFieldId(null);
+      setListPickingSample(false);
       return true;
     }
     setPickerBusy(true);
@@ -1171,7 +1293,10 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         setSelectionCancelFailed(false);
         setPickingFieldId(null);
         setRepairingFieldId(null);
-        if (owner !== 'template-repair') {
+        setListPickingSample(false);
+        if (owner === 'list-sample') {
+          setListStatus(t('fields.cancelledStatus'));
+        } else if (owner !== 'template-repair') {
           setPickerStatus(t('fields.cancelledStatus'));
         }
         return true;
@@ -1179,6 +1304,8 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       setSelectionCancelFailed(true);
       if (owner === 'template-repair') {
         setTemplateManageFeedback({ kind: 'error', message: t('fields.cancelFailed') });
+      } else if (owner === 'list-sample') {
+        setListError(t('fields.cancelFailed'));
       } else {
         setPickerError(t('fields.cancelFailed'));
       }
@@ -1187,6 +1314,8 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       setSelectionCancelFailed(true);
       if (owner === 'template-repair') {
         setTemplateManageFeedback({ kind: 'error', message: t('fields.cancelFailed') });
+      } else if (owner === 'list-sample') {
+        setListError(t('fields.cancelFailed'));
       } else {
         setPickerError(t('fields.cancelFailed'));
       }
@@ -2428,12 +2557,423 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     void refreshTemplates();
   };
 
+  const handleClearListOverlay = async (): Promise<boolean> => {
+    const token = activeListTokenRef.current;
+    listOpSeqRef.current += 1;
+    if (!token) {
+      setListClearFailed(false);
+      setListScope(null);
+      setListError(null);
+      setListStatus(null);
+      return true;
+    }
+    setListBusy(true);
+    setListError(null);
+    try {
+      const raw = await chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: token });
+      const parsed = ListScopeResponseSchema.safeParse(raw);
+      if (parsed.success && parsed.data.ok && parsed.data.status === 'cleared') {
+        if (activeListTokenRef.current?.requestId === token.requestId) {
+          activeListTokenRef.current = null;
+        }
+        setListClearFailed(false);
+        setListScope(null);
+        setListStatus(t('list.overlayCancelledStatus'));
+        return true;
+      }
+      setListClearFailed(true);
+      setListError(t('list.clearFailed'));
+      return false;
+    } catch {
+      setListClearFailed(true);
+      setListError(t('list.clearFailed'));
+      return false;
+    } finally {
+      setListBusy(false);
+    }
+  };
+
+  const detectListFromSample = async (selectionRefId: string, token: PageContextToken) => {
+    const gen = sessionGenRef.current;
+    const opSeq = listOpSeqRef.current + 1;
+    listOpSeqRef.current = opSeq;
+    setListBusy(true);
+    setListError(null);
+    setListStatus(null);
+    setListClearFailed(false);
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'DETECT_LIST_SCOPE',
+        selectionRefId,
+        context: token,
+        messages: {
+          bannerHint: t('list.overlayBannerHint'),
+          cancel: t('fields.pickerCancel'),
+          sampleBadge: t('list.sampleBadge'),
+          ambiguousBadge: t('list.ambiguousBadge'),
+        },
+      });
+      const parsed = ListScopeResponseSchema.safeParse(raw);
+      const viewLeftList =
+        activeViewRef.current.tab !== 'extract' || activeViewRef.current.mode !== 'list';
+      if (viewLeftList || gen !== sessionGenRef.current || opSeq !== listOpSeqRef.current) {
+        if (!parsed.success || (parsed.data.ok && parsed.data.status === 'detected')) {
+          chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: token }).catch(() => undefined);
+        }
+        return;
+      }
+      if (!parsed.success) {
+        chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: token }).catch(() => undefined);
+        setListError(t('list.errorDetectGeneric'));
+        return;
+      }
+      if (parsed.data.ok && parsed.data.snapshot) {
+        activeListTokenRef.current = token;
+        setListScope({
+          snapshot: parsed.data.snapshot,
+          sourceContext: token,
+          isStale: false,
+          isConfirmed: false,
+          confirmedCount: null,
+          partialScopeConfirmed: false,
+          staleCandidateIds: [],
+        });
+      } else if (parsed.data.status === 'no-parent') {
+        setListError(t('list.errorNoParent'));
+      } else if (
+        parsed.data.status === 'target-removed' || parsed.data.status === 'target-hidden'
+      ) {
+        setListError(t('list.errorTargetMissing'));
+      } else if (parsed.data.status === 'stale-context') {
+        setIsContextStale(true);
+        setListError(t('fields.errorStale'));
+      } else if (parsed.data.status === 'permission-denied') {
+        setContext((prev) => (prev ? { ...prev, status: 'permission-denied' } : prev));
+        setListError(t('context.permissionDenied'));
+      } else {
+        chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: token }).catch(() => undefined);
+        setListError(t('list.errorDetectGeneric'));
+      }
+    } catch {
+      chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: token }).catch(() => undefined);
+      if (gen === sessionGenRef.current && opSeq === listOpSeqRef.current) {
+        setListError(t('list.errorDetectGeneric'));
+      }
+    } finally {
+      if (gen === sessionGenRef.current && opSeq === listOpSeqRef.current) {
+        setListBusy(false);
+      }
+    }
+  };
+  detectListFromSampleRef.current = detectListFromSample;
+
+  const handleStartListSamplePick = async () => {
+    if (
+      pickerBusy ||
+      listBusy ||
+      saving ||
+      savingFields ||
+      loading ||
+      extractingFields ||
+      preview?.pendingSave ||
+      activeSelectionTokenRef.current ||
+      isContextStale ||
+      !context ||
+      context.status !== 'ready' ||
+      context.tabId === null ||
+      !context.pageUrl
+    ) {
+      return;
+    }
+
+    if (activeListTokenRef.current) {
+      const cleared = await handleClearListOverlay();
+      if (!cleared) {
+        return;
+      }
+    } else if (listScopeRef.current) {
+      setListScope(null);
+    }
+
+    const gen = sessionGenRef.current;
+    const requestId = nextId('lsel');
+    const token: PageContextToken = {
+      tabId: context.tabId,
+      frameId: context.frameId,
+      documentId: context.documentId,
+      pageUrl: context.pageUrl,
+      requestId,
+      sessionGen: gen,
+    };
+
+    activeSelectionTokenRef.current = token;
+    activePickingFieldIdRef.current = null;
+    activePickerOwnerRef.current = 'list-sample';
+    activeRepairTemplateIdRef.current = null;
+    activeRepairFieldIdRef.current = null;
+    setSelectionCancelFailed(false);
+    setPickerBusy(true);
+    setListError(null);
+    setListStatus(null);
+
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'START_SELECTION',
+        context: token,
+        messages: {
+          instruction: t('list.pickingHint'),
+          cancel: t('fields.pickerCancel'),
+          selectSpecific: t('fields.pickerSelectSpecific'),
+          unsupportedTarget: t('fields.pickerUnsupported'),
+          shadowRootUnsupported: t('fields.pickerShadowUnsupported'),
+          excludedTarget: t('fields.pickerExcluded'),
+        },
+      });
+      const parsed = SelectionActionResponseSchema.safeParse(raw);
+      const viewLeftList =
+        activeViewRef.current.tab !== 'extract' || activeViewRef.current.mode !== 'list';
+      if (
+        viewLeftList ||
+        activeSelectionTokenRef.current?.requestId !== requestId ||
+        gen !== sessionGenRef.current
+      ) {
+        if (parsed.success && parsed.data.ok && parsed.data.status === 'active') {
+          chrome.runtime.sendMessage({ type: 'CANCEL_SELECTION', context: token }).catch(() => undefined);
+        }
+        return;
+      }
+      if (parsed.success && parsed.data.ok && parsed.data.status === 'active') {
+        setListPickingSample(true);
+      } else {
+        activeSelectionTokenRef.current = null;
+        activePickerOwnerRef.current = null;
+        setListPickingSample(false);
+        if (parsed.success && parsed.data.status === 'stale-context') {
+          setIsContextStale(true);
+          setListError(t('fields.errorStale'));
+        } else if (parsed.success && parsed.data.status === 'permission-denied') {
+          setContext((prev) => (prev ? { ...prev, status: 'permission-denied' } : prev));
+          setListError(t('context.permissionDenied'));
+        } else {
+          setListError(t('fields.errorGeneric'));
+        }
+      }
+    } catch {
+      if (activeSelectionTokenRef.current?.requestId === requestId) {
+        activeSelectionTokenRef.current = null;
+        activePickerOwnerRef.current = null;
+        setListPickingSample(false);
+        setListError(t('fields.errorGeneric'));
+      }
+    } finally {
+      if (gen === sessionGenRef.current) {
+        setPickerBusy(false);
+      }
+    }
+  };
+
+  const handleStepListScope = async (direction: 'up' | 'down') => {
+    const current = listScopeRef.current;
+    if (!current || current.isStale || current.isConfirmed || listBusy) {
+      return;
+    }
+    const gen = sessionGenRef.current;
+    const opSeq = listOpSeqRef.current + 1;
+    listOpSeqRef.current = opSeq;
+    setListBusy(true);
+    setListError(null);
+    setListStatus(null);
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'STEP_LIST_SCOPE',
+        direction,
+        scopeSessionId: current.snapshot.scopeSessionId,
+        context: current.sourceContext,
+        messages: {
+          bannerHint: t('list.overlayBannerHint'),
+          cancel: t('fields.pickerCancel'),
+          sampleBadge: t('list.sampleBadge'),
+          ambiguousBadge: t('list.ambiguousBadge'),
+        },
+      });
+      if (gen !== sessionGenRef.current || opSeq !== listOpSeqRef.current) {
+        return;
+      }
+      const parsed = ListScopeResponseSchema.safeParse(raw);
+      if (parsed.success && parsed.data.ok && parsed.data.snapshot) {
+        setListScope({
+          snapshot: parsed.data.snapshot,
+          sourceContext: current.sourceContext,
+          isStale: false,
+          isConfirmed: false,
+          confirmedCount: null,
+          partialScopeConfirmed: false,
+          staleCandidateIds: [],
+        });
+      } else if (parsed.success && parsed.data.status === 'no-parent') {
+        setListError(t('list.errorNoParent'));
+      } else if (parsed.success && parsed.data.status === 'no-child-history') {
+        setListError(t('list.errorNoChildHistory'));
+      } else if (
+        parsed.success &&
+        (parsed.data.status === 'target-removed' || parsed.data.status === 'target-hidden')
+      ) {
+        setListError(t('list.errorTargetMissing'));
+      } else if (parsed.success && parsed.data.status === 'stale-context') {
+        setListScope((prev) => (prev ? { ...prev, isStale: true } : null));
+        setListError(t('fields.errorStale'));
+      } else {
+        setListError(t('list.errorDetectGeneric'));
+      }
+    } catch {
+      if (gen === sessionGenRef.current && opSeq === listOpSeqRef.current) {
+        setListError(t('list.errorDetectGeneric'));
+      }
+    } finally {
+      if (gen === sessionGenRef.current && opSeq === listOpSeqRef.current) {
+        setListBusy(false);
+      }
+    }
+  };
+
+  const handleToggleListCandidate = async (candidateId: string, included: boolean) => {
+    const current = listScopeRef.current;
+    if (!current || current.isStale || current.isConfirmed || listBusy) {
+      return;
+    }
+    const excludedIds: string[] = [];
+    const includedAmbiguousIds: string[] = [];
+    for (const c of current.snapshot.candidates) {
+      const nextIncluded = c.candidateId === candidateId ? included : c.included;
+      if (c.matchStatus === 'ambiguous') {
+        if (nextIncluded) {
+          includedAmbiguousIds.push(c.candidateId);
+        }
+      } else if (!nextIncluded) {
+        excludedIds.push(c.candidateId);
+      }
+    }
+    const gen = sessionGenRef.current;
+    const opSeq = listOpSeqRef.current + 1;
+    listOpSeqRef.current = opSeq;
+    setListBusy(true);
+    setListError(null);
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'UPDATE_LIST_OVERLAY',
+        scopeSessionId: current.snapshot.scopeSessionId,
+        excludedIds,
+        includedAmbiguousIds,
+        context: current.sourceContext,
+      });
+      if (gen !== sessionGenRef.current || opSeq !== listOpSeqRef.current) {
+        return;
+      }
+      const parsed = ListScopeResponseSchema.safeParse(raw);
+      if (parsed.success && parsed.data.ok && parsed.data.snapshot) {
+        setListScope((prev) =>
+          prev
+            ? {
+                ...prev,
+                snapshot: parsed.data.snapshot!,
+                staleCandidateIds: [],
+              }
+            : null,
+        );
+      } else if (parsed.success && parsed.data.status === 'stale-context') {
+        setListScope((prev) => (prev ? { ...prev, isStale: true } : null));
+        setListError(t('fields.errorStale'));
+      }
+    } catch {
+      if (gen === sessionGenRef.current && opSeq === listOpSeqRef.current) {
+        setListError(t('list.errorDetectGeneric'));
+      }
+    } finally {
+      if (gen === sessionGenRef.current && opSeq === listOpSeqRef.current) {
+        setListBusy(false);
+      }
+    }
+  };
+
+  const runListRevalidation = async (confirmAndClearOverlay: boolean) => {
+    const current = listScopeRef.current;
+    if (!current || current.isStale || current.isConfirmed || listBusy) {
+      return;
+    }
+    if (confirmAndClearOverlay && current.snapshot.truncated && !current.partialScopeConfirmed) {
+      return;
+    }
+    const includedIds = current.snapshot.candidates
+      .filter((c) => c.included)
+      .map((c) => c.candidateId);
+    const gen = sessionGenRef.current;
+    const opSeq = listOpSeqRef.current + 1;
+    listOpSeqRef.current = opSeq;
+    setListBusy(true);
+    setListError(null);
+    setListStatus(null);
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'REVALIDATE_LIST_SCOPE',
+        scopeSessionId: current.snapshot.scopeSessionId,
+        includedIds,
+        confirmAndClearOverlay,
+        context: current.sourceContext,
+      });
+      if (gen !== sessionGenRef.current || opSeq !== listOpSeqRef.current) {
+        return;
+      }
+      const parsed = ListScopeResponseSchema.safeParse(raw);
+      if (parsed.success && parsed.data.ok && parsed.data.status === 'validated' && parsed.data.snapshot) {
+        // Keep activeListTokenRef alive after Confirm scope so the confirmed content-script
+        // registry is still cleaned up on Clear scope, Reselect, mode/tab switch, or navigation.
+        setListScope((prev) =>
+          prev
+            ? {
+                ...prev,
+                snapshot: parsed.data.snapshot!,
+                isConfirmed: confirmAndClearOverlay,
+                confirmedCount: confirmAndClearOverlay ? parsed.data.snapshot!.includedCount : null,
+                staleCandidateIds: [],
+              }
+            : null,
+        );
+      } else if (parsed.success && parsed.data.status === 'stale-candidates' && parsed.data.snapshot) {
+        setListScope((prev) =>
+          prev
+            ? {
+                ...prev,
+                snapshot: parsed.data.snapshot!,
+                staleCandidateIds: parsed.data.invalidCandidateIds ?? [],
+              }
+            : null,
+        );
+      } else if (parsed.success && parsed.data.status === 'stale-context') {
+        setListScope((prev) => (prev ? { ...prev, isStale: true } : null));
+        setListError(t('fields.errorStale'));
+      } else {
+        setListError(t('list.errorDetectGeneric'));
+      }
+    } catch {
+      if (gen === sessionGenRef.current && opSeq === listOpSeqRef.current) {
+        setListError(t('list.errorDetectGeneric'));
+      }
+    } finally {
+      if (gen === sessionGenRef.current && opSeq === listOpSeqRef.current) {
+        setListBusy(false);
+      }
+    }
+  };
+
   const handleModeSwitch = (nextMode: ExtractMode) => {
     if (nextMode === extractMode || saveLocked || fieldsSaveLocked) {
       return;
     }
     if (activeSelectionTokenRef.current) {
       void handleCancelSelection();
+    }
+    if (extractMode === 'list' && activeListTokenRef.current) {
+      void handleClearListOverlay();
     }
     setExtractMode(nextMode);
   };
@@ -2449,6 +2989,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     }
     if (activeSelectionTokenRef.current) {
       void handleCancelSelection();
+    }
+    if (activeTab === 'extract' && activeListTokenRef.current) {
+      void handleClearListOverlay();
     }
     setActiveTab(nextTab);
     if (nextTab === 'datasets') {
@@ -2604,6 +3147,22 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         </div>
       )}
 
+      {listClearFailed && (
+        <div className="dh-card" role="alert">
+          <p className="dh-alert dh-alert-error">{t('list.clearFailed')}</p>
+          <div className="dh-actions">
+            <button
+              type="button"
+              className="dh-btn dh-btn-small"
+              disabled={listBusy}
+              onClick={() => void handleClearListOverlay()}
+            >
+              {t('list.clearButton')}
+            </button>
+          </div>
+        </div>
+      )}
+
       <div hidden={activeTab !== 'extract'} style={{ display: activeTab === 'extract' ? 'contents' : 'none' }}>
         <div className="dh-mode-switch" role="group" aria-label={t('nav.extract')}>
           <button
@@ -2623,6 +3182,15 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             onClick={() => handleModeSwitch('fields')}
           >
             {t('nav.modeFields')}
+          </button>
+          <button
+            type="button"
+            className={`dh-mode-btn ${extractMode === 'list' ? 'dh-mode-btn-active' : ''}`}
+            aria-pressed={extractMode === 'list'}
+            disabled={saveLocked || fieldsSaveLocked}
+            onClick={() => handleModeSwitch('list')}
+          >
+            {t('nav.modeList')}
           </button>
         </div>
 
@@ -2729,6 +3297,31 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             }}
             onToggleTemplateScopeConfirm={(checked) => setTemplateScopeConfirmed(checked)}
             onSaveTemplate={() => void handleSaveTemplate()}
+          />
+        )}
+
+        {extractMode === 'list' && (
+          <ListScopeView
+            canInteract={!isContextStale && context?.status === 'ready' && !saveLocked && !fieldsSaveLocked}
+            busy={listBusy || pickerBusy || busy}
+            isPickingSample={listPickingSample}
+            scope={listScope}
+            errorMessage={listError}
+            statusMessage={listStatus}
+            onPickSample={() => void handleStartListSamplePick()}
+            onCancelPick={() => void handleCancelSelection()}
+            onStep={(direction) => void handleStepListScope(direction)}
+            onToggleCandidate={(candidateId, included) =>
+              void handleToggleListCandidate(candidateId, included)
+            }
+            onTogglePartialConfirm={(checked) =>
+              setListScope((prev) =>
+                prev ? { ...prev, partialScopeConfirmed: checked } : null,
+              )
+            }
+            onRevalidate={() => void runListRevalidation(false)}
+            onConfirmScope={() => void runListRevalidation(true)}
+            onClearScope={() => void handleClearListOverlay()}
           />
         )}
 

@@ -133,7 +133,7 @@ describe('Quick Capture side panel UI', () => {
     // No non-working Save / List / Save template buttons or debug probe UI.
     expect(container.textContent).not.toContain('Start probe overlay');
     expect(container.textContent).not.toContain('Save template');
-    expect(container.textContent).not.toContain('List');
+    expect(getButton('List')).toBeTruthy();
 
     await act(async () => {
       getButton('Capture page text').click();
@@ -3132,5 +3132,377 @@ describe('Quick Capture side panel UI', () => {
     await flushPromises();
     expect(container.textContent).toContain('Remote Rev 2');
     expect(container.textContent).toContain('rev 2');
+  });
+
+  it('supports List mode scope detection, default-excluded ambiguous toggle, partial-limit confirmation, and clear retry without disturbing Text/Fields drafts', async () => {
+    const clearCalls: Array<{ requestId?: string }> = [];
+    let allowClear = true;
+    const baseSnapshot = {
+      scopeSessionId: 'lscope_1',
+      parentSelector: '#jobs',
+      parentTag: 'section',
+      itemTag: 'article',
+      sampleCandidateId: 'lc_1',
+      candidates: [
+        { candidateId: 'lc_1', index: 0, tagName: 'article', textPreview: 'Frontend Engineer', matchStatus: 'matched', included: true, score: 1 },
+        { candidateId: 'lc_2', index: 1, tagName: 'article', textPreview: 'Backend Engineer', matchStatus: 'matched', included: true, score: 0.92 },
+        { candidateId: 'lc_3', index: 2, tagName: 'article', textPreview: 'Sponsored Promo', matchStatus: 'ambiguous', included: false, score: 0.35 },
+      ],
+      candidateCount: 3,
+      includedCount: 2,
+      ambiguousCount: 1,
+      hiddenSkippedCount: 2,
+      scannedSiblingCount: 5,
+      truncated: true,
+      scanLimitReason: 'candidates',
+      maxCandidates: 100,
+      maxSiblingsScanned: 500,
+      canStepUp: true,
+      canStepDown: false,
+      warnings: ['candidate-limit-reached', 'ambiguous-candidates-found', 'hidden-candidates-skipped'],
+    };
+    let currentSnapshot = baseSnapshot;
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; context?: { requestId?: string }; excludedIds?: string[]; includedAmbiguousIds?: string[]; confirmAndClearOverlay?: boolean }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 50,
+            frameId: 0,
+            documentId: 'doc-50',
+            pageUrl: 'https://example.com/jobs',
+            sanitizedUrl: 'https://example.com/jobs',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'LIST_TEMPLATES') {
+          return Promise.resolve({ ok: true, templates: [] });
+        }
+        if (msg.type === 'CAPTURE_TEXT') {
+          return Promise.resolve({
+            ok: true,
+            status: 'captured',
+            context: msg.context,
+            snapshot: {
+              title: 'Jobs',
+              text: 'Kept text preview.',
+              sanitizedUrl: 'https://example.com/jobs',
+              mode: 'page',
+              strategy: 'readability',
+              charCount: 18,
+              maxChars: 100000,
+              warnings: [],
+              capturedAt: '2026-12-28T10:00:00.000Z',
+            },
+          });
+        }
+        if (msg.type === 'START_SELECTION') {
+          return Promise.resolve({ ok: true, status: 'active' });
+        }
+        if (msg.type === 'DETECT_LIST_SCOPE') {
+          return Promise.resolve({ ok: true, status: 'detected', snapshot: currentSnapshot });
+        }
+        if (msg.type === 'UPDATE_LIST_OVERLAY') {
+          const inclAmb = new Set(msg.includedAmbiguousIds ?? []);
+          const excl = new Set(msg.excludedIds ?? []);
+          const nextCands = currentSnapshot.candidates.map((c) => ({
+            ...c,
+            included: c.matchStatus === 'ambiguous' ? inclAmb.has(c.candidateId) : !excl.has(c.candidateId),
+          }));
+          currentSnapshot = {
+            ...currentSnapshot,
+            candidates: nextCands,
+            includedCount: nextCands.filter((c) => c.included).length,
+          };
+          return Promise.resolve({ ok: true, status: 'updated', snapshot: currentSnapshot });
+        }
+        if (msg.type === 'REVALIDATE_LIST_SCOPE') {
+          return Promise.resolve({ ok: true, status: 'validated', snapshot: currentSnapshot });
+        }
+        if (msg.type === 'CLEAR_LIST_OVERLAY') {
+          clearCalls.push({ requestId: msg.context?.requestId });
+          return Promise.resolve(
+            allowClear ? { ok: true, status: 'cleared' } : { ok: false, status: 'error' },
+          );
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    // Capture Text preview first so we confirm List mode does not disturb it.
+    await act(async () => {
+      getButton('Capture page text').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Kept text preview.');
+
+    // Switch to List mode and verify zero fake 4B/4C/4D buttons exist.
+    act(() => {
+      getButton('List').click();
+    });
+    expect(container.textContent).toContain('Repeated list scope');
+    expect(container.textContent).not.toContain('Extract rows');
+    expect(container.textContent).not.toContain('Define fields');
+
+    await act(async () => {
+      getButton('Pick sample item').click();
+    });
+    await flushPromises();
+    const startCall = mockChrome.runtime.sendMessage.mock.calls.find(
+      (call) => (call[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const activeToken = (startCall?.[0] as { context: Record<string, unknown> }).context;
+
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: activeToken,
+            preview: {
+              selectionRefId: 'ref_list_sample',
+              selector: '.job-card',
+              strategy: 'class',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'article',
+              textPreview: 'Frontend Engineer',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 50 }, frameId: 0, documentId: 'doc-50' },
+        ),
+      );
+    });
+    await flushPromises();
+
+    // Counts show 3+ (truncated), 2 included, 1 ambiguous, 2 hidden skipped.
+    expect(container.textContent).toContain('3+');
+    expect(container.textContent).toContain('Ambiguous siblings are excluded by default.');
+    // Truncated scan blocks Confirm scope until partial confirmation checkbox is checked.
+    expect(getButton('Confirm scope (2)').disabled).toBe(true);
+
+    // Clear failure keeps retry banner visible.
+    allowClear = false;
+    await act(async () => {
+      getButton('Clear scope').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Could not clear list overlay on the page.');
+    allowClear = true;
+
+    // Opt in ambiguous promo candidate -> included count becomes 3.
+    const checkboxes = Array.from(container.querySelectorAll('ul.dh-list-candidates input[type="checkbox"]')) as HTMLInputElement[];
+    expect(checkboxes[2]!.checked).toBe(false);
+    await act(async () => {
+      checkboxes[2]!.click();
+    });
+    await flushPromises();
+    expect(getButton('Confirm scope (3)').disabled).toBe(true);
+
+    // Check partial scope confirmation -> Confirm scope enables and confirms 3 records.
+    const partialCheckbox = Array.from(container.querySelectorAll('input[type="checkbox"]')).find(
+      (el) => !el.closest('ul.dh-list-candidates'),
+    ) as HTMLInputElement;
+    act(() => {
+      partialCheckbox.click();
+    });
+    expect(getButton('Confirm scope (3)').disabled).toBe(false);
+
+    await act(async () => {
+      getButton('Confirm scope (3)').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Confirmed 3 visible records in this temporary session.');
+    // Confirming clears only the overlay; switching away afterwards must still send CLEAR_LIST_OVERLAY
+    // with the confirmed session token so the content-script registry is released!
+    const clearsAfterConfirm = clearCalls.length;
+    act(() => {
+      getButton('Text').click();
+    });
+    await flushPromises();
+    expect(clearCalls.length).toBeGreaterThan(clearsAfterConfirm);
+    const textArea = container.querySelector('textarea') as HTMLTextAreaElement;
+    expect(textArea.value).toBe('Kept text preview.');
+  });
+
+  it('handles confirmed-scope lease-expired events and cleans up on malformed DETECT_LIST_SCOPE responses', async () => {
+    const clearCalls: Array<{ requestId?: string }> = [];
+    let detectMode: 'valid' | 'malformed' = 'valid';
+    const snapshot = {
+      scopeSessionId: 'lscope_lease_1',
+      parentSelector: '#jobs',
+      parentTag: 'section',
+      itemTag: 'article',
+      sampleCandidateId: 'lc_1',
+      candidates: [
+        { candidateId: 'lc_1', index: 0, tagName: 'article', textPreview: 'Role 1', matchStatus: 'matched', included: true, score: 1 },
+      ],
+      candidateCount: 1,
+      includedCount: 1,
+      ambiguousCount: 0,
+      hiddenSkippedCount: 0,
+      scannedSiblingCount: 1,
+      truncated: false,
+      scanLimitReason: null,
+      maxCandidates: 100,
+      maxSiblingsScanned: 500,
+      canStepUp: false,
+      canStepDown: false,
+      warnings: [],
+    };
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; context?: { requestId?: string } }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 55,
+            frameId: 0,
+            documentId: 'doc-55',
+            pageUrl: 'https://example.com/list',
+            sanitizedUrl: 'https://example.com/list',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') return Promise.resolve({ ok: true, datasets: [] });
+        if (msg.type === 'LIST_TEMPLATES') return Promise.resolve({ ok: true, templates: [] });
+        if (msg.type === 'START_SELECTION') return Promise.resolve({ ok: true, status: 'active' });
+        if (msg.type === 'DETECT_LIST_SCOPE') {
+          return detectMode === 'valid'
+            ? Promise.resolve({ ok: true, status: 'detected', snapshot })
+            : Promise.resolve({ bad: true });
+        }
+        if (msg.type === 'REVALIDATE_LIST_SCOPE') {
+          return Promise.resolve({ ok: true, status: 'validated', snapshot });
+        }
+        if (msg.type === 'CLEAR_LIST_OVERLAY') {
+          clearCalls.push({ requestId: msg.context?.requestId });
+          return Promise.resolve({ ok: true, status: 'cleared' });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('List').click();
+    });
+    await act(async () => {
+      getButton('Pick sample item').click();
+    });
+    const start1 = mockChrome.runtime.sendMessage.mock.calls.find(
+      (c) => (c[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const tok1 = (start1?.[0] as { context: Record<string, unknown> }).context;
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: tok1,
+            preview: {
+              selectionRefId: 'ref_s1',
+              selector: '.card',
+              strategy: 'class',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'article',
+              textPreview: 'Role 1',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 55 }, frameId: 0, documentId: 'doc-55' },
+        ),
+      );
+    });
+    await flushPromises();
+
+    await act(async () => {
+      getButton('Confirm scope (1)').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Confirmed 1 visible record in this temporary session.');
+
+    // Real lease-expired event must clear even a confirmed scope cleanly in UI.
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'LIST_OVERLAY_CANCELLED',
+            context: tok1,
+            reason: 'lease-expired',
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 55 }, frameId: 0, documentId: 'doc-55' },
+        ),
+      );
+    });
+    expect(container.textContent).toContain('List scope timed out and was cleaned up.');
+    expect(container.textContent).not.toContain('Confirmed 1 visible record');
+
+    // Malformed DETECT_LIST_SCOPE response must trigger token-scoped CLEAR_LIST_OVERLAY.
+    detectMode = 'malformed';
+    await act(async () => {
+      getButton('Pick sample item').click();
+    });
+    const starts = mockChrome.runtime.sendMessage.mock.calls.filter(
+      (c) => (c[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const tok2 = (starts[starts.length - 1]?.[0] as { context: { requestId: string } }).context;
+    const clearsBeforeMalformed = clearCalls.length;
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: tok2,
+            preview: {
+              selectionRefId: 'ref_s2',
+              selector: '.card',
+              strategy: 'class',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'article',
+              textPreview: 'Role 2',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 55 }, frameId: 0, documentId: 'doc-55' },
+        ),
+      );
+    });
+    await flushPromises();
+    expect(clearCalls.length).toBeGreaterThan(clearsBeforeMalformed);
+    expect(clearCalls[clearCalls.length - 1]?.requestId).toBe(tok2.requestId);
   });
 });

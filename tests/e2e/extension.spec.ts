@@ -1017,3 +1017,205 @@ test('templates view updates, duplicates, deletes, and preserves dataset provena
     fs.rmSync(testExtDir, { recursive: true, force: true });
   }
 });
+
+test('background list scope detects job cards, renders Shadow DOM overlay, validates removals, and cleans up without mutating host DOM', async () => {
+  const jobListHtml = fs.readFileSync(path.resolve(process.cwd(), 'tests/fixtures/job-list.html'), 'utf8');
+  const server = await new Promise<{ url: string; close: () => Promise<void> }>((resolve) => {
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(jobListHtml);
+    });
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      resolve({
+        url: `http://127.0.0.1:${port}`,
+        close: () => new Promise((done) => srv.close(() => done())),
+      });
+    });
+  });
+
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-list-'));
+  const testExtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-list-ext-'));
+  fs.cpSync(EXTENSION_DIR, testExtDir, { recursive: true });
+  const testManifestPath = path.join(testExtDir, 'manifest.json');
+  const testManifest = JSON.parse(fs.readFileSync(testManifestPath, 'utf8')) as {
+    host_permissions?: string[];
+  };
+  testManifest.host_permissions = [`${server.url}/*`];
+  fs.writeFileSync(testManifestPath, JSON.stringify(testManifest));
+
+  const context = await chromium.launchPersistentContext(userDataDir, {
+    channel: 'chromium',
+    headless: true,
+    args: [`--disable-extensions-except=${testExtDir}`, `--load-extension=${testExtDir}`],
+  });
+
+  try {
+    let [sw] = context.serviceWorkers();
+    if (!sw) {
+      sw = await context.waitForEvent('serviceworker');
+    }
+    const extensionId = new URL(sw.url()).host;
+
+    const fixturePage = await context.newPage();
+    await fixturePage.goto(`${server.url}/jobs`);
+    await fixturePage.bringToFront();
+    const initialBodyHtml = await fixturePage.evaluate(() => document.body.innerHTML);
+
+    const panel = await context.newPage();
+    await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+    await expect(panel.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
+
+    const tabId = await sw.evaluate(async (targetUrl: string) => {
+      const tabs = await chrome.tabs.query({ url: targetUrl });
+      return tabs[0]?.id ?? -1;
+    }, `${server.url}/jobs`);
+    expect(tabId).toBeGreaterThan(-1);
+    await sw.evaluate(async (id: number) => {
+      await chrome.tabs.update(id, { active: true });
+    }, tabId);
+
+    const token = {
+      tabId,
+      frameId: 0,
+      pageUrl: `${server.url}/jobs`,
+      requestId: 'e2e-list-1',
+      sessionGen: 1,
+    };
+
+    // Start picker, click first job card, and capture selectionRefId.
+    const startRes = await panel.evaluate(async (ctx) => {
+      return chrome.runtime.sendMessage({ type: 'START_SELECTION', context: ctx });
+    }, token);
+    expect(startRes).toMatchObject({ ok: true, status: 'active' });
+
+    const pickedPromise = panel.evaluate(async () => {
+      return new Promise<{ selectionRefId?: string }>((resolve) => {
+        const listener = (msg: { type?: string; preview?: { selectionRefId?: string } }) => {
+          if (msg.type === 'ELEMENT_SELECTED' && msg.preview) {
+            chrome.runtime.onMessage.removeListener(listener);
+            resolve(msg.preview);
+          }
+        };
+        chrome.runtime.onMessage.addListener(listener);
+      });
+    });
+    // Click directly on the inner <p class="company"> child, then step up to <article class="job-card">
+    // via STEP_LIST_SCOPE so we verify real Chromium scope correction too.
+    await fixturePage.locator('.job-card .company').first().click();
+    const picked = await pickedPromise;
+    expect(picked.selectionRefId).toBeTruthy();
+
+    // Detect list scope via background IPC (content-list.js injected on demand).
+    const innerDetectRes = await panel.evaluate(
+      async ({ ctx, refId }) => {
+        return chrome.runtime.sendMessage({
+          type: 'DETECT_LIST_SCOPE',
+          selectionRefId: refId,
+          context: ctx,
+        });
+      },
+      { ctx: token, refId: picked.selectionRefId },
+    );
+    expect(innerDetectRes.ok, JSON.stringify(innerDetectRes)).toBe(true);
+    expect(innerDetectRes.snapshot.itemTag).toBe('p');
+    expect(innerDetectRes.snapshot.canStepUp).toBe(true);
+
+    const detectRes = await panel.evaluate(
+      async ({ ctx, scopeId }) => {
+        return chrome.runtime.sendMessage({
+          type: 'STEP_LIST_SCOPE',
+          direction: 'up',
+          scopeSessionId: scopeId,
+          context: ctx,
+        });
+      },
+      { ctx: token, scopeId: innerDetectRes.snapshot.scopeSessionId },
+    );
+    expect(detectRes.ok, JSON.stringify(detectRes)).toBe(true);
+    expect(detectRes.snapshot.itemTag).toBe('article');
+    expect(detectRes.snapshot.hiddenSkippedCount).toBe(2);
+    expect(detectRes.snapshot.includedCount).toBe(3);
+    expect(detectRes.snapshot.ambiguousCount).toBe(1);
+    await expect(fixturePage.locator('#dataharbor-list-overlay-host')).toHaveCount(1);
+
+    // Host DOM inside <body> must remain completely untouched (zero data-* markers).
+    expect(await fixturePage.evaluate(() => document.body.innerHTML)).toBe(initialBodyHtml);
+
+    // Remove the second job card from the DOM and verify REVALIDATE_LIST_SCOPE flags it stale.
+    const secondCardId = detectRes.snapshot.candidates.find((c: { textPreview: string }) =>
+      c.textPreview.includes('Backend Engineer'),
+    ).candidateId as string;
+    await fixturePage.evaluate(() => {
+      document.querySelectorAll('.job-card')[1]?.remove();
+    });
+    const staleCheck = await panel.evaluate(
+      async ({ ctx, scopeId, incl }) => {
+        return chrome.runtime.sendMessage({
+          type: 'REVALIDATE_LIST_SCOPE',
+          scopeSessionId: scopeId,
+          includedIds: incl,
+          confirmAndClearOverlay: true,
+          context: ctx,
+        });
+      },
+      {
+        ctx: token,
+        scopeId: detectRes.snapshot.scopeSessionId,
+        incl: detectRes.snapshot.candidates
+          .filter((c: { included: boolean }) => c.included)
+          .map((c: { candidateId: string }) => c.candidateId),
+      },
+    );
+    expect(staleCheck.ok).toBe(false);
+    expect(staleCheck.status).toBe('stale-candidates');
+    expect(staleCheck.invalidCandidateIds).toEqual([secondCardId]);
+    await expect(fixturePage.locator('#dataharbor-list-overlay-host')).toHaveCount(1);
+
+    // Confirm remaining valid cards -> overlay clears immediately.
+    const validIds = staleCheck.snapshot.candidates
+      .filter((c: { included: boolean; candidateId: string }) => c.included && c.candidateId !== secondCardId)
+      .map((c: { candidateId: string }) => c.candidateId);
+    const confirmRes = await panel.evaluate(
+      async ({ ctx, scopeId, incl }) => {
+        return chrome.runtime.sendMessage({
+          type: 'REVALIDATE_LIST_SCOPE',
+          scopeSessionId: scopeId,
+          includedIds: incl,
+          confirmAndClearOverlay: true,
+          context: ctx,
+        });
+      },
+      { ctx: token, scopeId: detectRes.snapshot.scopeSessionId, incl: validIds },
+    );
+    expect(confirmRes.ok).toBe(true);
+    expect(confirmRes.status).toBe('validated');
+    expect(confirmRes.snapshot.includedCount).toBe(2);
+    await expect(fixturePage.locator('#dataharbor-list-overlay-host')).toHaveCount(0);
+
+    // Clean up confirmed transient session via CLEAR_LIST_OVERLAY and verify content registry is cleared.
+    const clearRes = await panel.evaluate(async (ctx) => {
+      return chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: ctx });
+    }, token);
+    expect(clearRes).toMatchObject({ ok: true, status: 'cleared' });
+    const revalAfterClear = await panel.evaluate(
+      async ({ ctx, scopeId, incl }) => {
+        return chrome.runtime.sendMessage({
+          type: 'REVALIDATE_LIST_SCOPE',
+          scopeSessionId: scopeId,
+          includedIds: incl,
+          confirmAndClearOverlay: false,
+          context: ctx,
+        });
+      },
+      { ctx: token, scopeId: detectRes.snapshot.scopeSessionId, incl: validIds },
+    );
+    expect(revalAfterClear).toMatchObject({ ok: false, status: 'stale-context' });
+  } finally {
+    await context.close().catch(() => undefined);
+    await server.close();
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+    fs.rmSync(testExtDir, { recursive: true, force: true });
+  }
+});

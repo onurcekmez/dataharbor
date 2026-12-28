@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Synthetic Job Board</title>
+    <style>
+      .hidden-job { display: none; }
+      .cv-hidden { content-visibility: hidden; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <section class="job-list" id="jobs">
+        <article class="job-card">
+          <h3>Frontend Engineer</h3>
+          <p class="company">Northwind Labs</p>
+          <span class="location">Remote</span>
+        </article>
+        <article class="job-card">
+          <h3>Backend Engineer</h3>
+          <p class="company">Harbor Systems</p>
+          <span class="location">Berlin</span>
+        </article>
+        <article class="job-card hidden-job">
+          <h3>Hidden Role</h3>
+          <p class="company">Invisible Corp</p>
+        </article>
+        <article class="job-card cv-hidden">
+          <h3>Content Visibility Hidden Role</h3>
+          <p class="company">Hidden CV Corp</p>
+        </article>
+        <article class="job-card promo-banner">
+          <div class="ad-box"><a href="https://ads.example/promo">Sponsored Promo</a></div>
+        </article>
+        <article class="job-card">
+          <h3>Data Analyst</h3>
+          <p class="company">Metric Co</p>
+          <span class="location">Istanbul</span>
+        </article>
+        <div class="list-divider">Other jobs below</div>
+      </section>
+    </main>
+  </body>
+</html>

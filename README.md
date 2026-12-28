@@ -2,7 +2,7 @@
 
 A free, open-source (MIT), local-first, visual no-code browser extension for extracting structured web data from user-authorized pages.
 
-> **Status:** Early development. Readable page text capture, selected text capture, editable preview, visual element picking with CSS selector generation/validation, structured field extraction with typed previews, reusable field extraction templates (create, discover, run, edit, duplicate, delete, visual selector repair), local dataset persistence for text and structured records, JSON/Markdown exports, and persistent light/dark themes are implemented. Repeating list extraction, template JSON import/export, and advanced exports (CSV, XLSX, AI-ready Markdown) are not yet implemented. See [docs/PROJECT_STATE.md](docs/PROJECT_STATE.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status:** Early development. Readable page text capture, selected text capture, editable preview, visual element picking with CSS selector generation/validation, structured field extraction with typed previews, reusable field extraction templates (create, discover, run, edit, duplicate, delete, visual selector repair), repeated item detection with list scope confirmation, local dataset persistence for text and structured records, JSON/Markdown exports, and persistent light/dark themes are implemented. Relative list field extraction, list batch persistence/templates, template JSON import/export, and advanced exports (CSV, XLSX, AI-ready Markdown) are not yet implemented. See [docs/PROJECT_STATE.md](docs/PROJECT_STATE.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Current capabilities
 
@@ -22,6 +22,7 @@ A free, open-source (MIT), local-first, visual no-code browser extension for ext
 - **Structured field extraction and typed previews (`Extract` → `Fields`):** multi-field editor supporting immutable field IDs, unique normalized names, reordering, removal, and extraction types (`visible-text`, `link-url`, `image-url`) with data types (`text`, `number` with strict EN/TR parsing and precision checks, explicit `http://`/`https://` `url`); enforces live element identity, per-field/total size limits including raw values, and distinct status badges (`Extracted`, `Missing (null)`, `Ambiguous`, `Invalid number`, `Invalid URL`, `Excluded`, `Limit exceeded`, `Fragile selector`)
 - **Reusable field templates:** save validated, non-suspicious field rule sets scoped to an exact HTTP/HTTPS origin and optional segment-boundary path prefix (`templates` store in IndexedDB `v3`); matching templates appear as suggestions only (no automatic extraction or extra host permissions), preserve manual drafts, run through a separate background-resolved extraction path with strict manual-vs-template trust separation, and record optional `template` provenance on compatible datasets and exports
 - **Template management and visual selector repair (`Templates` tab):** list, edit, duplicate, and delete saved templates independently of active-tab permissions with optimistic revision checks (`expectedRevision`), immutable origins, explicit path-prefix scope confirmation, unsaved-change discard guards across cancel/tab switch/revision conflict, inline delete confirmation that preserves historical dataset records and provenance, draft-only visual selector repair on compatible authorized pages, and outdated/deleted preview save blocking (while keeping immutable pending-save retries enabled)
+- **Repeated item detection and list scope confirmation (`Extract` → `List`):** pick a sample item to deterministically detect structurally similar visible siblings (bounded to 100 candidates / 500 scanned siblings with explicit partial-scope confirmation when truncated), separate candidate/included/ambiguous/hidden/confirmed counts, keep ambiguous siblings (including single-`colspan` header/section rows inside `tbody`) excluded by default, correct scope via exact ancestor-trail `Parent level ↑` / `Child level ↓`, highlight candidates in a single isolated Shadow DOM overlay without mutating host DOM, revalidate `removed`/`hidden`/`moved` candidates before confirmation, and clean up confirmed transient sessions on clear, reselection, mode/tab switch, navigation, or bounded lease expiration
 - Persistent **Light** and **Dark** themes using semantic design tokens (follows OS preference on first use)
 - Runtime **English** (default) and **Turkish** UI localization (`i18next` / `react-i18next`)
 - Automated checks via ESLint, TypeScript, Vitest (`jsdom` + `fake-indexeddb`), Playwright (isolated Chromium), and GitHub Actions CI
@@ -29,7 +30,7 @@ A free, open-source (MIT), local-first, visual no-code browser extension for ext
 ## Planned scope (not yet implemented)
 
 - Template JSON import/export and advanced manual CSS editing
-- Repeating list extraction
+- List relative field extraction, row preview, batch saving, and reusable list templates
 - Dataset editing, deduplication, safe CSV, and AI-ready Markdown exports
 - Selected open tabs, run history, full-page dashboard, and XLSX evaluation
 

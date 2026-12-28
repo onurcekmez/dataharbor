@@ -20,6 +20,7 @@ import {
   SaveTemplateInputSchema,
   UpdateTemplateInputSchema,
 } from './templates';
+import { ListOverlayMessagesSchema, MAX_LIST_CANDIDATES } from './list';
 import { MAX_SELECTOR_LENGTH } from '../extraction/selectorEngine';
 
 export { CaptureModeSchema, CaptureStrategySchema, sanitizePageUrl };
@@ -175,6 +176,53 @@ export const CheckSelectionLeaseRequestSchema = z.object({
   context: PageContextTokenSchema,
 });
 
+export const DetectListScopeRequestSchema = z.object({
+  type: z.literal('DETECT_LIST_SCOPE'),
+  selectionRefId: z.string().min(1).max(128),
+  context: PageContextTokenSchema,
+  messages: ListOverlayMessagesSchema.optional(),
+});
+
+export const StepListScopeRequestSchema = z.object({
+  type: z.literal('STEP_LIST_SCOPE'),
+  direction: z.enum(['up', 'down']),
+  scopeSessionId: z.string().min(1).max(128),
+  context: PageContextTokenSchema,
+  messages: ListOverlayMessagesSchema.optional(),
+});
+
+export const UpdateListOverlayRequestSchema = z.object({
+  type: z.literal('UPDATE_LIST_OVERLAY'),
+  scopeSessionId: z.string().min(1).max(128),
+  excludedIds: z.array(z.string().min(1).max(128)).max(MAX_LIST_CANDIDATES),
+  includedAmbiguousIds: z.array(z.string().min(1).max(128)).max(MAX_LIST_CANDIDATES),
+  context: PageContextTokenSchema,
+});
+
+export const RevalidateListScopeRequestSchema = z.object({
+  type: z.literal('REVALIDATE_LIST_SCOPE'),
+  scopeSessionId: z.string().min(1).max(128),
+  includedIds: z.array(z.string().min(1).max(128)).max(MAX_LIST_CANDIDATES),
+  confirmAndClearOverlay: z.boolean().optional(),
+  context: PageContextTokenSchema,
+});
+
+export const ClearListOverlayRequestSchema = z.object({
+  type: z.literal('CLEAR_LIST_OVERLAY'),
+  context: PageContextTokenSchema,
+});
+
+export const CheckListLeaseRequestSchema = z.object({
+  type: z.literal('CHECK_LIST_LEASE'),
+  context: PageContextTokenSchema,
+});
+
+export const ListOverlayCancelledEventSchema = z.object({
+  type: z.literal('LIST_OVERLAY_CANCELLED'),
+  context: PageContextTokenSchema,
+  reason: z.enum(['escape', 'cancel', 'navigation', 'panel-closed', 'lease-expired']).optional(),
+});
+
 export const RuntimeRequestSchema = z.discriminatedUnion('type', [
   GetContextRequestSchema,
   CaptureTextRequestSchema,
@@ -196,6 +244,13 @@ export const RuntimeRequestSchema = z.discriminatedUnion('type', [
   CheckSelectionLeaseRequestSchema,
   ElementSelectedEventSchema,
   SelectionCancelledEventSchema,
+  DetectListScopeRequestSchema,
+  StepListScopeRequestSchema,
+  UpdateListOverlayRequestSchema,
+  RevalidateListScopeRequestSchema,
+  ClearListOverlayRequestSchema,
+  CheckListLeaseRequestSchema,
+  ListOverlayCancelledEventSchema,
   StartProbeRequestSchema,
   CancelProbeRequestSchema,
   ProbeCancelledEventSchema,

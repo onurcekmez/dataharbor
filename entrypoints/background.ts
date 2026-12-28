@@ -20,6 +20,11 @@ import {
   SaveTextRecordResponseSchema,
 } from '../src/core/contracts/storage';
 import {
+  ListScopeResponseSchema,
+  type ListOverlayMessages,
+  type ListScopeResponse,
+} from '../src/core/contracts/list';
+import {
   SelectionActionResponseSchema,
   SelectorValidationResponseSchema,
   type PickerMessages,
@@ -54,17 +59,18 @@ import { OVERLAY_HOST_ID } from '../src/browser/probeOverlay';
 const SIDEPANEL_PORT_NAME = 'dataharbor-sidepanel';
 const ACTION_INVOKED_EVENT = 'ACTION_INVOKED_ON_TAB';
 const ACTIVE_SELECTION_SESSION_KEY = 'dataharbor.activeSelectionSession';
+const ACTIVE_LIST_SCOPE_SESSION_KEY = 'dataharbor.activeListScopeSession';
 
 interface ActiveSelectionSession {
   token: PageContextToken;
   panelDocumentId: string | null;
 }
 
-async function loadActiveSelectionSession(): Promise<ActiveSelectionSession | null> {
+async function loadSessionByKey(key: string): Promise<ActiveSelectionSession | null> {
   try {
     if (chrome.storage?.session) {
-      const data = await chrome.storage.session.get(ACTIVE_SELECTION_SESSION_KEY);
-      const raw = data[ACTIVE_SELECTION_SESSION_KEY] as ActiveSelectionSession | undefined;
+      const data = await chrome.storage.session.get(key);
+      const raw = data[key] as ActiveSelectionSession | undefined;
       if (raw && raw.token) {
         return raw;
       }
@@ -75,19 +81,26 @@ async function loadActiveSelectionSession(): Promise<ActiveSelectionSession | nu
   return null;
 }
 
-async function saveActiveSelectionSession(session: ActiveSelectionSession | null): Promise<void> {
+async function saveSessionByKey(key: string, session: ActiveSelectionSession | null): Promise<void> {
   try {
     if (chrome.storage?.session) {
       if (session) {
-        await chrome.storage.session.set({ [ACTIVE_SELECTION_SESSION_KEY]: session });
+        await chrome.storage.session.set({ [key]: session });
       } else {
-        await chrome.storage.session.remove(ACTIVE_SELECTION_SESSION_KEY);
+        await chrome.storage.session.remove(key);
       }
     }
   } catch {
     // Ignore storage.session unavailability.
   }
 }
+
+const loadActiveSelectionSession = () => loadSessionByKey(ACTIVE_SELECTION_SESSION_KEY);
+const saveActiveSelectionSession = (session: ActiveSelectionSession | null) =>
+  saveSessionByKey(ACTIVE_SELECTION_SESSION_KEY, session);
+const loadActiveListScopeSession = () => loadSessionByKey(ACTIVE_LIST_SCOPE_SESSION_KEY);
+const saveActiveListScopeSession = (session: ActiveSelectionSession | null) =>
+  saveSessionByKey(ACTIVE_LIST_SCOPE_SESSION_KEY, session);
 
 function isRestrictedTabUrl(rawUrl: string | undefined): boolean {
   if (!rawUrl) {
@@ -1251,18 +1264,279 @@ async function validateSelectorOnTab(
   }
 }
 
+async function runListScopeActionOnTab(
+  action:
+    | { kind: 'detect'; selectionRefId: string; messages: ListOverlayMessages | null }
+    | { kind: 'step'; direction: 'up' | 'down'; scopeSessionId: string; messages: ListOverlayMessages | null }
+    | { kind: 'update'; scopeSessionId: string; excludedIds: string[]; includedAmbiguousIds: string[] }
+    | { kind: 'revalidate'; scopeSessionId: string; includedIds: string[]; confirmAndClearOverlay: boolean }
+    | { kind: 'clear' },
+  context: PageContextToken,
+): Promise<ListScopeResponse> {
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(context.tabId);
+  } catch {
+    return ListScopeResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      message: 'tab-changed',
+    });
+  }
+
+  if (action.kind !== 'clear' && !tab.active) {
+    return ListScopeResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      message: 'tab-not-active',
+    });
+  }
+
+  const check = classifyTabUrl(tab.url);
+  if (!check.supported) {
+    return ListScopeResponseSchema.parse({
+      ok: false,
+      status: check.reason === 'permission-missing' ? 'permission-denied' : 'unsupported-page',
+      message: check.reason,
+    });
+  }
+
+  const currentPageUrl = tab.url ?? '';
+  if (action.kind !== 'clear') {
+    const urlCheck = checkContextMatch(context, {
+      tabId: tab.id ?? -1,
+      frameId: context.frameId,
+      documentId: context.documentId,
+      pageUrl: currentPageUrl,
+    });
+    if (!urlCheck.matches) {
+      return ListScopeResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        message: urlCheck.reason,
+      });
+    }
+  }
+
+  try {
+    const target = buildInjectionTarget(context);
+
+    if (action.kind === 'detect') {
+      const injected = await chrome.scripting.executeScript({
+        target,
+        files: ['content-list.js'],
+      });
+      const firstInjection = injected[0] as
+        | (chrome.scripting.InjectionResult<unknown> & { documentId?: string })
+        | undefined;
+      const docCheck = checkContextMatch(context, {
+        tabId: tab.id ?? -1,
+        frameId: firstInjection?.frameId ?? context.frameId,
+        documentId: firstInjection?.documentId,
+        pageUrl: currentPageUrl,
+      });
+      if (!docCheck.matches) {
+        return ListScopeResponseSchema.parse({
+          ok: false,
+          status: 'stale-context',
+          message: docCheck.reason,
+        });
+      }
+    }
+
+    const serializableAction =
+      action.kind === 'detect'
+        ? {
+            kind: 'detect' as const,
+            selectionRefId: action.selectionRefId,
+            messages: action.messages,
+            direction: null,
+            scopeSessionId: null,
+            excludedIds: null,
+            includedAmbiguousIds: null,
+            includedIds: null,
+            confirmAndClearOverlay: false,
+          }
+        : action.kind === 'step'
+          ? {
+              kind: 'step' as const,
+              selectionRefId: null,
+              messages: action.messages,
+              direction: action.direction,
+              scopeSessionId: action.scopeSessionId,
+              excludedIds: null,
+              includedAmbiguousIds: null,
+              includedIds: null,
+              confirmAndClearOverlay: false,
+            }
+          : action.kind === 'update'
+            ? {
+                kind: 'update' as const,
+                selectionRefId: null,
+                messages: null,
+                direction: null,
+                scopeSessionId: action.scopeSessionId,
+                excludedIds: action.excludedIds,
+                includedAmbiguousIds: action.includedAmbiguousIds,
+                includedIds: null,
+                confirmAndClearOverlay: false,
+              }
+            : action.kind === 'revalidate'
+              ? {
+                  kind: 'revalidate' as const,
+                  selectionRefId: null,
+                  messages: null,
+                  direction: null,
+                  scopeSessionId: action.scopeSessionId,
+                  excludedIds: null,
+                  includedAmbiguousIds: null,
+                  includedIds: action.includedIds,
+                  confirmAndClearOverlay: action.confirmAndClearOverlay,
+                }
+              : {
+                  kind: 'clear' as const,
+                  selectionRefId: null,
+                  messages: null,
+                  direction: null,
+                  scopeSessionId: null,
+                  excludedIds: null,
+                  includedAmbiguousIds: null,
+                  includedIds: null,
+                  confirmAndClearOverlay: false,
+                };
+
+    const [dispatch] = await chrome.scripting.executeScript({
+      target,
+      func: (
+        op: typeof serializableAction,
+        ctx: ReturnType<typeof toSerializableContext>,
+      ) => {
+        const normalizedCtx: PageContextToken = {
+          tabId: ctx.tabId,
+          frameId: ctx.frameId,
+          documentId: ctx.documentId ?? undefined,
+          pageUrl: ctx.pageUrl,
+          requestId: ctx.requestId,
+          sessionGen: ctx.sessionGen,
+        };
+        const listApi = (globalThis as Record<string, unknown>).__DATAHARBOR_LIST__ as
+          | {
+              detect: (el: Element, t: PageContextToken, msgs?: ListOverlayMessages) => Record<string, unknown>;
+              step: (dir: 'up' | 'down', id: string, t: PageContextToken, msgs?: ListOverlayMessages) => Record<string, unknown>;
+              updateIncluded: (id: string, excl: string[], inclAmb: string[]) => Record<string, unknown>;
+              revalidate: (id: string, incl: string[], confirmClear: boolean) => Record<string, unknown>;
+              clear: (expected?: { requestId?: string; sessionGen?: number; documentId?: string }) => {
+                ok: boolean;
+                removed: boolean;
+                reason?: string;
+              };
+            }
+          | undefined;
+
+        if (!listApi) {
+          if (op.kind === 'clear') {
+            return { ok: true, status: 'cleared' };
+          }
+          return { ok: false, status: 'error', message: 'list-overlay-not-ready' };
+        }
+
+        if (op.kind === 'clear') {
+          const cleared = listApi.clear({
+            requestId: normalizedCtx.requestId,
+            sessionGen: normalizedCtx.sessionGen,
+            documentId: normalizedCtx.documentId,
+          });
+          if (!cleared.ok) {
+            return { ok: false, status: 'stale-context', message: cleared.reason ?? 'token-mismatch' };
+          }
+          return { ok: true, status: 'cleared' };
+        }
+
+        if (window.location.href !== normalizedCtx.pageUrl) {
+          return { ok: false, status: 'stale-context', message: 'url-changed' };
+        }
+
+        if (op.kind === 'detect') {
+          const pickerApi = (globalThis as Record<string, unknown>).__DATAHARBOR_PICKER__ as
+            | { resolveRef: (id: string) => Element | null; releaseRef: (id: string) => void }
+            | undefined;
+          const el = pickerApi && op.selectionRefId ? pickerApi.resolveRef(op.selectionRefId) : null;
+          if (!el) {
+            return { ok: false, status: 'target-removed', message: 'sample-ref-missing' };
+          }
+          const result = listApi.detect(el, normalizedCtx, op.messages ?? undefined);
+          // Immediately release the picker ref so the 32-item Fields registry is never polluted.
+          pickerApi?.releaseRef(op.selectionRefId!);
+          return result;
+        }
+
+        if (op.kind === 'step') {
+          return listApi.step(op.direction!, op.scopeSessionId!, normalizedCtx, op.messages ?? undefined);
+        }
+
+        if (op.kind === 'update') {
+          return listApi.updateIncluded(
+            op.scopeSessionId!,
+            op.excludedIds ?? [],
+            op.includedAmbiguousIds ?? [],
+          );
+        }
+
+        return listApi.revalidate(
+          op.scopeSessionId!,
+          op.includedIds ?? [],
+          op.confirmAndClearOverlay,
+        );
+      },
+      args: [serializableAction, toSerializableContext(context)],
+    });
+
+    const rawResult = dispatch?.result;
+    if (!rawResult || typeof rawResult !== 'object') {
+      return ListScopeResponseSchema.parse({
+        ok: false,
+        status: 'error',
+        message: 'empty-list-result',
+      });
+    }
+
+    return ListScopeResponseSchema.parse(rawResult);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const isPermission =
+      msg.includes('Cannot access contents') ||
+      msg.includes('Extensions manifest must request permission') ||
+      msg.includes('Missing host permission');
+    return ListScopeResponseSchema.parse({
+      ok: false,
+      status: isPermission ? 'permission-denied' : 'error',
+      message: msg,
+    });
+  }
+}
+
 export default defineBackground(() => {
-  // Best-effort transient trackers; activeSelectionSession is mirrored to chrome.storage.session
-  // (including the owning side panel documentId) so lease/disconnect cleanup survives SW restarts.
+  // Best-effort transient trackers; activeSelectionSession and activeListScopeSession are
+  // mirrored to chrome.storage.session so lease/disconnect cleanup survives SW restarts.
   let activeProbeToken: PageContextToken | null = null;
   let activeSelectionSession: ActiveSelectionSession | null = null;
+  let activeListScopeSession: ActiveSelectionSession | null = null;
   let selectionSequence = 0;
+  let listScopeSequence = 0;
 
   const clearSelectionIfMatching = async (requestId: string): Promise<void> => {
     const current = activeSelectionSession ?? (await loadActiveSelectionSession());
     if (current && current.token.requestId === requestId) {
       activeSelectionSession = null;
       await saveActiveSelectionSession(null);
+    }
+  };
+
+  const clearListScopeIfMatching = async (requestId: string): Promise<void> => {
+    const current = activeListScopeSession ?? (await loadActiveListScopeSession());
+    if (current && current.token.requestId === requestId) {
+      activeListScopeSession = null;
+      await saveActiveListScopeSession(null);
     }
   };
 
@@ -1311,6 +1585,13 @@ export default defineBackground(() => {
           // Tab or document may already be gone.
         });
       }
+      const orphanedList = activeListScopeSession ?? (await loadActiveListScopeSession());
+      if (orphanedList) {
+        await clearListScopeIfMatching(orphanedList.token.requestId);
+        await runListScopeActionOnTab({ kind: 'clear' }, orphanedList.token).catch(() => {
+          // Tab or document may already be gone.
+        });
+      }
     })();
 
     port.onDisconnect.addListener(() => {
@@ -1322,13 +1603,23 @@ export default defineBackground(() => {
         });
       }
       selectionSequence += 1;
+      listScopeSequence += 1;
       const inMemorySession = activeSelectionSession;
       activeSelectionSession = null;
+      const inMemoryListSession = activeListScopeSession;
+      activeListScopeSession = null;
       void (async () => {
         const session = inMemorySession ?? (await loadActiveSelectionSession());
         if (session) {
           await clearSelectionIfMatching(session.token.requestId);
           await runPickerOnTab('unmount', session.token).catch(() => {
+            // Tab or document may already be gone.
+          });
+        }
+        const listSession = inMemoryListSession ?? (await loadActiveListScopeSession());
+        if (listSession) {
+          await clearListScopeIfMatching(listSession.token.requestId);
+          await runListScopeActionOnTab({ kind: 'clear' }, listSession.token).catch(() => {
             // Tab or document may already be gone.
           });
         }
@@ -1355,7 +1646,8 @@ export default defineBackground(() => {
       return false;
     }
 
-    if (request.type === 'CHECK_SELECTION_LEASE') {
+    if (request.type === 'CHECK_SELECTION_LEASE' || request.type === 'CHECK_LIST_LEASE') {
+      const isListLease = request.type === 'CHECK_LIST_LEASE';
       const isMatchingContentSender =
         sender.id === chrome.runtime.id && sender.tab?.id === request.context.tabId;
       if (!isMatchingContentSender) {
@@ -1364,7 +1656,10 @@ export default defineBackground(() => {
       }
 
       void (async () => {
-        const storedSession = activeSelectionSession ?? (await loadActiveSelectionSession());
+        const storedSession = isListLease
+          ? (activeListScopeSession ?? (await loadActiveListScopeSession()))
+          : (activeSelectionSession ?? (await loadActiveSelectionSession()));
+        const clearMatching = isListLease ? clearListScopeIfMatching : clearSelectionIfMatching;
         if (!storedSession) {
           sendResponse({ active: false, reason: 'panel-closed' });
           return;
@@ -1391,12 +1686,12 @@ export default defineBackground(() => {
               : { contextTypes: ['SIDE_PANEL'] };
             const sidePanels = await chrome.runtime.getContexts(filter);
             if (sidePanels.length === 0) {
-              await clearSelectionIfMatching(storedSession.token.requestId);
+              await clearMatching(storedSession.token.requestId);
               sendResponse({ active: false, reason: 'panel-closed' });
               return;
             }
           } catch {
-            await clearSelectionIfMatching(storedSession.token.requestId);
+            await clearMatching(storedSession.token.requestId);
             sendResponse({ active: false, reason: 'panel-closed' });
             return;
           }
@@ -1405,6 +1700,28 @@ export default defineBackground(() => {
         sendResponse({ active: true });
       })();
       return true;
+    }
+
+    if (request.type === 'LIST_OVERLAY_CANCELLED') {
+      void (async () => {
+        const storedSession = activeListScopeSession ?? (await loadActiveListScopeSession());
+        const isMatchingSender =
+          sender.id === chrome.runtime.id &&
+          sender.tab?.id === request.context.tabId &&
+          storedSession !== null &&
+          checkContextMatch(storedSession.token, {
+            tabId: sender.tab.id,
+            frameId: sender.frameId ?? 0,
+            documentId: (sender as { documentId?: string }).documentId,
+            pageUrl: request.context.pageUrl,
+            requestId: request.context.requestId,
+            sessionGen: request.context.sessionGen,
+          }).matches;
+        if (isMatchingSender) {
+          await clearListScopeIfMatching(storedSession.token.requestId);
+        }
+      })();
+      return false;
     }
 
     if (request.type === 'ELEMENT_SELECTED' || request.type === 'SELECTION_CANCELLED') {
@@ -1732,6 +2049,138 @@ export default defineBackground(() => {
       releaseSelectionRefOnTab(request.selectionRefId, request.context)
         .then(sendResponse)
         .catch(() => sendResponse({ ok: false }));
+      return true;
+    }
+
+    if (request.type === 'DETECT_LIST_SCOPE') {
+      const seq = listScopeSequence + 1;
+      listScopeSequence = seq;
+      const panelDocumentId = (sender as { documentId?: string }).documentId ?? null;
+      const runDetect = async (): Promise<ListScopeResponse> => {
+        const previous = activeListScopeSession ?? (await loadActiveListScopeSession());
+        if (previous) {
+          await runListScopeActionOnTab({ kind: 'clear' }, previous.token).catch(() => undefined);
+          await clearListScopeIfMatching(previous.token.requestId);
+        }
+        if (seq !== listScopeSequence) {
+          return ListScopeResponseSchema.parse({ ok: false, status: 'stale-context', message: 'superseded' });
+        }
+        const res = await runListScopeActionOnTab(
+          { kind: 'detect', selectionRefId: request.selectionRefId, messages: request.messages ?? null },
+          request.context,
+        );
+        if (res.ok && res.status === 'detected') {
+          if (seq !== listScopeSequence) {
+            await runListScopeActionOnTab({ kind: 'clear' }, request.context).catch(() => undefined);
+            return ListScopeResponseSchema.parse({ ok: false, status: 'stale-context', message: 'superseded' });
+          }
+          const session: ActiveSelectionSession = { token: request.context, panelDocumentId };
+          activeListScopeSession = session;
+          await saveActiveListScopeSession(session);
+        }
+        return res;
+      };
+      runDetect()
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            ListScopeResponseSchema.parse({
+              ok: false,
+              status: 'error',
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'STEP_LIST_SCOPE') {
+      runListScopeActionOnTab(
+        {
+          kind: 'step',
+          direction: request.direction,
+          scopeSessionId: request.scopeSessionId,
+          messages: request.messages ?? null,
+        },
+        request.context,
+      )
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            ListScopeResponseSchema.parse({
+              ok: false,
+              status: 'error',
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'UPDATE_LIST_OVERLAY') {
+      runListScopeActionOnTab(
+        {
+          kind: 'update',
+          scopeSessionId: request.scopeSessionId,
+          excludedIds: request.excludedIds,
+          includedAmbiguousIds: request.includedAmbiguousIds,
+        },
+        request.context,
+      )
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            ListScopeResponseSchema.parse({
+              ok: false,
+              status: 'error',
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'REVALIDATE_LIST_SCOPE') {
+      runListScopeActionOnTab(
+        {
+          kind: 'revalidate',
+          scopeSessionId: request.scopeSessionId,
+          includedIds: request.includedIds,
+          confirmAndClearOverlay: Boolean(request.confirmAndClearOverlay),
+        },
+        request.context,
+      )
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            ListScopeResponseSchema.parse({
+              ok: false,
+              status: 'error',
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'CLEAR_LIST_OVERLAY') {
+      listScopeSequence += 1;
+      runListScopeActionOnTab({ kind: 'clear' }, request.context)
+        .then(async (res) => {
+          if (res.ok) {
+            await clearListScopeIfMatching(request.context.requestId);
+          }
+          sendResponse(res);
+        })
+        .catch((error) =>
+          sendResponse(
+            ListScopeResponseSchema.parse({
+              ok: false,
+              status: 'error',
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
       return true;
     }
 
