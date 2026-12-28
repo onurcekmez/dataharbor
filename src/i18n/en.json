@@ -338,6 +338,45 @@
     "errorNoParent": "No suitable parent container found for this element.",
     "errorNoChildHistory": "No previous child level to return to. Reselect a sample item instead.",
     "errorTargetMissing": "The target element was removed or is no longer visible. Reselect a sample item.",
-    "errorDetectGeneric": "Could not detect repeated items for this selection."
+    "errorDetectGeneric": "Could not detect repeated items for this selection.",
+    "fieldsHeading": "List fields",
+    "fieldsDescription": "Pick elements inside the confirmed sample card (or the card root itself) to define columns.",
+    "fieldsKeptAfterScopeEnd": "Your field definitions were preserved, but DOM references and row preview are invalidated until a new list scope is confirmed.",
+    "selectFieldsInSampleHint": "Pick an element inside the sample card for every field before extracting rows.",
+    "emptyFields": "No list fields defined yet. Add a field to start picking inside the sample card.",
+    "extractRowsButton": "Extract preview",
+    "selfBadge": "Card root",
+    "selfSelectorLabel": "Self (card root element)",
+    "pickingFieldHint": "Click an element inside the sample card (or the card itself) for \"{{name}}\" (Esc to cancel).",
+    "errorOutsideSampleCard": "Pick an element inside the sample card (not another card or outer page region).",
+    "errorNotConfirmed": "Confirm a valid list scope before selecting fields or extracting rows.",
+    "errorUnsafeSelector": "Could not create a safe relative selector without per-card IDs.",
+    "errorExtractRows": "Could not extract list rows.",
+    "errorExtractMismatch": "List extraction response did not match the requested scope, fields, or rows.",
+    "warningPositionalMismatch": "Card structure changed for this positional selector — returned null to prevent column drift.",
+    "issueUnconfirmed": "Unconfirmed",
+    "rowPreviewHeading": "Row preview",
+    "rowPreviewOutdated": "List fields or scope changed — extract preview again to refresh.",
+    "rowPreviewLimitWarning": "Total list character limit (100,000) reached. Some cells were marked limit-exceeded and were not silently truncated.",
+    "confirmedCountLabel": "Confirmed",
+    "extractedRowsLabel": "Extracted rows",
+    "missingErrorLabel": "Missing / Errors",
+    "cellStatus": {
+      "ok": "Extracted",
+      "missing": "Missing",
+      "ambiguous": "Ambiguous",
+      "invalid-number": "Invalid number",
+      "invalid-url": "Invalid URL",
+      "invalid-selector": "Invalid selector",
+      "excluded-target": "Excluded",
+      "limit-exceeded": "Limit exceeded"
+    },
+    "rowStatus": {
+      "removed": "Removed",
+      "hidden": "Hidden",
+      "moved": "Moved",
+      "unconfirmed": "Unconfirmed",
+      "limit-exceeded": "Limit"
+    }
   }
 }

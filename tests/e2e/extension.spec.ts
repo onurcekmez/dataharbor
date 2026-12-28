@@ -1194,6 +1194,110 @@ test('background list scope detects job cards, renders Shadow DOM overlay, valid
     expect(confirmRes.snapshot.includedCount).toBe(2);
     await expect(fixturePage.locator('#dataharbor-list-overlay-host')).toHaveCount(0);
 
+    // Slice 4B: Pick a relative field inside sample card #1 (and verify outside card fails),
+    // then extract rows across confirmed candidates with zero drift.
+    const pickOutRes = await panel.evaluate(async (ctx) => {
+      return chrome.runtime.sendMessage({
+        type: 'START_SELECTION',
+        context: { ...ctx, requestId: 'e2e-lf-out' },
+      });
+    }, token);
+    expect(pickOutRes).toMatchObject({ ok: true, status: 'active' });
+    const outPickedPromise = panel.evaluate(async () => {
+      return new Promise<{ selectionRefId?: string }>((resolve) => {
+        const listener = (msg: { type?: string; preview?: { selectionRefId?: string } }) => {
+          if (msg.type === 'ELEMENT_SELECTED' && msg.preview) {
+            chrome.runtime.onMessage.removeListener(listener);
+            resolve(msg.preview);
+          }
+        };
+        chrome.runtime.onMessage.addListener(listener);
+      });
+    });
+    await fixturePage.locator('.list-divider').click();
+    const outPicked = await outPickedPromise;
+    const outResolve = await panel.evaluate(
+      async ({ ctx, scopeId, refId }) => {
+        return chrome.runtime.sendMessage({
+          type: 'RESOLVE_LIST_FIELD',
+          selectionRefId: refId,
+          scopeSessionId: scopeId,
+          context: ctx,
+        });
+      },
+      { ctx: token, scopeId: detectRes.snapshot.scopeSessionId, refId: outPicked.selectionRefId },
+    );
+    expect(outResolve).toMatchObject({ ok: false, status: 'outside-sample-card' });
+
+    await panel.evaluate(async (ctx) => {
+      await chrome.runtime.sendMessage({
+        type: 'START_SELECTION',
+        context: { ...ctx, requestId: 'e2e-lf-in' },
+      });
+    }, token);
+    const inPickedPromise = panel.evaluate(async () => {
+      return new Promise<{ selectionRefId?: string }>((resolve) => {
+        const listener = (msg: { type?: string; preview?: { selectionRefId?: string } }) => {
+          if (msg.type === 'ELEMENT_SELECTED' && msg.preview) {
+            chrome.runtime.onMessage.removeListener(listener);
+            resolve(msg.preview);
+          }
+        };
+        chrome.runtime.onMessage.addListener(listener);
+      });
+    });
+    await fixturePage.locator('.job-card h3').first().click();
+    const inPicked = await inPickedPromise;
+    const inResolve = await panel.evaluate(
+      async ({ ctx, scopeId, refId }) => {
+        return chrome.runtime.sendMessage({
+          type: 'RESOLVE_LIST_FIELD',
+          selectionRefId: refId,
+          scopeSessionId: scopeId,
+          context: ctx,
+        });
+      },
+      { ctx: token, scopeId: detectRes.snapshot.scopeSessionId, refId: inPicked.selectionRefId },
+    );
+    expect(inResolve).toMatchObject({ ok: true, status: 'selected', selector: 'h3' });
+    expect(inResolve.positionalChecks?.length).toBeGreaterThanOrEqual(1);
+
+    const rowsRes = await panel.evaluate(
+      async ({ ctx, scopeId, ids, sel, strat, checks }) => {
+        return chrome.runtime.sendMessage({
+          type: 'EXTRACT_LIST_ROWS',
+          scopeSessionId: scopeId,
+          confirmedCandidateIds: ids,
+          fields: [
+            {
+              id: 'lf_title',
+              name: 'Title',
+              selector: sel,
+              strategy: strat,
+              extractionType: 'visible-text',
+              dataType: 'text',
+              positionalChecks: checks,
+            },
+          ],
+          context: ctx,
+        });
+      },
+      {
+        ctx: token,
+        scopeId: detectRes.snapshot.scopeSessionId,
+        ids: validIds,
+        sel: inResolve.selector,
+        strat: inResolve.strategy,
+        checks: inResolve.positionalChecks,
+      },
+    );
+    expect(rowsRes.ok, JSON.stringify(rowsRes)).toBe(true);
+    expect(rowsRes.snapshot.extractedRowCount).toBe(2);
+    expect(rowsRes.snapshot.rows.map((r: { cells: Array<{ value: string }> }) => r.cells[0]!.value)).toEqual([
+      'Frontend Engineer',
+      'Data Analyst',
+    ]);
+
     // Clean up confirmed transient session via CLEAR_LIST_OVERLAY and verify content registry is cleared.
     const clearRes = await panel.evaluate(async (ctx) => {
       return chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: ctx });

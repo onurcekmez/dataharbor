@@ -338,6 +338,45 @@
     "errorNoParent": "Bu eleman için uygun bir üst kapsayıcı bulunamadı.",
     "errorNoChildHistory": "Geri dönülecek önceki bir alt seviye yok. Bunun yerine örnek kaydı yeniden seçin.",
     "errorTargetMissing": "Hedef eleman kaldırıldı veya artık görünür değil. Örnek kaydı yeniden seçin.",
-    "errorDetectGeneric": "Bu seçim için tekrar eden kayıtlar tespit edilemedi."
+    "errorDetectGeneric": "Bu seçim için tekrar eden kayıtlar tespit edilemedi.",
+    "fieldsHeading": "Liste alanları",
+    "fieldsDescription": "Sütunları tanımlamak için onaylanan örnek kartın içinden (veya kartın kendisinden) eleman seçin.",
+    "fieldsKeptAfterScopeEnd": "Alan tanımlarınız korundu, ancak yeni bir liste kapsamı onaylanana kadar DOM referansları ve satır önizlemesi geçersizdir.",
+    "selectFieldsInSampleHint": "Satırları çıkarmadan önce her alan için örnek kart içinde bir eleman seçin.",
+    "emptyFields": "Henüz liste alanı tanımlanmadı. Örnek kart içinden seçim yapmak için alan ekleyin.",
+    "extractRowsButton": "Önizleme çıkar",
+    "selfBadge": "Kart kökü",
+    "selfSelectorLabel": "Self (kart kök elemanı)",
+    "pickingFieldHint": "\"{{name}}\" için örnek kartın içindeki bir elemana (veya kartın kendisine) tıklayın (iptal için Esc).",
+    "errorOutsideSampleCard": "Başka bir kart veya sayfa dış bölgesi yerine örnek kart içindeki bir elemanı seçin.",
+    "errorNotConfirmed": "Alan seçmek veya satır çıkarmak için önce geçerli bir liste kapsamını onaylayın.",
+    "errorUnsafeSelector": "Karta özgü ID kullanmadan güvenli bir göreli seçici üretilemedi.",
+    "errorExtractRows": "Liste satırları çıkarılamadı.",
+    "errorExtractMismatch": "Liste çıkarım yanıtı istenen kapsam, alanlar veya satırlarla eşleşmedi.",
+    "warningPositionalMismatch": "Konumsal seçici için kart yapısı değişti — sütun kaymasını önlemek amacıyla null döndürüldü.",
+    "issueUnconfirmed": "Onaysız",
+    "rowPreviewHeading": "Satır önizlemesi",
+    "rowPreviewOutdated": "Liste alanları veya kapsam değişti — yenilemek için önizlemeyi tekrar çıkarın.",
+    "rowPreviewLimitWarning": "Toplam liste karakter sınırına (100.000) ulaşıldı. Bazı hücreler sınır aşıldı olarak işaretlendi ve sessizce kesilmedi.",
+    "confirmedCountLabel": "Onaylanan",
+    "extractedRowsLabel": "Çıkarılan satır",
+    "missingErrorLabel": "Eksik / Hata",
+    "cellStatus": {
+      "ok": "Çıkarıldı",
+      "missing": "Eksik",
+      "ambiguous": "Belirsiz",
+      "invalid-number": "Geçersiz sayı",
+      "invalid-url": "Geçersiz URL",
+      "invalid-selector": "Geçersiz seçici",
+      "excluded-target": "Hariç",
+      "limit-exceeded": "Sınır aşıldı"
+    },
+    "rowStatus": {
+      "removed": "Kaldırıldı",
+      "hidden": "Gizlendi",
+      "moved": "Taşındı",
+      "unconfirmed": "Onaysız",
+      "limit-exceeded": "Sınır"
+    }
   }
 }

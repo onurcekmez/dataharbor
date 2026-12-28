@@ -1,5 +1,21 @@
 import { useTranslation } from 'react-i18next';
-import type { ListScopeSnapshot } from '../core/contracts/list';
+import {
+  MAX_FIELDS,
+  MAX_FIELD_NAME_CHARS,
+  hasDuplicateFieldName,
+  normalizeFieldName,
+  type FieldDataType,
+  type FieldExtractionType,
+  type NumberLocale,
+} from '../core/contracts/fields';
+import {
+  SELF_RELATIVE_SELECTOR,
+  type ExtractedListCell,
+  type ListPositionalCheck,
+  type ListRelativeSelectorStrategy,
+  type ListRowsPreviewSnapshot,
+  type ListScopeSnapshot,
+} from '../core/contracts/list';
 import type { PageContextToken } from '../core/contracts/messages';
 
 export interface ListScopeState {
@@ -8,16 +24,45 @@ export interface ListScopeState {
   isStale: boolean;
   isConfirmed: boolean;
   confirmedCount: number | null;
+  confirmedCandidateIds: string[];
   partialScopeConfirmed: boolean;
   staleCandidateIds: string[];
+}
+
+export interface ListFieldSelection {
+  selector: string;
+  strategy: ListRelativeSelectorStrategy;
+  tagName: string;
+  textPreview: string;
+  linkUrl: string | null;
+  imageUrl: string | null;
+  warnings: string[];
+  positionalChecks: ListPositionalCheck[];
+  boundScopeSessionId: string;
+}
+
+export interface ListFieldDraft {
+  id: string;
+  name: string;
+  extractionType: FieldExtractionType;
+  dataType: FieldDataType;
+  numberLocale: NumberLocale;
+  selection: ListFieldSelection | null;
+  error: string | null;
 }
 
 interface ListScopeViewProps {
   canInteract: boolean;
   busy: boolean;
   isPickingSample: boolean;
+  pickingListFieldId: string | null;
+  extractingRows: boolean;
   scope: ListScopeState | null;
+  listFields: ListFieldDraft[];
+  rowPreview: ListRowsPreviewSnapshot | null;
+  rowPreviewOutdated: boolean;
   errorMessage: string | null;
+  fieldsError: string | null;
   statusMessage: string | null;
   onPickSample: () => void;
   onCancelPick: () => void;
@@ -27,14 +72,41 @@ interface ListScopeViewProps {
   onRevalidate: () => void;
   onConfirmScope: () => void;
   onClearScope: () => void;
+  onAddListField: () => void;
+  onRenameListField: (fieldId: string, name: string) => void;
+  onUpdateListFieldType: (
+    fieldId: string,
+    patch: Partial<Pick<ListFieldDraft, 'extractionType' | 'dataType' | 'numberLocale'>>,
+  ) => void;
+  onMoveListField: (fieldId: string, direction: 'up' | 'down') => void;
+  onRemoveListField: (fieldId: string) => void;
+  onPickListField: (fieldId: string) => void;
+  onCancelPickListField: () => void;
+  onExtractRows: () => void;
+}
+
+function getListFieldNameIssue(
+  fields: ListFieldDraft[],
+  field: ListFieldDraft,
+): 'empty' | 'duplicate' | null {
+  const norm = normalizeFieldName(field.name);
+  if (!norm) return 'empty';
+  if (hasDuplicateFieldName(fields, norm, field.id)) return 'duplicate';
+  return null;
 }
 
 export function ListScopeView({
   canInteract,
   busy,
   isPickingSample,
+  pickingListFieldId,
+  extractingRows,
   scope,
+  listFields,
+  rowPreview,
+  rowPreviewOutdated,
   errorMessage,
+  fieldsError,
   statusMessage,
   onPickSample,
   onCancelPick,
@@ -44,11 +116,23 @@ export function ListScopeView({
   onRevalidate,
   onConfirmScope,
   onClearScope,
+  onAddListField,
+  onRenameListField,
+  onUpdateListFieldType,
+  onMoveListField,
+  onRemoveListField,
+  onPickListField,
+  onCancelPickListField,
+  onExtractRows,
 }: ListScopeViewProps) {
   const { t } = useTranslation();
 
   const snapshot = scope?.snapshot ?? null;
   const hasStaleCandidates = Boolean(scope && scope.staleCandidateIds.length > 0);
+  const scopeReadyForFields = Boolean(scope && scope.isConfirmed && !scope.isStale && canInteract);
+  const isPickingField = pickingListFieldId !== null;
+  const isPickingAny = isPickingSample || isPickingField;
+
   const canConfirm =
     Boolean(scope) &&
     Boolean(snapshot) &&
@@ -56,10 +140,69 @@ export function ListScopeView({
     !scope!.isStale &&
     !hasStaleCandidates &&
     !busy &&
-    !isPickingSample &&
+    !isPickingAny &&
     canInteract &&
     snapshot!.includedCount > 0 &&
     (!snapshot!.truncated || scope!.partialScopeConfirmed);
+
+  const hasNameIssues = listFields.some((f) => getListFieldNameIssue(listFields, f) !== null);
+  const hasUnselectedOrStaleFields = listFields.some(
+    (f) => !f.selection || f.selection.boundScopeSessionId !== snapshot?.scopeSessionId,
+  );
+  const canExtractRows =
+    scopeReadyForFields &&
+    !busy &&
+    !extractingRows &&
+    !isPickingAny &&
+    listFields.length > 0 &&
+    !hasNameIssues &&
+    !hasUnselectedOrStaleFields;
+
+  const warningText = (code: string): string => {
+    if (code === 'fragile-selector') return t('fields.warningFragile');
+    if (code === 'positional-structure-mismatch') return t('list.warningPositionalMismatch');
+    if (code === 'missing-match') return t('fields.warningMissingMatch');
+    if (code === 'missing-value') return t('fields.warningMissingValue');
+    if (code === 'multiple-matches') return t('fields.warningMultipleMatches');
+    if (code === 'invalid-number') return t('fields.warningInvalidNumber');
+    if (code === 'number-precision-loss') return t('fields.warningNumberPrecision');
+    if (code === 'invalid-url') return t('fields.warningInvalidUrl');
+    if (code === 'unsafe-link-skipped') return t('fields.warningUnsafeLink');
+    if (code === 'unsafe-image-skipped') return t('fields.warningUnsafeImage');
+    if (code === 'multiple-links-skipped') return t('fields.warningMultipleLinks');
+    if (code === 'multiple-images-skipped') return t('fields.warningMultipleImages');
+    if (code === 'excluded-target') return t('fields.warningExcludedTarget');
+    if (code === 'value-too-large') return t('fields.warningValueTooLarge');
+    if (code === 'total-size-limit-exceeded') return t('fields.warningTotalLimit');
+    if (code === 'unsafe-relative-selector') return t('list.errorUnsafeSelector');
+    if (code === 'row-removed') return t('list.issueRemoved');
+    if (code === 'row-hidden') return t('list.issueHidden');
+    if (code === 'row-moved') return t('list.issueMoved');
+    if (code === 'row-unconfirmed') return t('list.issueUnconfirmed');
+    return code;
+  };
+
+  const renderCellContent = (cell: ExtractedListCell) => {
+    if (cell.status === 'ok') {
+      return <span>{String(cell.value)}</span>;
+    }
+    return (
+      <div className="dh-list-cell-issue">
+        <span className="dh-null-value">null</span>
+        <span className="dh-status dh-status-warning">{t(`list.cellStatus.${cell.status}`)}</span>
+        {cell.rawValue !== null && (
+          <span className="dh-list-item-meta">
+            {t('fields.rawValueLabel')}: {cell.rawValue}
+          </span>
+        )}
+        {cell.warnings.map((w) => (
+          <span key={w} className="dh-list-item-meta">
+            {warningText(w)}
+          </span>
+        ))}
+      </div>
+    );
+  };
 
   return (
     <>
@@ -85,14 +228,19 @@ export function ListScopeView({
             <button
               type="button"
               className="dh-btn dh-btn-primary"
-              disabled={!canInteract || busy}
+              disabled={!canInteract || busy || isPickingField || extractingRows}
               onClick={onPickSample}
             >
               {scope ? t('list.reselectButton') : t('list.pickSampleButton')}
             </button>
           )}
           {scope && (
-            <button type="button" className="dh-btn" disabled={busy || isPickingSample} onClick={onClearScope}>
+            <button
+              type="button"
+              className="dh-btn"
+              disabled={busy || isPickingAny || extractingRows}
+              onClick={onClearScope}
+            >
               {t('list.clearButton')}
             </button>
           )}
@@ -247,56 +395,399 @@ export function ListScopeView({
             </div>
           )}
 
-          <ul className="dh-list dh-list-candidates" aria-label={t('list.candidatesAria')}>
-            {snapshot.candidates.map((candidate) => {
-              const isSample = candidate.candidateId === snapshot.sampleCandidateId;
-              const isIssue = Boolean(candidate.issue);
-              return (
-                <li
-                  key={candidate.candidateId}
-                  className={`dh-result-row ${candidate.included ? '' : 'dh-list-candidate-excluded'}`}
-                  data-candidate-id={candidate.candidateId}
-                >
-                  <label className="dh-checkbox-row dh-list-candidate-row">
-                    <input
-                      type="checkbox"
-                      checked={candidate.included}
-                      disabled={busy || scope.isConfirmed || scope.isStale || isIssue}
-                      onChange={(event) =>
-                        onToggleCandidate(candidate.candidateId, event.target.checked)
-                      }
-                    />
-                    <span className="dh-list-candidate-body">
-                      <span className="dh-badge-group">
-                        <strong>#{candidate.index + 1}</strong>
-                        <span className="dh-meta-plain">&lt;{candidate.tagName}&gt;</span>
-                        {isSample && (
-                          <span className="dh-status dh-status-neutral">{t('list.sampleBadge')}</span>
-                        )}
-                        {candidate.matchStatus === 'ambiguous' && (
-                          <span className="dh-status dh-status-warning">
-                            {t('list.ambiguousBadge')}
-                          </span>
-                        )}
-                        {candidate.issue && (
-                          <span className="dh-status dh-status-error">
-                            {candidate.issue === 'removed'
-                              ? t('list.issueRemoved')
-                              : candidate.issue === 'hidden'
-                                ? t('list.issueHidden')
-                                : t('list.issueMoved')}
-                          </span>
-                        )}
+          {!scope.isConfirmed && (
+            <ul className="dh-list dh-list-candidates" aria-label={t('list.candidatesAria')}>
+              {snapshot.candidates.map((candidate) => {
+                const isSample = candidate.candidateId === snapshot.sampleCandidateId;
+                const isIssue = Boolean(candidate.issue);
+                return (
+                  <li
+                    key={candidate.candidateId}
+                    className={`dh-result-row ${candidate.included ? '' : 'dh-list-candidate-excluded'}`}
+                    data-candidate-id={candidate.candidateId}
+                  >
+                    <label className="dh-checkbox-row dh-list-candidate-row">
+                      <input
+                        type="checkbox"
+                        checked={candidate.included}
+                        disabled={busy || scope.isStale || isIssue}
+                        onChange={(event) =>
+                          onToggleCandidate(candidate.candidateId, event.target.checked)
+                        }
+                      />
+                      <span className="dh-list-candidate-body">
+                        <span className="dh-badge-group">
+                          <strong>#{candidate.index + 1}</strong>
+                          <span className="dh-meta-plain">&lt;{candidate.tagName}&gt;</span>
+                          {isSample && (
+                            <span className="dh-status dh-status-neutral">{t('list.sampleBadge')}</span>
+                          )}
+                          {candidate.matchStatus === 'ambiguous' && (
+                            <span className="dh-status dh-status-warning">
+                              {t('list.ambiguousBadge')}
+                            </span>
+                          )}
+                          {candidate.issue && (
+                            <span className="dh-status dh-status-error">
+                              {candidate.issue === 'removed'
+                                ? t('list.issueRemoved')
+                                : candidate.issue === 'hidden'
+                                  ? t('list.issueHidden')
+                                  : t('list.issueMoved')}
+                            </span>
+                          )}
+                        </span>
+                        <span className="dh-list-item-meta">
+                          {candidate.textPreview || t('list.emptyPreview')}
+                        </span>
                       </span>
-                      <span className="dh-list-item-meta">
-                        {candidate.textPreview || t('list.emptyPreview')}
+                    </label>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+      )}
+
+      {(scopeReadyForFields || listFields.length > 0) && (
+        <section className="dh-card" aria-labelledby="dh-list-fields-heading">
+          <div className="dh-card-header">
+            <h2 id="dh-list-fields-heading" className="dh-card-title">
+              {t('list.fieldsHeading')}
+            </h2>
+            <span className="dh-text-muted">
+              {t('fields.countLabel', { count: listFields.length, max: MAX_FIELDS })}
+            </span>
+          </div>
+          <p className="dh-text-muted">{t('list.fieldsDescription')}</p>
+
+          {!scopeReadyForFields && (
+            <p className="dh-alert dh-alert-warning" role="status">
+              {t('list.fieldsKeptAfterScopeEnd')}
+            </p>
+          )}
+
+          <div className="dh-actions">
+            <button
+              type="button"
+              className="dh-btn"
+              disabled={listFields.length >= MAX_FIELDS || busy || isPickingAny || extractingRows}
+              onClick={onAddListField}
+            >
+              {t('fields.addButton')}
+            </button>
+            <button
+              type="button"
+              className="dh-btn dh-btn-primary"
+              disabled={!canExtractRows}
+              onClick={onExtractRows}
+            >
+              {extractingRows ? t('fields.extracting') : t('list.extractRowsButton')}
+            </button>
+          </div>
+
+          {hasNameIssues && listFields.length > 0 && (
+            <p className="dh-alert dh-alert-error" role="alert">
+              {t('fields.fixNamesHint')}
+            </p>
+          )}
+
+          {scopeReadyForFields && !hasNameIssues && hasUnselectedOrStaleFields && listFields.length > 0 && (
+            <p className="dh-alert dh-alert-warning" role="status">
+              {t('list.selectFieldsInSampleHint')}
+            </p>
+          )}
+
+          {fieldsError && (
+            <p className="dh-alert dh-alert-error" role="alert">
+              {fieldsError}
+            </p>
+          )}
+
+          {listFields.length === 0 && (
+            <p className="dh-text-muted">{t('list.emptyFields')}</p>
+          )}
+
+          {listFields.length > 0 && (
+            <ul className="dh-field-list">
+              {listFields.map((field, index) => {
+                const nameIssue = getListFieldNameIssue(listFields, field);
+                const isThisPicking = pickingListFieldId === field.id;
+                const sel = field.selection;
+                const selStale = Boolean(
+                  sel && sel.boundScopeSessionId !== snapshot?.scopeSessionId,
+                );
+                return (
+                  <li key={field.id} className="dh-field-card" data-list-field-id={field.id}>
+                    <div className="dh-field-card-top">
+                      <label className="dh-field dh-field-name-input">
+                        <span className="dh-sr-only">{t('fields.nameLabel')}</span>
+                        <input
+                          type="text"
+                          className="dh-input"
+                          maxLength={MAX_FIELD_NAME_CHARS}
+                          placeholder={t('fields.namePlaceholder')}
+                          aria-label={t('fields.nameLabel')}
+                          aria-invalid={nameIssue !== null}
+                          value={field.name}
+                          disabled={busy || extractingRows}
+                          onChange={(event) => onRenameListField(field.id, event.target.value)}
+                        />
+                      </label>
+                      <div className="dh-field-order-controls">
+                        <button
+                          type="button"
+                          className="dh-btn dh-btn-small"
+                          title={t('fields.moveUp')}
+                          disabled={index === 0 || busy || isPickingAny || extractingRows}
+                          onClick={() => onMoveListField(field.id, 'up')}
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          className="dh-btn dh-btn-small"
+                          title={t('fields.moveDown')}
+                          disabled={index === listFields.length - 1 || busy || isPickingAny || extractingRows}
+                          onClick={() => onMoveListField(field.id, 'down')}
+                        >
+                          ↓
+                        </button>
+                        <button
+                          type="button"
+                          className="dh-btn dh-btn-small"
+                          title={t('fields.removeButton')}
+                          disabled={busy || extractingRows}
+                          onClick={() => onRemoveListField(field.id)}
+                        >
+                          {t('fields.removeButton')}
+                        </button>
+                      </div>
+                    </div>
+
+                    {nameIssue === 'empty' && (
+                      <p className="dh-field-inline-error" role="alert">
+                        {t('fields.errorEmptyName')}
+                      </p>
+                    )}
+                    {nameIssue === 'duplicate' && (
+                      <p className="dh-field-inline-error" role="alert">
+                        {t('fields.errorDuplicateName')}
+                      </p>
+                    )}
+
+                    <div className="dh-field-type-grid">
+                      <label className="dh-field">
+                        <span>{t('fields.extractionTypeLabel')}</span>
+                        <select
+                          className="dh-select"
+                          value={field.extractionType}
+                          disabled={busy || extractingRows}
+                          onChange={(event) =>
+                            onUpdateListFieldType(field.id, {
+                              extractionType: event.target.value as FieldExtractionType,
+                            })
+                          }
+                        >
+                          <option value="visible-text">{t('fields.extVisibleText')}</option>
+                          <option value="link-url">{t('fields.extLinkUrl')}</option>
+                          <option value="image-url">{t('fields.extImageUrl')}</option>
+                        </select>
+                      </label>
+                      <label className="dh-field">
+                        <span>{t('fields.dataTypeLabel')}</span>
+                        <select
+                          className="dh-select"
+                          value={field.dataType}
+                          disabled={busy || extractingRows}
+                          onChange={(event) =>
+                            onUpdateListFieldType(field.id, {
+                              dataType: event.target.value as FieldDataType,
+                            })
+                          }
+                        >
+                          <option value="text">{t('fields.typeText')}</option>
+                          <option value="number">{t('fields.typeNumber')}</option>
+                          <option value="url">{t('fields.typeUrl')}</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    {field.dataType === 'number' && (
+                      <label className="dh-field">
+                        <span>{t('fields.numberLocaleLabel')}</span>
+                        <select
+                          className="dh-select"
+                          value={field.numberLocale}
+                          disabled={busy || extractingRows}
+                          onChange={(event) =>
+                            onUpdateListFieldType(field.id, {
+                              numberLocale: event.target.value as NumberLocale,
+                            })
+                          }
+                        >
+                          <option value="en">{t('fields.numberLocaleEn')}</option>
+                          <option value="tr">{t('fields.numberLocaleTr')}</option>
+                        </select>
+                      </label>
+                    )}
+
+                    <div className="dh-field-match-row">
+                      {!sel ? (
+                        <span className="dh-status dh-status-neutral">{t('fields.notSelected')}</span>
+                      ) : selStale ? (
+                        <span className="dh-status dh-status-warning">{t('fields.staleBadge')}</span>
+                      ) : (
+                        <span className="dh-status dh-status-ready">{t('fields.matchUnique')}</span>
+                      )}
+                      {sel?.strategy === 'self' && (
+                        <span className="dh-status dh-status-neutral">{t('list.selfBadge')}</span>
+                      )}
+                      {sel?.warnings.includes('fragile-selector') && (
+                        <span className="dh-status dh-status-warning">{t('fields.fragileBadge')}</span>
+                      )}
+                    </div>
+
+                    {sel && (
+                      <dl className="dh-meta">
+                        <dt>{t('fields.selectorLabel')}</dt>
+                        <dd className="dh-code-block">
+                          {sel.selector === SELF_RELATIVE_SELECTOR
+                            ? t('list.selfSelectorLabel')
+                            : sel.selector}
+                        </dd>
+                        <dt>{t('fields.shortPreviewLabel')}</dt>
+                        <dd className="dh-meta-plain">
+                          {field.extractionType === 'link-url'
+                            ? sel.linkUrl || '—'
+                            : field.extractionType === 'image-url'
+                              ? sel.imageUrl || '—'
+                              : sel.textPreview || '—'}
+                        </dd>
+                      </dl>
+                    )}
+
+                    {field.error && (
+                      <p className="dh-alert dh-alert-error" role="alert">
+                        {field.error}
+                      </p>
+                    )}
+
+                    <div className="dh-actions">
+                      {isThisPicking ? (
+                        <button
+                          type="button"
+                          className="dh-btn dh-btn-small"
+                          disabled={busy}
+                          onClick={onCancelPickListField}
+                        >
+                          {t('fields.cancelButton')}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="dh-btn dh-btn-small"
+                          disabled={!scopeReadyForFields || busy || isPickingAny || extractingRows}
+                          onClick={() => onPickListField(field.id)}
+                        >
+                          {sel ? t('fields.reselectButton') : t('fields.pickButton')}
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+      )}
+
+      {rowPreview && (
+        <section className="dh-card" aria-labelledby="dh-list-preview-heading">
+          <div className="dh-card-header">
+            <h2 id="dh-list-preview-heading" className="dh-card-title">
+              {t('list.rowPreviewHeading')}
+            </h2>
+            <span className="dh-text-muted">
+              {t('capture.charsLabel', {
+                count: rowPreview.totalChars,
+                max: rowPreview.maxTotalChars,
+              })}
+            </span>
+          </div>
+
+          {rowPreviewOutdated && (
+            <p className="dh-alert dh-alert-warning" role="status">
+              {t('list.rowPreviewOutdated')}
+            </p>
+          )}
+
+          {rowPreview.truncated && (
+            <p className="dh-alert dh-alert-error" role="alert">
+              {t('list.rowPreviewLimitWarning')}
+            </p>
+          )}
+
+          <div className="dh-list-counts" role="status">
+            <div className="dh-list-count-item">
+              <span className="dh-list-count-value">{snapshot?.candidateCount ?? rowPreview.confirmedCount}</span>
+              <span className="dh-list-count-label">{t('list.candidateCountLabel')}</span>
+            </div>
+            <div className="dh-list-count-item">
+              <span className="dh-list-count-value">{rowPreview.confirmedCount}</span>
+              <span className="dh-list-count-label">{t('list.confirmedCountLabel')}</span>
+            </div>
+            <div className="dh-list-count-item">
+              <span className="dh-list-count-value">{rowPreview.extractedRowCount}</span>
+              <span className="dh-list-count-label">{t('list.extractedRowsLabel')}</span>
+            </div>
+            <div className="dh-list-count-item">
+              <span className="dh-list-count-value">
+                {rowPreview.missingCellCount} / {rowPreview.errorCellCount}
+              </span>
+              <span className="dh-list-count-label">{t('list.missingErrorLabel')}</span>
+            </div>
+          </div>
+
+          <div className="dh-table-scroll">
+            <table className="dh-preview-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  {rowPreview.fields.map((col) => (
+                    <th key={col.id}>
+                      <span>{col.name}</span>
+                      <span className="dh-table-type">
+                        {col.dataType === 'number'
+                          ? t('fields.typeNumber')
+                          : col.dataType === 'url'
+                            ? t('fields.typeUrl')
+                            : t('fields.typeText')}
                       </span>
-                    </span>
-                  </label>
-                </li>
-              );
-            })}
-          </ul>
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {rowPreview.rows.map((row) => (
+                  <tr key={row.rowId} data-row-id={row.rowId}>
+                    <td className="dh-table-index">
+                      <span>{row.index + 1}</span>
+                      {row.status !== 'ok' && row.status !== 'partial' && (
+                        <span className="dh-status dh-status-error">
+                          {t(`list.rowStatus.${row.status}`)}
+                        </span>
+                      )}
+                    </td>
+                    {row.cells.map((cell) => (
+                      <td key={`${row.rowId}:${cell.fieldId}`}>{renderCellContent(cell)}</td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </section>
       )}
     </>

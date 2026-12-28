@@ -20,9 +20,16 @@ import {
   SaveTextRecordResponseSchema,
 } from '../src/core/contracts/storage';
 import {
+  ExtractListRowsResponseSchema,
   ListScopeResponseSchema,
+  ResolveListFieldResponseSchema,
+  hasDuplicateIds,
+  validateListRowsPreviewSnapshot,
+  type ExtractListRowsResponse,
+  type ListFieldRuleRequest,
   type ListOverlayMessages,
   type ListScopeResponse,
+  type ResolveListFieldResponse,
 } from '../src/core/contracts/list';
 import {
   SelectionActionResponseSchema,
@@ -1515,6 +1522,276 @@ async function runListScopeActionOnTab(
   }
 }
 
+async function runResolveListFieldOnTab(
+  selectionRefId: string,
+  scopeSessionId: string,
+  context: PageContextToken,
+): Promise<ResolveListFieldResponse> {
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(context.tabId);
+  } catch {
+    return ResolveListFieldResponseSchema.parse({ ok: false, status: 'stale-context', message: 'tab-changed' });
+  }
+  if (!tab.active) {
+    return ResolveListFieldResponseSchema.parse({ ok: false, status: 'stale-context', message: 'tab-not-active' });
+  }
+  const check = classifyTabUrl(tab.url);
+  if (!check.supported) {
+    return ResolveListFieldResponseSchema.parse({
+      ok: false,
+      status: check.reason === 'permission-missing' ? 'permission-denied' : 'unsupported-page',
+      message: check.reason,
+    });
+  }
+  const urlCheck = checkContextMatch(context, {
+    tabId: tab.id ?? -1,
+    frameId: context.frameId,
+    documentId: context.documentId,
+    pageUrl: tab.url ?? '',
+  });
+  if (!urlCheck.matches) {
+    return ResolveListFieldResponseSchema.parse({ ok: false, status: 'stale-context', message: urlCheck.reason });
+  }
+
+  try {
+    const target = buildInjectionTarget(context);
+    const [dispatch] = await chrome.scripting.executeScript({
+      target,
+      func: (refId: string, scopeId: string, expectedUrl: string) => {
+        const pickerApi = (globalThis as Record<string, unknown>).__DATAHARBOR_PICKER__ as
+          | { resolveRef: (id: string) => Element | null; releaseRef: (id: string) => void }
+          | undefined;
+        try {
+          if (window.location.href !== expectedUrl) {
+            return { ok: false, status: 'stale-context', message: 'url-changed' };
+          }
+          const listApi = (globalThis as Record<string, unknown>).__DATAHARBOR_LIST__ as
+            | {
+                resolveListField: (
+                  id: string,
+                  el: Element,
+                  url: string,
+                ) => Record<string, unknown>;
+              }
+            | undefined;
+          if (!listApi) {
+            return { ok: false, status: 'not-confirmed', message: 'list-controller-missing' };
+          }
+          const pickedEl = pickerApi ? pickerApi.resolveRef(refId) : null;
+          if (!pickedEl) {
+            return { ok: false, status: 'error', message: 'field-ref-missing' };
+          }
+          return listApi.resolveListField(scopeId, pickedEl, window.location.href);
+        } finally {
+          // Always release the picker ref so list fields never consume the 32-item Fields registry.
+          pickerApi?.releaseRef(refId);
+        }
+      },
+      args: [selectionRefId, scopeSessionId, context.pageUrl],
+    });
+    const injectionDoc = (
+      dispatch as (chrome.scripting.InjectionResult<unknown> & { documentId?: string }) | undefined
+    )?.documentId;
+    if (context.documentId && injectionDoc && injectionDoc !== context.documentId) {
+      return ResolveListFieldResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        message: 'document-changed',
+      });
+    }
+    const raw = dispatch?.result;
+    if (!raw || typeof raw !== 'object') {
+      return ResolveListFieldResponseSchema.parse({ ok: false, status: 'error', message: 'empty-result' });
+    }
+    return ResolveListFieldResponseSchema.parse(raw);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const isPermission =
+      msg.includes('Cannot access contents') ||
+      msg.includes('Extensions manifest must request permission') ||
+      msg.includes('Missing host permission');
+    return ResolveListFieldResponseSchema.parse({
+      ok: false,
+      status: isPermission ? 'permission-denied' : 'error',
+      message: msg,
+    });
+  }
+}
+
+async function runExtractListRowsOnTab(
+  scopeSessionId: string,
+  confirmedCandidateIds: string[],
+  fields: ListFieldRuleRequest[],
+  context: PageContextToken,
+): Promise<ExtractListRowsResponse> {
+  if (hasDuplicateIds(confirmedCandidateIds)) {
+    return ExtractListRowsResponseSchema.parse({
+      ok: false,
+      status: 'error',
+      message: 'duplicate-candidate-id',
+    });
+  }
+  if (hasDuplicateIds(fields.map((f) => f.id))) {
+    return ExtractListRowsResponseSchema.parse({
+      ok: false,
+      status: 'error',
+      message: 'duplicate-field-id',
+    });
+  }
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(context.tabId);
+  } catch {
+    return ExtractListRowsResponseSchema.parse({ ok: false, status: 'stale-context', message: 'tab-changed' });
+  }
+  if (!tab.active) {
+    return ExtractListRowsResponseSchema.parse({ ok: false, status: 'stale-context', message: 'tab-not-active' });
+  }
+  const check = classifyTabUrl(tab.url);
+  if (!check.supported) {
+    return ExtractListRowsResponseSchema.parse({
+      ok: false,
+      status: check.reason === 'permission-missing' ? 'permission-denied' : 'unsupported-page',
+      message: check.reason,
+    });
+  }
+  const currentPageUrl = tab.url ?? '';
+  const urlCheck = checkContextMatch(context, {
+    tabId: tab.id ?? -1,
+    frameId: context.frameId,
+    documentId: context.documentId,
+    pageUrl: currentPageUrl,
+  });
+  if (!urlCheck.matches) {
+    return ExtractListRowsResponseSchema.parse({ ok: false, status: 'stale-context', message: urlCheck.reason });
+  }
+
+  // Strip optional `undefined` properties before passing args to chrome.scripting.executeScript.
+  const serializableFields = fields.map((f) => ({
+    id: f.id,
+    name: f.name,
+    selector: f.selector,
+    strategy: f.strategy,
+    extractionType: f.extractionType,
+    dataType: f.dataType,
+    numberLocale: f.numberLocale ?? null,
+    warnings: f.warnings ?? [],
+    positionalChecks: f.positionalChecks ?? [],
+  }));
+
+  try {
+    const target = buildInjectionTarget(context);
+    const [dispatch] = await chrome.scripting.executeScript({
+      target,
+      func: (
+        scopeId: string,
+        candidateIds: string[],
+        items: typeof serializableFields,
+        expectedUrl: string,
+      ) => {
+        if (window.location.href !== expectedUrl) {
+          return { ok: false, status: 'stale-context', message: 'url-changed' };
+        }
+        const listApi = (globalThis as Record<string, unknown>).__DATAHARBOR_LIST__ as
+          | {
+              extractRows: (
+                id: string,
+                ids: string[],
+                rules: Array<{
+                  id: string;
+                  name: string;
+                  selector: string;
+                  strategy: ListFieldRuleRequest['strategy'];
+                  extractionType: ListFieldRuleRequest['extractionType'];
+                  dataType: ListFieldRuleRequest['dataType'];
+                  numberLocale?: 'en' | 'tr';
+                  warnings?: string[];
+                  positionalChecks?: Array<{ parentSelector: string; childTagPattern: string }>;
+                }>,
+                url: string,
+                title: string,
+              ) => Record<string, unknown>;
+            }
+          | undefined;
+        if (!listApi) {
+          return { ok: false, status: 'not-confirmed', message: 'list-controller-missing' };
+        }
+        const normalizedRules = items.map((item) => ({
+          id: item.id,
+          name: item.name,
+          selector: item.selector,
+          strategy: item.strategy,
+          extractionType: item.extractionType,
+          dataType: item.dataType,
+          ...(item.numberLocale ? { numberLocale: item.numberLocale } : {}),
+          warnings: item.warnings,
+          positionalChecks: item.positionalChecks,
+        }));
+        const res = listApi.extractRows(scopeId, candidateIds, normalizedRules, window.location.href, document.title || '');
+        if (res.ok !== true) {
+          return res;
+        }
+        return {
+          ok: true,
+          status: res.status === 'partial-limit' ? 'partial-limit' : 'extracted',
+          snapshot: res,
+        };
+      },
+      args: [scopeSessionId, confirmedCandidateIds, serializableFields, context.pageUrl],
+    });
+
+    const postTab = await chrome.tabs.get(context.tabId).catch(() => null);
+    const postCheck = postTab
+      ? checkContextMatch(context, {
+          tabId: postTab.id ?? -1,
+          frameId: context.frameId,
+          documentId: context.documentId,
+          pageUrl: postTab.url ?? '',
+        })
+      : { matches: false as const, reason: 'tab-changed' as const };
+    if (!postTab || !postTab.active || !postCheck.matches) {
+      return ExtractListRowsResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        message: !postTab || !postTab.active ? 'tab-changed' : postCheck.matches ? 'tab-changed' : postCheck.reason,
+      });
+    }
+
+    const raw = dispatch?.result;
+    if (!raw || typeof raw !== 'object') {
+      return ExtractListRowsResponseSchema.parse({ ok: false, status: 'error', message: 'empty-result' });
+    }
+    const parsed = ExtractListRowsResponseSchema.parse(raw);
+    if (parsed.ok && parsed.snapshot) {
+      const integrity = validateListRowsPreviewSnapshot(parsed.status, parsed.snapshot, {
+        scopeSessionId,
+        candidateIds: confirmedCandidateIds,
+        fields,
+      });
+      if (!integrity.ok) {
+        return ExtractListRowsResponseSchema.parse({
+          ok: false,
+          status: 'error',
+          message: integrity.reason,
+        });
+      }
+    }
+    return parsed;
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const isPermission =
+      msg.includes('Cannot access contents') ||
+      msg.includes('Extensions manifest must request permission') ||
+      msg.includes('Missing host permission');
+    return ExtractListRowsResponseSchema.parse({
+      ok: false,
+      status: isPermission ? 'permission-denied' : 'error',
+      message: msg,
+    });
+  }
+}
+
 export default defineBackground(() => {
   // Best-effort transient trackers; activeSelectionSession and activeListScopeSession are
   // mirrored to chrome.storage.session so lease/disconnect cleanup survives SW restarts.
@@ -2175,6 +2452,45 @@ export default defineBackground(() => {
         .catch((error) =>
           sendResponse(
             ListScopeResponseSchema.parse({
+              ok: false,
+              status: 'error',
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'RESOLVE_LIST_FIELD') {
+      runResolveListFieldOnTab(
+        request.selectionRefId,
+        request.scopeSessionId,
+        request.context,
+      )
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            ResolveListFieldResponseSchema.parse({
+              ok: false,
+              status: 'error',
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'EXTRACT_LIST_ROWS') {
+      runExtractListRowsOnTab(
+        request.scopeSessionId,
+        request.confirmedCandidateIds,
+        request.fields,
+        request.context,
+      )
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            ExtractListRowsResponseSchema.parse({
               ok: false,
               status: 'error',
               message: error instanceof Error ? error.message : String(error),

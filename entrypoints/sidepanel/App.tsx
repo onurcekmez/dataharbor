@@ -16,7 +16,14 @@ import {
   type Locale,
   type PageContextToken,
 } from '../../src/core/contracts/messages';
-import { ListScopeResponseSchema } from '../../src/core/contracts/list';
+import {
+  ExtractListRowsResponseSchema,
+  ListScopeResponseSchema,
+  ResolveListFieldResponseSchema,
+  hasDuplicateIds,
+  validateListRowsPreviewSnapshot,
+  type ListRowsPreviewSnapshot,
+} from '../../src/core/contracts/list';
 import {
   MAX_FIELDS,
   hasDuplicateFieldName,
@@ -61,7 +68,11 @@ import { isSuspiciousSelector, isValidPersistedSelector } from '../../src/core/e
 import { i18next, saveLocale } from '../../src/i18n';
 import { applyTheme, saveTheme, type ThemeMode } from '../../src/ui/theme';
 import { DatasetsView } from '../../src/ui/DatasetsView';
-import { ListScopeView, type ListScopeState } from '../../src/ui/ListScopeView';
+import {
+  ListScopeView,
+  type ListFieldDraft,
+  type ListScopeState,
+} from '../../src/ui/ListScopeView';
 import { TemplatesView, type TemplateEditDraft } from '../../src/ui/TemplatesView';
 import {
   FieldPickerView,
@@ -193,6 +204,12 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const [listError, setListError] = useState<string | null>(null);
   const [listStatus, setListStatus] = useState<string | null>(null);
   const [listClearFailed, setListClearFailed] = useState(false);
+  const [listFields, setListFields] = useState<ListFieldDraft[]>([]);
+  const [pickingListFieldId, setPickingListFieldId] = useState<string | null>(null);
+  const [listRowPreview, setListRowPreview] = useState<ListRowsPreviewSnapshot | null>(null);
+  const [listRowPreviewOutdated, setListRowPreviewOutdated] = useState(false);
+  const [listExtractingRows, setListExtractingRows] = useState(false);
+  const [listFieldsError, setListFieldsError] = useState<string | null>(null);
 
   const sessionGenRef = useRef(0);
   const activeOpIdRef = useRef<string | null>(null);
@@ -200,13 +217,20 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const previewEpochRef = useRef(0);
   const activeSelectionTokenRef = useRef<PageContextToken | null>(null);
   const activePickingFieldIdRef = useRef<string | null>(null);
-  const activePickerOwnerRef = useRef<'manual' | 'template-repair' | 'list-sample' | null>(null);
+  const activePickerOwnerRef = useRef<'manual' | 'template-repair' | 'list-sample' | 'list-field' | null>(null);
+  const activeListFieldIdRef = useRef<string | null>(null);
   const activeListTokenRef = useRef<PageContextToken | null>(null);
   const listScopeRef = useRef<ListScopeState | null>(listScope);
   listScopeRef.current = listScope;
+  const listFieldsRef = useRef<ListFieldDraft[]>(listFields);
+  listFieldsRef.current = listFields;
   const listOpSeqRef = useRef(0);
+  const listExtractOpSeqRef = useRef(0);
   const detectListFromSampleRef = useRef<
     ((selectionRefId: string, token: PageContextToken) => Promise<void>) | null
+  >(null);
+  const resolveListFieldFromPickRef = useRef<
+    ((selectionRefId: string, fieldId: string, token: PageContextToken) => Promise<void>) | null
   >(null);
   const activeRepairTemplateIdRef = useRef<string | null>(null);
   const activeRepairFieldIdRef = useRef<string | null>(null);
@@ -288,7 +312,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     activePickerOwnerRef.current = null;
     activeRepairTemplateIdRef.current = null;
     activeRepairFieldIdRef.current = null;
+    activeListFieldIdRef.current = null;
     listOpSeqRef.current += 1;
+    listExtractOpSeqRef.current += 1;
     extractFieldsOpIdRef.current = null;
     fieldValidationOpIdsRef.current = {};
     sessionGenRef.current += 1;
@@ -297,13 +323,21 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     setLoading(false);
     setPickingFieldId(null);
     setRepairingFieldId(null);
+    setPickingListFieldId(null);
     setListPickingSample(false);
+    setListExtractingRows(false);
     setListBusy(false);
     setPickerBusy(false);
     setExtractingFields(false);
     setIsContextStale(true);
     setPreview((prev) => (prev ? { ...prev, isStale: true, staleConfirmed: false } : null));
-    setListScope((prev) => (prev ? { ...prev, isStale: true, isConfirmed: false, confirmedCount: null } : null));
+    setListScope((prev) =>
+      prev
+        ? { ...prev, isStale: true, isConfirmed: false, confirmedCount: null, confirmedCandidateIds: [] }
+        : null,
+    );
+    setListRowPreview(null);
+    setListRowPreviewOutdated(false);
     setFields((prev) =>
       prev.map((field) => ({
         ...field,
@@ -424,7 +458,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             }).matches;
           return sameContext
             ? prev
-            : { ...prev, isStale: true, isConfirmed: false, confirmedCount: null };
+            : { ...prev, isStale: true, isConfirmed: false, confirmedCount: null, confirmedCandidateIds: [] };
         });
         // Keep field definitions, but require reselection whenever the active document/URL changes.
         setFields((prev) =>
@@ -521,10 +555,16 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
               return;
             }
             activeListTokenRef.current = null;
+            activeListFieldIdRef.current = null;
             listOpSeqRef.current += 1;
+            listExtractOpSeqRef.current += 1;
             setListClearFailed(false);
             setListBusy(false);
+            setListExtractingRows(false);
+            setPickingListFieldId(null);
             setListScope(null);
+            setListRowPreview(null);
+            setListRowPreviewOutdated(false);
             setListStatus(
               reason === 'lease-expired'
                 ? t('list.overlayLeaseExpiredStatus')
@@ -558,14 +598,17 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           const targetFieldId = activePickingFieldIdRef.current;
           const repairTemplateId = activeRepairTemplateIdRef.current;
           const repairFieldId = activeRepairFieldIdRef.current;
+          const targetListFieldId = activeListFieldIdRef.current;
           activeSelectionTokenRef.current = null;
           activePickingFieldIdRef.current = null;
           activePickerOwnerRef.current = null;
           activeRepairTemplateIdRef.current = null;
           activeRepairFieldIdRef.current = null;
+          activeListFieldIdRef.current = null;
           setSelectionCancelFailed(false);
           setPickingFieldId(null);
           setRepairingFieldId(null);
+          setPickingListFieldId(null);
           setListPickingSample(false);
           setPickerBusy(false);
           setPickerError(null);
@@ -637,6 +680,26 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             return;
           }
 
+          if (owner === 'list-field') {
+            const fieldRefId = selectedEvent.data.preview.selectionRefId;
+            if (!fieldRefId || !targetListFieldId) {
+              if (fieldRefId) {
+                releaseSelectionRef(fieldRefId, selectedEvent.data.context);
+              }
+              return;
+            }
+            if (activeViewRef.current.tab !== 'extract' || activeViewRef.current.mode !== 'list') {
+              releaseSelectionRef(fieldRefId, selectedEvent.data.context);
+              return;
+            }
+            void resolveListFieldFromPickRef.current?.(
+              fieldRefId,
+              targetListFieldId,
+              selectedEvent.data.context,
+            );
+            return;
+          }
+
           if (targetFieldId) {
             const existingField = fieldsRef.current.find((field) => field.id === targetFieldId);
             const previousRefId = existingField?.selection?.preview.selectionRefId;
@@ -694,9 +757,11 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           activePickerOwnerRef.current = null;
           activeRepairTemplateIdRef.current = null;
           activeRepairFieldIdRef.current = null;
+          activeListFieldIdRef.current = null;
           setSelectionCancelFailed(false);
           setPickingFieldId(null);
           setRepairingFieldId(null);
+          setPickingListFieldId(null);
           setListPickingSample(false);
           setPickerBusy(false);
           const statusMsg =
@@ -707,7 +772,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             if (cancelledEvent.data.reason === 'lease-expired') {
               setTemplateManageFeedback({ kind: 'error', message: statusMsg });
             }
-          } else if (owner === 'list-sample') {
+          } else if (owner === 'list-sample' || owner === 'list-field') {
             setListStatus(statusMsg);
           } else {
             setPickerStatus(statusMsg);
@@ -1273,7 +1338,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       setSelectionCancelFailed(false);
       setPickingFieldId(null);
       setRepairingFieldId(null);
+      setPickingListFieldId(null);
       setListPickingSample(false);
+      activeListFieldIdRef.current = null;
       return true;
     }
     setPickerBusy(true);
@@ -1289,12 +1356,14 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           activePickerOwnerRef.current = null;
           activeRepairTemplateIdRef.current = null;
           activeRepairFieldIdRef.current = null;
+          activeListFieldIdRef.current = null;
         }
         setSelectionCancelFailed(false);
         setPickingFieldId(null);
         setRepairingFieldId(null);
+        setPickingListFieldId(null);
         setListPickingSample(false);
-        if (owner === 'list-sample') {
+        if (owner === 'list-sample' || owner === 'list-field') {
           setListStatus(t('fields.cancelledStatus'));
         } else if (owner !== 'template-repair') {
           setPickerStatus(t('fields.cancelledStatus'));
@@ -1304,7 +1373,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       setSelectionCancelFailed(true);
       if (owner === 'template-repair') {
         setTemplateManageFeedback({ kind: 'error', message: t('fields.cancelFailed') });
-      } else if (owner === 'list-sample') {
+      } else if (owner === 'list-sample' || owner === 'list-field') {
         setListError(t('fields.cancelFailed'));
       } else {
         setPickerError(t('fields.cancelFailed'));
@@ -1314,7 +1383,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       setSelectionCancelFailed(true);
       if (owner === 'template-repair') {
         setTemplateManageFeedback({ kind: 'error', message: t('fields.cancelFailed') });
-      } else if (owner === 'list-sample') {
+      } else if (owner === 'list-sample' || owner === 'list-field') {
         setListError(t('fields.cancelFailed'));
       } else {
         setPickerError(t('fields.cancelFailed'));
@@ -2560,9 +2629,13 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const handleClearListOverlay = async (): Promise<boolean> => {
     const token = activeListTokenRef.current;
     listOpSeqRef.current += 1;
+    listExtractOpSeqRef.current += 1;
+    setListExtractingRows(false);
     if (!token) {
       setListClearFailed(false);
       setListScope(null);
+      setListRowPreview(null);
+      setListRowPreviewOutdated(false);
       setListError(null);
       setListStatus(null);
       return true;
@@ -2578,6 +2651,8 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         }
         setListClearFailed(false);
         setListScope(null);
+        setListRowPreview(null);
+        setListRowPreviewOutdated(false);
         setListStatus(t('list.overlayCancelledStatus'));
         return true;
       }
@@ -2635,9 +2710,12 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           isStale: false,
           isConfirmed: false,
           confirmedCount: null,
+          confirmedCandidateIds: [],
           partialScopeConfirmed: false,
           staleCandidateIds: [],
         });
+        setListRowPreview(null);
+        setListRowPreviewOutdated(false);
       } else if (parsed.data.status === 'no-parent') {
         setListError(t('list.errorNoParent'));
       } else if (
@@ -2807,9 +2885,12 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           isStale: false,
           isConfirmed: false,
           confirmedCount: null,
+          confirmedCandidateIds: [],
           partialScopeConfirmed: false,
           staleCandidateIds: [],
         });
+        setListRowPreview(null);
+        setListRowPreviewOutdated(false);
       } else if (parsed.success && parsed.data.status === 'no-parent') {
         setListError(t('list.errorNoParent'));
       } else if (parsed.success && parsed.data.status === 'no-child-history') {
@@ -2927,6 +3008,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       if (parsed.success && parsed.data.ok && parsed.data.status === 'validated' && parsed.data.snapshot) {
         // Keep activeListTokenRef alive after Confirm scope so the confirmed content-script
         // registry is still cleaned up on Clear scope, Reselect, mode/tab switch, or navigation.
+        const confirmedIds = parsed.data.snapshot.candidates
+          .filter((c) => c.included && !c.issue)
+          .map((c) => c.candidateId);
         setListScope((prev) =>
           prev
             ? {
@@ -2934,10 +3018,16 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
                 snapshot: parsed.data.snapshot!,
                 isConfirmed: confirmAndClearOverlay,
                 confirmedCount: confirmAndClearOverlay ? parsed.data.snapshot!.includedCount : null,
+                confirmedCandidateIds: confirmAndClearOverlay ? confirmedIds : [],
                 staleCandidateIds: [],
               }
             : null,
         );
+        if (confirmAndClearOverlay) {
+          setListFieldsError(null);
+          setListRowPreview(null);
+          setListRowPreviewOutdated(false);
+        }
       } else if (parsed.success && parsed.data.status === 'stale-candidates' && parsed.data.snapshot) {
         setListScope((prev) =>
           prev
@@ -2961,6 +3051,413 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     } finally {
       if (gen === sessionGenRef.current && opSeq === listOpSeqRef.current) {
         setListBusy(false);
+      }
+    }
+  };
+
+  const markListPreviewOutdated = () => {
+    setListFieldsError(null);
+    setListRowPreviewOutdated((prev) => prev || listRowPreview !== null);
+  };
+
+  const handleAddListField = () => {
+    if (listFields.length >= MAX_FIELDS || listExtractingRows) return;
+    setListFields((prev) => {
+      if (prev.length >= MAX_FIELDS) return prev;
+      let idx = prev.length + 1;
+      let name = t('fields.defaultFieldName', { index: idx });
+      while (hasDuplicateFieldName(prev, name)) {
+        idx += 1;
+        name = t('fields.defaultFieldName', { index: idx });
+      }
+      return [
+        ...prev,
+        {
+          id: nextFieldUuid(),
+          name,
+          extractionType: 'visible-text',
+          dataType: 'text',
+          numberLocale: locale,
+          selection: null,
+          error: null,
+        },
+      ];
+    });
+    markListPreviewOutdated();
+  };
+
+  const handleRenameListField = (fieldId: string, name: string) => {
+    if (listExtractingRows) return;
+    setListFields((prev) => prev.map((f) => (f.id === fieldId ? { ...f, name, error: null } : f)));
+    markListPreviewOutdated();
+  };
+
+  const handleUpdateListFieldType = (
+    fieldId: string,
+    patch: Partial<Pick<ListFieldDraft, 'extractionType' | 'dataType' | 'numberLocale'>>,
+  ) => {
+    if (listExtractingRows) return;
+    setListFields((prev) =>
+      prev.map((field) => {
+        if (field.id !== fieldId) return field;
+        const nextExtractionType = patch.extractionType ?? field.extractionType;
+        let nextDataType = patch.dataType ?? field.dataType;
+        if (
+          patch.extractionType &&
+          (patch.extractionType === 'link-url' || patch.extractionType === 'image-url') &&
+          !patch.dataType &&
+          field.dataType === 'text'
+        ) {
+          nextDataType = 'url';
+        }
+        return {
+          ...field,
+          extractionType: nextExtractionType,
+          dataType: nextDataType,
+          numberLocale: patch.numberLocale ?? field.numberLocale,
+          error: null,
+        };
+      }),
+    );
+    markListPreviewOutdated();
+  };
+
+  const handleMoveListField = (fieldId: string, direction: 'up' | 'down') => {
+    if (listExtractingRows) return;
+    setListFields((prev) => {
+      const idx = prev.findIndex((f) => f.id === fieldId);
+      if (idx === -1) return prev;
+      const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const next = [...prev];
+      const temp = next[idx]!;
+      next[idx] = next[targetIdx]!;
+      next[targetIdx] = temp;
+      return next;
+    });
+    markListPreviewOutdated();
+  };
+
+  const handleRemoveListField = (fieldId: string) => {
+    if (listExtractingRows) return;
+    if (activeListFieldIdRef.current === fieldId) {
+      void handleCancelSelection();
+    }
+    setListFields((prev) => prev.filter((f) => f.id !== fieldId));
+    markListPreviewOutdated();
+  };
+
+  const resolveListFieldFromPick = async (
+    selectionRefId: string,
+    fieldId: string,
+    token: PageContextToken,
+  ) => {
+    const scope = listScopeRef.current;
+    if (!scope || !scope.isConfirmed || scope.isStale) {
+      releaseSelectionRef(selectionRefId, token);
+      setListFieldsError(t('list.errorNotConfirmed'));
+      return;
+    }
+    const boundScopeId = scope.snapshot.scopeSessionId;
+    const gen = sessionGenRef.current;
+    setListBusy(true);
+    setListFieldsError(null);
+    setListFields((prev) => prev.map((f) => (f.id === fieldId ? { ...f, error: null } : f)));
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'RESOLVE_LIST_FIELD',
+        selectionRefId,
+        scopeSessionId: boundScopeId,
+        context: token,
+      });
+      if (
+        gen !== sessionGenRef.current ||
+        listScopeRef.current?.snapshot.scopeSessionId !== boundScopeId ||
+        !listScopeRef.current?.isConfirmed
+      ) {
+        return;
+      }
+      const parsed = ResolveListFieldResponseSchema.safeParse(raw);
+      if (!parsed.success) {
+        setListFields((prev) =>
+          prev.map((f) => (f.id === fieldId ? { ...f, error: t('fields.errorGeneric') } : f)),
+        );
+        return;
+      }
+      if (parsed.data.ok && parsed.data.status === 'selected' && parsed.data.selector && parsed.data.strategy) {
+        setListFields((prev) =>
+          prev.map((f) =>
+            f.id === fieldId
+              ? {
+                  ...f,
+                  error: null,
+                  selection: {
+                    selector: parsed.data.selector!,
+                    strategy: parsed.data.strategy!,
+                    tagName: parsed.data.tagName ?? '',
+                    textPreview: parsed.data.textPreview ?? '',
+                    linkUrl: parsed.data.linkUrl ?? null,
+                    imageUrl: parsed.data.imageUrl ?? null,
+                    warnings: parsed.data.warnings ?? [],
+                    positionalChecks: parsed.data.positionalChecks ?? [],
+                    boundScopeSessionId: boundScopeId,
+                  },
+                }
+              : f,
+          ),
+        );
+        setListRowPreviewOutdated((prev) => prev || listRowPreview !== null);
+      } else if (parsed.data.status === 'outside-sample-card') {
+        setListFields((prev) =>
+          prev.map((f) =>
+            f.id === fieldId ? { ...f, error: t('list.errorOutsideSampleCard') } : f,
+          ),
+        );
+      } else if (parsed.data.status === 'not-confirmed') {
+        setListFieldsError(t('list.errorNotConfirmed'));
+      } else if (parsed.data.status === 'stale-context') {
+        setListScope((prev) => (prev ? { ...prev, isStale: true, isConfirmed: false } : null));
+        setListFieldsError(t('fields.errorStale'));
+      } else if (parsed.data.status === 'excluded-target') {
+        setListFields((prev) =>
+          prev.map((f) =>
+            f.id === fieldId ? { ...f, error: t('fields.warningExcludedTarget') } : f,
+          ),
+        );
+      } else {
+        setListFields((prev) =>
+          prev.map((f) =>
+            f.id === fieldId ? { ...f, error: t('list.errorUnsafeSelector') } : f,
+          ),
+        );
+      }
+    } catch {
+      if (gen === sessionGenRef.current) {
+        setListFields((prev) =>
+          prev.map((f) => (f.id === fieldId ? { ...f, error: t('fields.errorGeneric') } : f)),
+        );
+      }
+    } finally {
+      if (gen === sessionGenRef.current) {
+        setListBusy(false);
+      }
+    }
+  };
+  resolveListFieldFromPickRef.current = resolveListFieldFromPick;
+
+  const handlePickListField = async (fieldId: string) => {
+    const scope = listScopeRef.current;
+    if (
+      pickerBusy ||
+      listBusy ||
+      listExtractingRows ||
+      saving ||
+      savingFields ||
+      loading ||
+      extractingFields ||
+      preview?.pendingSave ||
+      activeSelectionTokenRef.current ||
+      !scope ||
+      !scope.isConfirmed ||
+      scope.isStale ||
+      isContextStale ||
+      !context ||
+      context.status !== 'ready' ||
+      context.tabId === null ||
+      !context.pageUrl
+    ) {
+      return;
+    }
+
+    const field = listFieldsRef.current.find((f) => f.id === fieldId);
+    const gen = sessionGenRef.current;
+    const requestId = nextId('lfsel');
+    const token: PageContextToken = {
+      tabId: context.tabId,
+      frameId: context.frameId,
+      documentId: context.documentId,
+      pageUrl: context.pageUrl,
+      requestId,
+      sessionGen: gen,
+    };
+
+    activeSelectionTokenRef.current = token;
+    activePickingFieldIdRef.current = null;
+    activePickerOwnerRef.current = 'list-field';
+    activeListFieldIdRef.current = fieldId;
+    setSelectionCancelFailed(false);
+    setPickerBusy(true);
+    setListFieldsError(null);
+    setListFields((prev) => prev.map((f) => (f.id === fieldId ? { ...f, error: null } : f)));
+
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'START_SELECTION',
+        context: token,
+        messages: {
+          instruction: t('list.pickingFieldHint', {
+            name: field?.name || t('fields.untitledField'),
+          }),
+          cancel: t('fields.pickerCancel'),
+          selectSpecific: t('fields.pickerSelectSpecific'),
+          unsupportedTarget: t('fields.pickerUnsupported'),
+          shadowRootUnsupported: t('fields.pickerShadowUnsupported'),
+          excludedTarget: t('fields.pickerExcluded'),
+        },
+      });
+      const parsed = SelectionActionResponseSchema.safeParse(raw);
+      const viewLeftList =
+        activeViewRef.current.tab !== 'extract' || activeViewRef.current.mode !== 'list';
+      if (
+        viewLeftList ||
+        activeSelectionTokenRef.current?.requestId !== requestId ||
+        gen !== sessionGenRef.current
+      ) {
+        if (parsed.success && parsed.data.ok && parsed.data.status === 'active') {
+          chrome.runtime.sendMessage({ type: 'CANCEL_SELECTION', context: token }).catch(() => undefined);
+        }
+        return;
+      }
+      if (parsed.success && parsed.data.ok && parsed.data.status === 'active') {
+        setPickingListFieldId(fieldId);
+      } else {
+        activeSelectionTokenRef.current = null;
+        activePickerOwnerRef.current = null;
+        activeListFieldIdRef.current = null;
+        setPickingListFieldId(null);
+        setListFieldsError(t('fields.errorGeneric'));
+      }
+    } catch {
+      if (activeSelectionTokenRef.current?.requestId === requestId) {
+        activeSelectionTokenRef.current = null;
+        activePickerOwnerRef.current = null;
+        activeListFieldIdRef.current = null;
+        setPickingListFieldId(null);
+        setListFieldsError(t('fields.errorGeneric'));
+      }
+    } finally {
+      if (gen === sessionGenRef.current) {
+        setPickerBusy(false);
+      }
+    }
+  };
+
+  const handleExtractListRows = async () => {
+    const scope = listScopeRef.current;
+    const fieldsNow = listFieldsRef.current;
+    if (
+      listExtractingRows ||
+      listBusy ||
+      pickerBusy ||
+      !scope ||
+      !scope.isConfirmed ||
+      scope.isStale ||
+      scope.confirmedCandidateIds.length === 0 ||
+      fieldsNow.length === 0
+    ) {
+      return;
+    }
+
+    const scopeId = scope.snapshot.scopeSessionId;
+    const hasNameIssue = fieldsNow.some((f) => {
+      const norm = normalizeFieldName(f.name);
+      return !norm || hasDuplicateFieldName(fieldsNow, norm, f.id);
+    });
+    if (hasNameIssue) {
+      setListFieldsError(t('fields.fixNamesHint'));
+      return;
+    }
+    const allBound = fieldsNow.every(
+      (f) => f.selection && f.selection.boundScopeSessionId === scopeId,
+    );
+    if (!allBound) {
+      setListFieldsError(t('list.selectFieldsInSampleHint'));
+      return;
+    }
+
+    const expectedCandidateIds = [...scope.confirmedCandidateIds];
+    const expectedFields = fieldsNow.map((f) => ({
+      id: f.id,
+      name: normalizeFieldName(f.name),
+      selector: f.selection!.selector,
+      strategy: f.selection!.strategy,
+      extractionType: f.extractionType,
+      dataType: f.dataType,
+      ...(f.dataType === 'number' ? { numberLocale: f.numberLocale } : {}),
+      warnings: f.selection!.warnings,
+      positionalChecks: f.selection!.positionalChecks,
+    }));
+    if (hasDuplicateIds(expectedCandidateIds) || hasDuplicateIds(expectedFields.map((f) => f.id))) {
+      setListFieldsError(t('list.errorExtractMismatch'));
+      return;
+    }
+
+    const gen = sessionGenRef.current;
+    const opSeq = listExtractOpSeqRef.current + 1;
+    listExtractOpSeqRef.current = opSeq;
+    setListExtractingRows(true);
+    setListFieldsError(null);
+
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'EXTRACT_LIST_ROWS',
+        scopeSessionId: scopeId,
+        confirmedCandidateIds: expectedCandidateIds,
+        fields: expectedFields,
+        context: scope.sourceContext,
+      });
+      if (
+        gen !== sessionGenRef.current ||
+        opSeq !== listExtractOpSeqRef.current ||
+        listScopeRef.current?.snapshot.scopeSessionId !== scopeId
+      ) {
+        return;
+      }
+      const parsed = ExtractListRowsResponseSchema.safeParse(raw);
+      if (!parsed.success) {
+        setListFieldsError(t('list.errorExtractRows'));
+        return;
+      }
+      if (parsed.data.ok && parsed.data.snapshot) {
+        const integrity = validateListRowsPreviewSnapshot(
+          parsed.data.status,
+          parsed.data.snapshot,
+          {
+            scopeSessionId: scopeId,
+            candidateIds: expectedCandidateIds,
+            fields: expectedFields,
+          },
+        );
+        if (!integrity.ok) {
+          setListFieldsError(t('list.errorExtractMismatch'));
+          return;
+        }
+        setListRowPreview(parsed.data.snapshot);
+        setListRowPreviewOutdated(false);
+      } else if (parsed.data.status === 'not-confirmed') {
+        setListScope((prev) =>
+          prev
+            ? { ...prev, isConfirmed: false, isStale: true, confirmedCount: null, confirmedCandidateIds: [] }
+            : null,
+        );
+        setListFieldsError(t('list.errorNotConfirmed'));
+      } else if (parsed.data.status === 'stale-context') {
+        setListScope((prev) =>
+          prev
+            ? { ...prev, isConfirmed: false, isStale: true, confirmedCount: null, confirmedCandidateIds: [] }
+            : null,
+        );
+        setListFieldsError(t('fields.errorStale'));
+      } else {
+        setListFieldsError(t('list.errorExtractRows'));
+      }
+    } catch {
+      if (gen === sessionGenRef.current && opSeq === listExtractOpSeqRef.current) {
+        setListFieldsError(t('list.errorExtractRows'));
+      }
+    } finally {
+      if (gen === sessionGenRef.current && opSeq === listExtractOpSeqRef.current) {
+        setListExtractingRows(false);
       }
     }
   };
@@ -3305,8 +3802,14 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             canInteract={!isContextStale && context?.status === 'ready' && !saveLocked && !fieldsSaveLocked}
             busy={listBusy || pickerBusy || busy}
             isPickingSample={listPickingSample}
+            pickingListFieldId={pickingListFieldId}
+            extractingRows={listExtractingRows}
             scope={listScope}
+            listFields={listFields}
+            rowPreview={listRowPreview}
+            rowPreviewOutdated={listRowPreviewOutdated}
             errorMessage={listError}
+            fieldsError={listFieldsError}
             statusMessage={listStatus}
             onPickSample={() => void handleStartListSamplePick()}
             onCancelPick={() => void handleCancelSelection()}
@@ -3322,6 +3825,14 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             onRevalidate={() => void runListRevalidation(false)}
             onConfirmScope={() => void runListRevalidation(true)}
             onClearScope={() => void handleClearListOverlay()}
+            onAddListField={handleAddListField}
+            onRenameListField={handleRenameListField}
+            onUpdateListFieldType={handleUpdateListFieldType}
+            onMoveListField={handleMoveListField}
+            onRemoveListField={handleRemoveListField}
+            onPickListField={(fieldId) => void handlePickListField(fieldId)}
+            onCancelPickListField={() => void handleCancelSelection()}
+            onExtractRows={() => void handleExtractListRows()}
           />
         )}
 

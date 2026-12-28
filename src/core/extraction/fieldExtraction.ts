@@ -422,6 +422,20 @@ function extractFieldValue(
   }
 
   const matched = expectedTarget ?? root.querySelector(check.selector);
+  return extractSingleElementField(field, matched, baseUrl, remainingChars);
+}
+
+/**
+ * Extracts and validates a typed field value directly from an already-resolved live DOM element.
+ * Reused by list row extraction (including controlled `:self` root extraction) to avoid drift.
+ */
+export function extractSingleElementField(
+  field: FieldExtractionRequestItem,
+  matched: Element | null,
+  baseUrl: string,
+  remainingChars: number,
+): { result: ExtractedFieldResult; consumedChars: number } {
+  const localeMeta = field.dataType === 'number' ? field.numberLocale ?? 'en' : undefined;
   const win = matched?.ownerDocument.defaultView ?? null;
   if (!matched || isNodeExcludedInLiveDom(matched, win)) {
     return {

@@ -557,3 +557,60 @@
 .dh-list-candidate-excluded {
   opacity: 0.72;
 }
+
+.dh-table-scroll {
+  overflow-x: auto;
+  border: 1px solid var(--dh-border);
+  border-radius: var(--dh-radius-sm);
+}
+
+.dh-preview-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+  background: var(--dh-input-bg);
+}
+
+.dh-preview-table th,
+.dh-preview-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--dh-border);
+  border-right: 1px solid var(--dh-border);
+  text-align: left;
+  vertical-align: top;
+  max-width: 180px;
+  word-break: break-word;
+}
+
+.dh-preview-table th:last-child,
+.dh-preview-table td:last-child {
+  border-right: none;
+}
+
+.dh-preview-table tr:last-child td {
+  border-bottom: none;
+}
+
+.dh-preview-table th {
+  background: var(--dh-surface-muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.dh-table-type {
+  display: block;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--dh-text-muted);
+}
+
+.dh-table-index {
+  white-space: nowrap;
+  color: var(--dh-text-muted);
+}
+
+.dh-list-cell-issue {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}

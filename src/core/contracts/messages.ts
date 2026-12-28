@@ -20,7 +20,11 @@ import {
   SaveTemplateInputSchema,
   UpdateTemplateInputSchema,
 } from './templates';
-import { ListOverlayMessagesSchema, MAX_LIST_CANDIDATES } from './list';
+import {
+  ListFieldRuleRequestSchema,
+  ListOverlayMessagesSchema,
+  MAX_LIST_CANDIDATES,
+} from './list';
 import { MAX_SELECTOR_LENGTH } from '../extraction/selectorEngine';
 
 export { CaptureModeSchema, CaptureStrategySchema, sanitizePageUrl };
@@ -223,6 +227,21 @@ export const ListOverlayCancelledEventSchema = z.object({
   reason: z.enum(['escape', 'cancel', 'navigation', 'panel-closed', 'lease-expired']).optional(),
 });
 
+export const ResolveListFieldRequestSchema = z.object({
+  type: z.literal('RESOLVE_LIST_FIELD'),
+  selectionRefId: z.string().min(1).max(128),
+  scopeSessionId: z.string().min(1).max(128),
+  context: PageContextTokenSchema,
+});
+
+export const ExtractListRowsRequestSchema = z.object({
+  type: z.literal('EXTRACT_LIST_ROWS'),
+  scopeSessionId: z.string().min(1).max(128),
+  confirmedCandidateIds: z.array(z.string().min(1).max(128)).min(1).max(MAX_LIST_CANDIDATES),
+  fields: z.array(ListFieldRuleRequestSchema).min(1).max(MAX_FIELDS),
+  context: PageContextTokenSchema,
+});
+
 export const RuntimeRequestSchema = z.discriminatedUnion('type', [
   GetContextRequestSchema,
   CaptureTextRequestSchema,
@@ -251,6 +270,8 @@ export const RuntimeRequestSchema = z.discriminatedUnion('type', [
   ClearListOverlayRequestSchema,
   CheckListLeaseRequestSchema,
   ListOverlayCancelledEventSchema,
+  ResolveListFieldRequestSchema,
+  ExtractListRowsRequestSchema,
   StartProbeRequestSchema,
   CancelProbeRequestSchema,
   ProbeCancelledEventSchema,

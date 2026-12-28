@@ -7,6 +7,14 @@ import {
   type ListScanLimitReason,
 } from '../core/extraction/listDetection';
 import { isNodeExcludedInLiveDom } from '../core/extraction/visibility';
+import {
+  extractListRows,
+  resolveRelativeFieldSelector,
+  type ListFieldRule,
+  type ListRowTarget,
+  type ListRowsExtractionResult,
+  type ResolveListFieldResult,
+} from '../core/extraction/listExtraction';
 import { createOwnedHost, isMatchingOverlayToken, removeOwnedHost } from './overlayLifecycle';
 
 export const LIST_OVERLAY_HOST_ID = 'dataharbor-list-overlay-host';
@@ -124,7 +132,20 @@ export interface ListScopeOverlayController {
     removed: boolean;
     reason?: 'token-mismatch';
   };
+  resolveListField: (
+    expectedScopeSessionId: string,
+    targetElement: Element,
+    baseUrl: string,
+  ) => ResolveListFieldResult;
+  extractRows: (
+    expectedScopeSessionId: string,
+    confirmedCandidateIds: string[],
+    fields: ListFieldRule[],
+    baseUrl: string,
+    pageTitle: string,
+  ) => ListRowsExtractionResult | { ok: false; status: 'not-confirmed' | 'stale-context' | 'error'; message: string };
   isOverlayMounted: () => boolean;
+  isScopeConfirmed: () => boolean;
   getBoxCount: () => number;
   getScopeSessionId: () => string | null;
 }
@@ -163,6 +184,8 @@ export function createListScopeOverlayController(
   let scanLimitReason: ListScanLimitReason = null;
   let canStepUp = false;
   let warnings: string[] = [];
+  let isConfirmed = false;
+  let confirmedCandidateIds = new Set<string>();
 
   // Separate WeakRef registry isolated from elementPicker's 32-item Fields registry.
   const trackedCandidates = new Map<string, TrackedCandidate>();
@@ -316,6 +339,8 @@ export function createListScopeOverlayController(
     warnings = [];
     trackedCandidates.clear();
     ancestorTrail = [];
+    isConfirmed = false;
+    confirmedCandidateIds = new Set<string>();
     activeToken = null;
   };
 
@@ -631,6 +656,8 @@ export function createListScopeOverlayController(
     warnings = detected.warnings;
     ancestorTrail = existingTrail;
     sampleCandidateId = nextSampleCandidateId;
+    isConfirmed = false;
+    confirmedCandidateIds = new Set<string>();
 
     for (const [cid, entry] of nextCandidates.entries()) {
       trackedCandidates.set(cid, entry);
@@ -766,7 +793,13 @@ export function createListScopeOverlayController(
       }
 
       if (confirmAndClearOverlay) {
-        // Clear overlay immediately after confirmation while keeping the verified transient scope refs.
+        // Mark scope confirmed on the content side and retain only the exact validated IDs.
+        isConfirmed = true;
+        confirmedCandidateIds = new Set(
+          Array.from(trackedCandidates.values())
+            .filter((c) => c.included && !c.issue)
+            .map((c) => c.candidateId),
+        );
         unmountOverlayOnly();
       } else {
         updateBoxesGeometry();
@@ -785,8 +818,66 @@ export function createListScopeOverlayController(
       const removed = fullCleanup();
       return { ok: true, removed };
     },
+    resolveListField(expectedScopeSessionId, targetElement, baseUrl) {
+      if (!scopeSessionId || scopeSessionId !== expectedScopeSessionId || !isConfirmed) {
+        return { ok: false, status: 'not-confirmed', message: 'scope-not-confirmed' };
+      }
+      const sampleRoot = sampleRef?.deref() ?? null;
+      if (!sampleRoot || !sampleRoot.isConnected) {
+        return { ok: false, status: 'not-confirmed', message: 'sample-removed' };
+      }
+      if (isNodeExcludedInLiveDom(sampleRoot, document.defaultView)) {
+        return { ok: false, status: 'excluded-target', message: 'sample-hidden' };
+      }
+      return resolveRelativeFieldSelector(targetElement, sampleRoot, baseUrl);
+    },
+    extractRows(expectedScopeSessionId, requestedIds, fields, baseUrl, pageTitle) {
+      if (!scopeSessionId || scopeSessionId !== expectedScopeSessionId || !isConfirmed) {
+        return { ok: false, status: 'not-confirmed', message: 'scope-not-confirmed' };
+      }
+      const seenRequested = new Set<string>();
+      for (const id of requestedIds) {
+        if (seenRequested.has(id)) {
+          return { ok: false, status: 'error', message: 'duplicate-candidate-id' };
+        }
+        seenRequested.add(id);
+      }
+      const parent = parentRef?.deref() ?? null;
+      const parentGone = !parent || !parent.isConnected;
+      const win = document.defaultView;
+      const rowTargets: ListRowTarget[] = [];
+
+      for (let i = 0; i < requestedIds.length; i += 1) {
+        const cid = requestedIds[i]!;
+        // Strictly reject unconfirmed, excluded, or newly added IDs not in the confirmed set.
+        if (!confirmedCandidateIds.has(cid)) {
+          rowTargets.push({ rowId: cid, index: i, element: null, issue: 'unconfirmed' });
+          continue;
+        }
+        const tracked = trackedCandidates.get(cid);
+        const el = tracked?.ref.deref() ?? null;
+        if (parentGone || !tracked || !el || !el.isConnected) {
+          rowTargets.push({ rowId: cid, index: i, element: null, issue: 'removed' });
+          continue;
+        }
+        if (el.parentElement !== parent) {
+          rowTargets.push({ rowId: cid, index: i, element: null, issue: 'moved' });
+          continue;
+        }
+        if (isNodeExcludedInLiveDom(el, win)) {
+          rowTargets.push({ rowId: cid, index: i, element: null, issue: 'hidden' });
+          continue;
+        }
+        rowTargets.push({ rowId: cid, index: i, element: el });
+      }
+
+      return extractListRows(rowTargets, fields, baseUrl, pageTitle, scopeSessionId);
+    },
     isOverlayMounted() {
       return Boolean(ownedHost && ownedHost.isConnected);
+    },
+    isScopeConfirmed() {
+      return isConfirmed;
     },
     getBoxCount() {
       return boxElements.size;

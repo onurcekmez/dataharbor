@@ -3505,4 +3505,397 @@ describe('Quick Capture side panel UI', () => {
     expect(clearCalls.length).toBeGreaterThan(clearsBeforeMalformed);
     expect(clearCalls[clearCalls.length - 1]?.requestId).toBe(tok2.requestId);
   });
+
+  it('supports List field editor, rejects outside-card picks, extracts safe row preview, and preserves fields when scope expires', async () => {
+    const snapshot = {
+      scopeSessionId: 'lscope_4b',
+      parentSelector: '#jobs',
+      parentTag: 'section',
+      itemTag: 'article',
+      sampleCandidateId: 'lc_1',
+      candidates: [
+        { candidateId: 'lc_1', index: 0, tagName: 'article', textPreview: 'Card 1', matchStatus: 'matched', included: true, score: 1 },
+        { candidateId: 'lc_2', index: 1, tagName: 'article', textPreview: 'Card 2', matchStatus: 'matched', included: true, score: 0.95 },
+      ],
+      candidateCount: 2,
+      includedCount: 2,
+      ambiguousCount: 0,
+      hiddenSkippedCount: 0,
+      scannedSiblingCount: 2,
+      truncated: false,
+      scanLimitReason: null,
+      maxCandidates: 100,
+      maxSiblingsScanned: 500,
+      canStepUp: false,
+      canStepDown: false,
+      warnings: [],
+    };
+    let allowFieldInside = false;
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; fields?: Array<{ id: string; name: string }> }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 60,
+            frameId: 0,
+            documentId: 'doc-60',
+            pageUrl: 'https://example.com/jobs',
+            sanitizedUrl: 'https://example.com/jobs',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') return Promise.resolve({ ok: true, datasets: [] });
+        if (msg.type === 'LIST_TEMPLATES') return Promise.resolve({ ok: true, templates: [] });
+        if (msg.type === 'START_SELECTION') return Promise.resolve({ ok: true, status: 'active' });
+        if (msg.type === 'DETECT_LIST_SCOPE') return Promise.resolve({ ok: true, status: 'detected', snapshot });
+        if (msg.type === 'REVALIDATE_LIST_SCOPE') return Promise.resolve({ ok: true, status: 'validated', snapshot });
+        if (msg.type === 'RESOLVE_LIST_FIELD') {
+          if (!allowFieldInside) {
+            return Promise.resolve({ ok: false, status: 'outside-sample-card' });
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 'selected',
+            selector: 'h3.title',
+            strategy: 'class',
+            tagName: 'h3',
+            textPreview: 'Frontend',
+            linkUrl: null,
+            imageUrl: null,
+            warnings: ['fragile-selector'],
+            positionalChecks: [],
+          });
+        }
+        if (msg.type === 'EXTRACT_LIST_ROWS') {
+          const fid = msg.fields?.[0]?.id ?? 'f1';
+          const fname = msg.fields?.[0]?.name ?? 'Title';
+          return Promise.resolve({
+            ok: true,
+            status: 'partial-limit',
+            snapshot: {
+              scopeSessionId: 'lscope_4b',
+              pageTitle: 'Jobs',
+              sanitizedUrl: 'https://example.com/jobs',
+              fields: [{ id: fid, name: fname, extractionType: 'visible-text', dataType: 'text' }],
+              rows: [
+                {
+                  rowId: 'lc_1',
+                  index: 0,
+                  status: 'ok',
+                  cells: [{ fieldId: fid, name: fname, extractionType: 'visible-text', dataType: 'text', status: 'ok', matchCount: 1, value: '<script>alert(1)</script> Frontend', rawValue: null, warnings: [] }],
+                },
+                {
+                  rowId: 'lc_2',
+                  index: 1,
+                  status: 'limit-exceeded',
+                  cells: [{ fieldId: fid, name: fname, extractionType: 'visible-text', dataType: 'text', status: 'limit-exceeded', matchCount: 1, value: null, rawValue: '$99', warnings: ['total-size-limit-exceeded'] }],
+                },
+              ],
+              confirmedCount: 2,
+              extractedRowCount: 2,
+              skippedRowCount: 0,
+              missingCellCount: 0,
+              errorCellCount: 1,
+              totalChars: 100000,
+              maxTotalChars: 100000,
+              maxFieldChars: 10000,
+              truncated: true,
+              warnings: ['total-size-limit-exceeded'],
+              extractedAt: '2026-12-28T14:00:00.000Z',
+            },
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('List').click();
+    });
+    await act(async () => {
+      getButton('Pick sample item').click();
+    });
+    const startSample = mockChrome.runtime.sendMessage.mock.calls.find(
+      (c) => (c[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const tokSample = (startSample?.[0] as { context: Record<string, unknown> }).context;
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: tokSample,
+            preview: { selectionRefId: 'ref_ls', selector: '.job', strategy: 'class', status: 'unique', matchCount: 1, matchesTarget: true, tagName: 'article', textPreview: 'Card 1', linkUrl: null, imageUrl: null, warnings: [] },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 60 }, frameId: 0, documentId: 'doc-60' },
+        ),
+      );
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Confirm scope (2)').click();
+    });
+    await flushPromises();
+
+    // Add a list field and attempt picking outside sample card.
+    act(() => {
+      getButton('Add field').click();
+    });
+    expect(container.textContent).not.toContain('Save list');
+    expect(container.textContent).not.toContain('Export CSV');
+
+    await act(async () => {
+      getButton('Pick element').click();
+    });
+    const starts1 = mockChrome.runtime.sendMessage.mock.calls.filter(
+      (c) => (c[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const tokField1 = (starts1[starts1.length - 1]?.[0] as { context: Record<string, unknown> }).context;
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: tokField1,
+            preview: { selectionRefId: 'ref_out', selector: '.other', strategy: 'class', status: 'unique', matchCount: 1, matchesTarget: true, tagName: 'div', textPreview: 'Out', linkUrl: null, imageUrl: null, warnings: [] },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 60 }, frameId: 0, documentId: 'doc-60' },
+        ),
+      );
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Pick an element inside the sample card');
+
+    // Now pick inside sample card and run Extract preview.
+    allowFieldInside = true;
+    await act(async () => {
+      getButton('Pick element').click();
+    });
+    const starts2 = mockChrome.runtime.sendMessage.mock.calls.filter(
+      (c) => (c[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const tokField2 = (starts2[starts2.length - 1]?.[0] as { context: Record<string, unknown> }).context;
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: tokField2,
+            preview: { selectionRefId: 'ref_in', selector: 'h3.title', strategy: 'class', status: 'unique', matchCount: 1, matchesTarget: true, tagName: 'h3', textPreview: 'Frontend', linkUrl: null, imageUrl: null, warnings: [] },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 60 }, frameId: 0, documentId: 'doc-60' },
+        ),
+      );
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    await flushPromises();
+
+    // Untrusted script string must render as plain text, never execute.
+    expect(container.querySelector('script')).toBeNull();
+    expect(container.textContent).toContain('<script>alert(1)</script> Frontend');
+    expect(container.textContent).toContain('Total list character limit (100,000) reached.');
+    expect(container.textContent).toContain('$99');
+
+    // Lease expiry preserves list field definitions while invalidating preview.
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          { type: 'LIST_OVERLAY_CANCELLED', context: tokSample, reason: 'lease-expired' },
+          // @ts-expect-error mock sender
+          { tab: { id: 60 }, frameId: 0, documentId: 'doc-60' },
+        ),
+      );
+    });
+    expect(container.textContent).toContain('Your field definitions were preserved');
+    expect(container.querySelector('table.dh-preview-table')).toBeNull();
+    expect(container.querySelector('[data-list-field-id]')).not.toBeNull();
+  });
+
+  it('rejects EXTRACT_LIST_ROWS response when scopeSessionId, field order, or row IDs mismatch', async () => {
+    const scopeSnap = {
+      scopeSessionId: 'lscope_chk',
+      parentSelector: 'section.jobs',
+      parentTag: 'section',
+      itemTag: 'article',
+      sampleCandidateId: 'lc_1',
+      candidates: [
+        { candidateId: 'lc_1', index: 0, tagName: 'article', textPreview: 'Card 1', matchStatus: 'matched', included: true, score: 1 },
+        { candidateId: 'lc_2', index: 1, tagName: 'article', textPreview: 'Card 2', matchStatus: 'matched', included: true, score: 1 },
+      ],
+      candidateCount: 2,
+      includedCount: 2,
+      ambiguousCount: 0,
+      hiddenSkippedCount: 0,
+      scannedSiblingCount: 2,
+      truncated: false,
+      scanLimitReason: null,
+      maxCandidates: 100,
+      maxSiblingsScanned: 500,
+      canStepUp: false,
+      canStepDown: false,
+      warnings: [],
+    };
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; fields?: Array<{ id: string; name: string }> }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 61,
+            frameId: 0,
+            documentId: 'doc-61',
+            pageUrl: 'https://example.com/jobs',
+            sanitizedUrl: 'https://example.com/jobs',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'START_SELECTION') {
+          return Promise.resolve({ ok: true, status: 'active' });
+        }
+        if (msg.type === 'DETECT_LIST_SCOPE') {
+          return Promise.resolve({ ok: true, status: 'detected', snapshot: scopeSnap });
+        }
+        if (msg.type === 'REVALIDATE_LIST_SCOPE') {
+          return Promise.resolve({ ok: true, status: 'validated', snapshot: scopeSnap });
+        }
+        if (msg.type === 'RESOLVE_LIST_FIELD') {
+          return Promise.resolve({
+            ok: true,
+            status: 'selected',
+            selector: 'h3.title',
+            strategy: 'class',
+            tagName: 'h3',
+            textPreview: 'Frontend',
+            linkUrl: null,
+            imageUrl: null,
+            warnings: [],
+            positionalChecks: [],
+          });
+        }
+        if (msg.type === 'EXTRACT_LIST_ROWS') {
+          const fid = msg.fields?.[0]?.id ?? 'f1';
+          const fname = msg.fields?.[0]?.name ?? 'Title';
+          return Promise.resolve({
+            ok: true,
+            status: 'extracted',
+            snapshot: {
+              scopeSessionId: 'WRONG_SCOPE',
+              pageTitle: 'Jobs',
+              sanitizedUrl: 'https://example.com/jobs',
+              fields: [{ id: fid, name: fname, extractionType: 'visible-text', dataType: 'text' }],
+              rows: [
+                {
+                  rowId: 'lc_1',
+                  index: 0,
+                  status: 'ok',
+                  cells: [{ fieldId: fid, name: fname, extractionType: 'visible-text', dataType: 'text', status: 'ok', matchCount: 1, value: 'SHOULD_NOT_RENDER', rawValue: null, warnings: [] }],
+                },
+                {
+                  rowId: 'lc_2',
+                  index: 1,
+                  status: 'ok',
+                  cells: [{ fieldId: fid, name: fname, extractionType: 'visible-text', dataType: 'text', status: 'ok', matchCount: 1, value: 'ALSO_BAD', rawValue: null, warnings: [] }],
+                },
+              ],
+              confirmedCount: 2,
+              extractedRowCount: 2,
+              skippedRowCount: 0,
+              missingCellCount: 0,
+              errorCellCount: 0,
+              totalChars: 17,
+              maxTotalChars: 100000,
+              maxFieldChars: 10000,
+              truncated: false,
+              warnings: [],
+              extractedAt: '2026-12-28T14:00:00.000Z',
+            },
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+    act(() => {
+      getButton('List').click();
+    });
+    await act(async () => {
+      getButton('Pick sample item').click();
+    });
+    const tokSample = (
+      mockChrome.runtime.sendMessage.mock.calls.find(
+        (c) => (c[0] as { type: string }).type === 'START_SELECTION',
+      )?.[0] as { context: Record<string, unknown> }
+    ).context;
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: tokSample,
+            preview: { selectionRefId: 'ref_ls61', selector: '.job', strategy: 'class', status: 'unique', matchCount: 1, matchesTarget: true, tagName: 'article', textPreview: 'Card 1', linkUrl: null, imageUrl: null, warnings: [] },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 61 }, frameId: 0, documentId: 'doc-61' },
+        ),
+      );
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Confirm scope (2)').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Add field').click();
+    });
+    await act(async () => {
+      getButton('Pick element').click();
+    });
+    const starts = mockChrome.runtime.sendMessage.mock.calls.filter(
+      (c) => (c[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const tokField = (starts[starts.length - 1]?.[0] as { context: Record<string, unknown> }).context;
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: tokField,
+            preview: { selectionRefId: 'ref_in61', selector: 'h3.title', strategy: 'class', status: 'unique', matchCount: 1, matchesTarget: true, tagName: 'h3', textPreview: 'Frontend', linkUrl: null, imageUrl: null, warnings: [] },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 61 }, frameId: 0, documentId: 'doc-61' },
+        ),
+      );
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    await flushPromises();
+
+    expect(container.querySelector('table.dh-preview-table')).toBeNull();
+    expect(container.textContent).not.toContain('SHOULD_NOT_RENDER');
+    expect(container.textContent).toContain(
+      'List extraction response did not match the requested scope, fields, or rows.',
+    );
+  });
 });
