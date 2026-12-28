@@ -7,7 +7,9 @@ import {
 import type {
   Dataset,
   FieldsDataset,
+  ListDataset,
   StoredFieldsRecord,
+  StoredListRecord,
   StoredRecord,
   StoredTextRecord,
 } from '../../src/core/contracts/storage';
@@ -193,5 +195,96 @@ describe('export formatters', () => {
     expect(() => formatExportJson(fieldsDataset, [mismatched], 'dataset')).toThrow(
       'dataset-record-kind-mismatch',
     );
+  });
+
+  it('formats List v1 JSON and Markdown exports with row order, safe fencing, and no internal metadata', () => {
+    const listDataset: ListDataset = {
+      id: 'ds_list',
+      schemaVersion: 1,
+      name: 'Jobs List',
+      normalizedKey: 'list:jobs list',
+      kind: 'list',
+      columns: [
+        { id: 'c_role', name: 'Role', extractionType: 'visible-text', dataType: 'text' },
+        { id: 'c_pay', name: 'Pay', extractionType: 'visible-text', dataType: 'number', numberLocale: 'en' },
+      ],
+      recordCount: 2,
+      createdAt: '2026-12-28T15:00:00.000Z',
+      updatedAt: '2026-12-28T15:01:00.000Z',
+    };
+    const listRecords: StoredListRecord[] = [
+      {
+        id: 'rec_l1',
+        schemaVersion: 1,
+        recordKind: 'list',
+        datasetId: 'ds_list',
+        runId: 'run_list_secret',
+        operationId: 'lrow:lop_secret:0',
+        batchOperationId: 'lop_secret',
+        rowIndex: 0,
+        payloadHash: 'hash_list_secret',
+        mode: 'list',
+        title: 'Jobs Page',
+        values: [
+          { fieldId: 'c_role', value: '```md\nEngineer', status: 'ok', rawValue: null, warnings: [] },
+          { fieldId: 'c_pay', value: null, status: 'invalid-number', rawValue: '$120k', warnings: ['invalid-number'] },
+        ],
+        warnings: [],
+        provenance: {
+          sanitizedUrl: 'https://example.com/jobs',
+          capturedAt: '2026-12-28T15:00:00.000Z',
+          savedAt: '2026-12-28T15:01:00.000Z',
+        },
+      },
+      {
+        id: 'rec_l2',
+        schemaVersion: 1,
+        recordKind: 'list',
+        datasetId: 'ds_list',
+        runId: 'run_list_secret',
+        operationId: 'lrow:lop_secret:2',
+        batchOperationId: 'lop_secret',
+        rowIndex: 2,
+        payloadHash: 'hash_list_secret',
+        mode: 'list',
+        title: 'Jobs Page',
+        values: [
+          { fieldId: 'c_role', value: 'Analyst', status: 'ok', rawValue: null, warnings: [] },
+          { fieldId: 'c_pay', value: 95000, status: 'ok', rawValue: null, warnings: [] },
+        ],
+        warnings: [],
+        provenance: {
+          sanitizedUrl: 'https://example.com/jobs',
+          capturedAt: '2026-12-28T15:00:00.000Z',
+          savedAt: '2026-12-28T15:01:00.000Z',
+        },
+      },
+    ];
+
+    const rawJson = formatExportJson(listDataset, listRecords, 'dataset', '2026-12-28T15:05:00.000Z');
+    const parsed = JSON.parse(rawJson);
+    expect(parsed.schemaVersion).toBe(1);
+    expect(parsed.dataset.kind).toBe('list');
+    expect(parsed.records.map((r: { rowIndex: number }) => r.rowIndex)).toEqual([0, 2]);
+    expect(parsed.records[0].values[1]).toMatchObject({ value: null, status: 'invalid-number', rawValue: '$120k' });
+    expect(rawJson).not.toContain('lop_secret');
+    expect(rawJson).not.toContain('batchOperationId');
+    expect(rawJson).not.toContain('run_list_secret');
+    expect(rawJson).not.toContain('hash_list_secret');
+
+    const md = formatExportMarkdown(listDataset, listRecords, 'dataset', '2026-12-28T15:05:00.000Z');
+    expect(md).toContain('- Dataset kind: list');
+    expect(md).toContain('- Schema version: 1');
+    expect(md).toContain('## Row 1 — Jobs Page');
+    expect(md).toContain('## Row 3 — Jobs Page');
+    expect(md).toContain('````text');
+    expect(md).toContain('$120k');
+    expect(md).not.toContain('lop_secret');
+
+    // Single-record scope export works cleanly.
+    const single = JSON.parse(formatExportJson(listDataset, [listRecords[1]!], 'record', '2026-12-28T15:05:00.000Z'));
+    expect(single.scope).toBe('record');
+    expect(single.records.length).toBe(1);
+    expect(single.records[0].rowIndex).toBe(2);
   });
 });

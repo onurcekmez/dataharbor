@@ -17,6 +17,7 @@ import {
   ListDatasetsResponseSchema,
   ListRecordsResponseSchema,
   SaveFieldsRecordResponseSchema,
+  SaveListBatchResponseSchema,
   SaveTextRecordResponseSchema,
 } from '../src/core/contracts/storage';
 import {
@@ -46,6 +47,7 @@ import {
   listTemplates,
   getTemplateById,
   saveFieldsRecord,
+  saveListBatch,
   saveTemplate,
   saveTextRecord,
   updateTemplate,
@@ -2078,6 +2080,22 @@ export default defineBackground(() => {
         .catch((error) =>
           sendResponse(
             SaveFieldsRecordResponseSchema.parse({
+              ok: false,
+              status: 'storage-error',
+              operationId: request.payload.operationId,
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'SAVE_LIST_BATCH') {
+      saveListBatch(request.payload)
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            SaveListBatchResponseSchema.parse({
               ok: false,
               status: 'storage-error',
               operationId: request.payload.operationId,

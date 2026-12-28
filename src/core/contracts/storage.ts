@@ -9,6 +9,7 @@ import {
   type FieldValueStatus,
   type NumberLocale,
 } from '../extraction/fieldExtraction';
+import { MAX_LIST_CANDIDATES } from '../extraction/listDetection';
 import { TemplateProvenanceSchema } from './templates';
 
 export const CaptureModeSchema = z.enum(['page', 'selection']);
@@ -51,16 +52,19 @@ function hasUnsafeUrlScheme(raw: string): boolean {
 
 /** IndexedDB migration version (independent from export format versions). */
 export const STORAGE_SCHEMA_VERSION = 2;
+/** Independent list entity and export contract versions (DB stays at v3). */
+export const LIST_ENTITY_SCHEMA_VERSION = 1;
 /** Independent export contract versions so DB migrations never bump exports silently. */
 export const TEXT_EXPORT_SCHEMA_VERSION = 1;
 export const FIELDS_EXPORT_SCHEMA_VERSION = 2;
+export const LIST_EXPORT_SCHEMA_VERSION = 1;
 export const MAX_DATASET_NAME_CHARS = 120;
 export const MAX_STORED_TEXT_CHARS = 100_000;
 
-export const DatasetKindSchema = z.enum(['text', 'fields']);
+export const DatasetKindSchema = z.enum(['text', 'fields', 'list']);
 export type DatasetKind = z.infer<typeof DatasetKindSchema>;
 
-export const RecordKindSchema = z.enum(['text', 'fields']);
+export const RecordKindSchema = z.enum(['text', 'fields', 'list']);
 export type RecordKind = z.infer<typeof RecordKindSchema>;
 
 const StoredExtractionTypeSchema = z.enum([
@@ -199,9 +203,23 @@ export const FieldsDatasetSchema = z.object({
 });
 export type FieldsDataset = z.infer<typeof FieldsDatasetSchema>;
 
+export const ListDatasetSchema = z.object({
+  id: z.string().min(1),
+  schemaVersion: z.literal(LIST_ENTITY_SCHEMA_VERSION),
+  name: z.string().min(1).max(MAX_DATASET_NAME_CHARS),
+  normalizedKey: z.string().min(1),
+  kind: z.literal('list'),
+  columns: z.array(FieldColumnSchema).min(1).max(MAX_FIELDS),
+  recordCount: z.number().int().nonnegative(),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+export type ListDataset = z.infer<typeof ListDatasetSchema>;
+
 export const DatasetSchema = z.discriminatedUnion('kind', [
   TextDatasetSchema,
   FieldsDatasetSchema,
+  ListDatasetSchema,
 ]);
 export type Dataset = z.infer<typeof DatasetSchema>;
 
@@ -264,9 +282,34 @@ export const StoredFieldsRecordSchema = z.object({
 });
 export type StoredFieldsRecord = z.infer<typeof StoredFieldsRecordSchema>;
 
+/**
+ * Stored list row records exclude candidateId, scopeSessionId, selectionRefId,
+ * CSS selectors, positional guards, raw page URLs, and transient browser context tokens.
+ * `operationId` holds a deterministic per-row key for the existing unique IndexedDB index;
+ * `batchOperationId` links back to the batch `Run.operationId`.
+ */
+export const StoredListRecordSchema = z.object({
+  id: z.string().min(1),
+  schemaVersion: z.literal(LIST_ENTITY_SCHEMA_VERSION),
+  recordKind: z.literal('list'),
+  datasetId: z.string().min(1),
+  runId: z.string().min(1),
+  operationId: z.string().min(1),
+  batchOperationId: z.string().min(1),
+  rowIndex: z.number().int().nonnegative().max(MAX_LIST_CANDIDATES - 1),
+  payloadHash: z.string().min(1),
+  mode: z.literal('list'),
+  title: z.string(),
+  values: z.array(StoredFieldValueSchema).min(1).max(MAX_FIELDS),
+  warnings: z.array(z.string()).max(20),
+  provenance: RecordProvenanceSchema,
+});
+export type StoredListRecord = z.infer<typeof StoredListRecordSchema>;
+
 export const StoredRecordSchema = z.discriminatedUnion('recordKind', [
   StoredTextRecordSchema,
   StoredFieldsRecordSchema,
+  StoredListRecordSchema,
 ]);
 export type StoredRecord = z.infer<typeof StoredRecordSchema>;
 
@@ -278,7 +321,7 @@ export const RunSchema = z.object({
   datasetId: z.string().min(1),
   operationId: z.string().min(1),
   payloadHash: z.string().min(1),
-  mode: z.enum(['page', 'selection', 'fields']),
+  mode: z.enum(['page', 'selection', 'fields', 'list']),
   status: RunStatusSchema,
   recordCount: z.number().int().nonnegative(),
   createdAt: z.string().min(1),
@@ -315,6 +358,207 @@ export const SaveTextRecordInputSchema = z.object({
 });
 export type SaveTextRecordInput = z.infer<typeof SaveTextRecordInputSchema>;
 
+function validateStructuredFieldValues(
+  columns: ReadonlyArray<FieldColumn>,
+  values: ReadonlyArray<StoredFieldValue>,
+  pathPrefix: ReadonlyArray<string | number>,
+  ctx: z.RefinementCtx,
+): { ok: true; totalChars: number; meaningfulOkCount: number; meaningfulRawNumberCount: number } | { ok: false } {
+  if (columns.length !== values.length) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'column-value-length-mismatch',
+      path: [...pathPrefix],
+    });
+    return { ok: false };
+  }
+
+  let totalChars = 0;
+  let meaningfulOkCount = 0;
+  let meaningfulRawNumberCount = 0;
+
+  for (let i = 0; i < columns.length; i += 1) {
+    const col = columns[i]!;
+    const val = values[i]!;
+    if (val.fieldId !== col.id) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'field-id-mismatch',
+        path: [...pathPrefix, i, 'fieldId'],
+      });
+      return { ok: false };
+    }
+
+    const isUrlSource =
+      col.dataType === 'url' ||
+      col.extractionType === 'link-url' ||
+      col.extractionType === 'image-url';
+
+    if (val.rawValue !== null) {
+      if (val.rawValue.length > MAX_FIELD_VALUE_CHARS) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'value-too-large',
+          path: [...pathPrefix, i, 'rawValue'],
+        });
+        return { ok: false };
+      }
+      if (isUrlSource) {
+        if (hasUnsafeUrlScheme(val.rawValue)) {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'unsafe-raw-url',
+            path: [...pathPrefix, i, 'rawValue'],
+          });
+          return { ok: false };
+        }
+        if (EXPLICIT_HTTP_URL_PATTERN.test(val.rawValue.trim())) {
+          const safeRaw = sanitizePageUrl(val.rawValue);
+          if (!safeRaw || safeRaw !== val.rawValue) {
+            ctx.addIssue({
+              code: 'custom',
+              message: 'unsanitized-raw-url',
+              path: [...pathPrefix, i, 'rawValue'],
+            });
+            return { ok: false };
+          }
+        }
+      }
+      totalChars += val.rawValue.length;
+    }
+
+    if (val.status === 'ok') {
+      if (val.value === null) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'ok-value-null',
+          path: [...pathPrefix, i, 'value'],
+        });
+        return { ok: false };
+      }
+      if (val.rawValue !== null) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'ok-value-has-raw',
+          path: [...pathPrefix, i, 'rawValue'],
+        });
+        return { ok: false };
+      }
+      if (col.dataType === 'number') {
+        if (
+          typeof val.value !== 'number' ||
+          !Number.isFinite(val.value) ||
+          Math.abs(val.value) > Number.MAX_SAFE_INTEGER
+        ) {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'invalid-typed-number',
+            path: [...pathPrefix, i, 'value'],
+          });
+          return { ok: false };
+        }
+        totalChars += String(val.value).length;
+        meaningfulOkCount += 1;
+      } else if (isUrlSource) {
+        if (typeof val.value !== 'string') {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'invalid-typed-url',
+            path: [...pathPrefix, i, 'value'],
+          });
+          return { ok: false };
+        }
+        const safe = sanitizePageUrl(val.value);
+        if (!safe || safe !== val.value) {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'unsanitized-url-value',
+            path: [...pathPrefix, i, 'value'],
+          });
+          return { ok: false };
+        }
+        if (val.value.length > MAX_FIELD_VALUE_CHARS) {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'value-too-large',
+            path: [...pathPrefix, i, 'value'],
+          });
+          return { ok: false };
+        }
+        totalChars += val.value.length;
+        meaningfulOkCount += 1;
+      } else {
+        if (typeof val.value !== 'string') {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'invalid-typed-text',
+            path: [...pathPrefix, i, 'value'],
+          });
+          return { ok: false };
+        }
+        if (val.value.length > MAX_FIELD_VALUE_CHARS) {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'value-too-large',
+            path: [...pathPrefix, i, 'value'],
+          });
+          return { ok: false };
+        }
+        if (val.value.trim().length > 0) {
+          meaningfulOkCount += 1;
+        }
+        totalChars += val.value.length;
+      }
+    } else {
+      if (val.value !== null) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'non-ok-value-must-be-null',
+          path: [...pathPrefix, i, 'value'],
+        });
+        return { ok: false };
+      }
+      if (val.status === 'invalid-number') {
+        if (col.dataType !== 'number') {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'status-type-mismatch',
+            path: [...pathPrefix, i, 'status'],
+          });
+          return { ok: false };
+        }
+        if (val.rawValue === null || val.rawValue.trim().length === 0) {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'missing-raw-value',
+            path: [...pathPrefix, i, 'rawValue'],
+          });
+          return { ok: false };
+        }
+        meaningfulRawNumberCount += 1;
+      } else if (val.status === 'invalid-url') {
+        if (!isUrlSource) {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'status-type-mismatch',
+            path: [...pathPrefix, i, 'status'],
+          });
+          return { ok: false };
+        }
+      } else if (val.rawValue !== null) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'unexpected-raw-value',
+          path: [...pathPrefix, i, 'rawValue'],
+        });
+        return { ok: false };
+      }
+    }
+  }
+
+  return { ok: true, totalChars, meaningfulOkCount, meaningfulRawNumberCount };
+}
+
 export const SaveFieldsRecordInputSchema = z
   .object({
     operationId: z.string().min(1).max(128),
@@ -333,133 +577,112 @@ export const SaveFieldsRecordInputSchema = z
       ctx.addIssue({ code: 'custom', message: colErr, path: ['columns'] });
       return;
     }
-    if (data.columns.length !== data.values.length) {
-      ctx.addIssue({ code: 'custom', message: 'column-value-length-mismatch', path: ['values'] });
+    const rowCheck = validateStructuredFieldValues(data.columns, data.values, ['values'], ctx);
+    if (!rowCheck.ok) {
       return;
     }
-
-    let totalChars = 0;
-    let meaningfulCount = 0;
-
-    for (let i = 0; i < data.columns.length; i += 1) {
-      const col = data.columns[i]!;
-      const val = data.values[i]!;
-      if (val.fieldId !== col.id) {
-        ctx.addIssue({ code: 'custom', message: 'field-id-mismatch', path: ['values', i, 'fieldId'] });
-        return;
-      }
-
-      const isUrlSource =
-        col.dataType === 'url' ||
-        col.extractionType === 'link-url' ||
-        col.extractionType === 'image-url';
-
-      if (val.rawValue !== null) {
-        if (val.rawValue.length > MAX_FIELD_VALUE_CHARS) {
-          ctx.addIssue({ code: 'custom', message: 'value-too-large', path: ['values', i, 'rawValue'] });
-          return;
-        }
-        if (isUrlSource) {
-          if (hasUnsafeUrlScheme(val.rawValue)) {
-            ctx.addIssue({ code: 'custom', message: 'unsafe-raw-url', path: ['values', i, 'rawValue'] });
-            return;
-          }
-          if (EXPLICIT_HTTP_URL_PATTERN.test(val.rawValue.trim())) {
-            const safeRaw = sanitizePageUrl(val.rawValue);
-            if (!safeRaw || safeRaw !== val.rawValue) {
-              ctx.addIssue({ code: 'custom', message: 'unsanitized-raw-url', path: ['values', i, 'rawValue'] });
-              return;
-            }
-          }
-        }
-        totalChars += val.rawValue.length;
-      }
-
-      if (val.status === 'ok') {
-        if (val.value === null) {
-          ctx.addIssue({ code: 'custom', message: 'ok-value-null', path: ['values', i, 'value'] });
-          return;
-        }
-        if (val.rawValue !== null) {
-          ctx.addIssue({ code: 'custom', message: 'ok-value-has-raw', path: ['values', i, 'rawValue'] });
-          return;
-        }
-        if (col.dataType === 'number') {
-          if (
-            typeof val.value !== 'number' ||
-            !Number.isFinite(val.value) ||
-            Math.abs(val.value) > Number.MAX_SAFE_INTEGER
-          ) {
-            ctx.addIssue({ code: 'custom', message: 'invalid-typed-number', path: ['values', i, 'value'] });
-            return;
-          }
-          totalChars += String(val.value).length;
-          meaningfulCount += 1;
-        } else if (isUrlSource) {
-          if (typeof val.value !== 'string') {
-            ctx.addIssue({ code: 'custom', message: 'invalid-typed-url', path: ['values', i, 'value'] });
-            return;
-          }
-          const safe = sanitizePageUrl(val.value);
-          if (!safe || safe !== val.value) {
-            ctx.addIssue({ code: 'custom', message: 'unsanitized-url-value', path: ['values', i, 'value'] });
-            return;
-          }
-          if (val.value.length > MAX_FIELD_VALUE_CHARS) {
-            ctx.addIssue({ code: 'custom', message: 'value-too-large', path: ['values', i, 'value'] });
-            return;
-          }
-          totalChars += val.value.length;
-          meaningfulCount += 1;
-        } else {
-          if (typeof val.value !== 'string') {
-            ctx.addIssue({ code: 'custom', message: 'invalid-typed-text', path: ['values', i, 'value'] });
-            return;
-          }
-          if (val.value.length > MAX_FIELD_VALUE_CHARS) {
-            ctx.addIssue({ code: 'custom', message: 'value-too-large', path: ['values', i, 'value'] });
-            return;
-          }
-          if (val.value.trim().length > 0) {
-            meaningfulCount += 1;
-          }
-          totalChars += val.value.length;
-        }
-      } else {
-        if (val.value !== null) {
-          ctx.addIssue({ code: 'custom', message: 'non-ok-value-must-be-null', path: ['values', i, 'value'] });
-          return;
-        }
-        if (val.status === 'invalid-number') {
-          if (col.dataType !== 'number') {
-            ctx.addIssue({ code: 'custom', message: 'status-type-mismatch', path: ['values', i, 'status'] });
-            return;
-          }
-          if (val.rawValue === null || val.rawValue.trim().length === 0) {
-            ctx.addIssue({ code: 'custom', message: 'missing-raw-value', path: ['values', i, 'rawValue'] });
-            return;
-          }
-        } else if (val.status === 'invalid-url') {
-          if (!isUrlSource) {
-            ctx.addIssue({ code: 'custom', message: 'status-type-mismatch', path: ['values', i, 'status'] });
-            return;
-          }
-        } else if (val.rawValue !== null) {
-          ctx.addIssue({ code: 'custom', message: 'unexpected-raw-value', path: ['values', i, 'rawValue'] });
-          return;
-        }
-      }
-    }
-
-    if (totalChars > MAX_TOTAL_EXTRACTED_CHARS) {
+    if (rowCheck.totalChars > MAX_TOTAL_EXTRACTED_CHARS) {
       ctx.addIssue({ code: 'custom', message: 'total-size-limit-exceeded', path: ['values'] });
       return;
     }
-    if (meaningfulCount === 0) {
+    // Preserve existing Fields rule strictly: at least one valid `ok` typed value is required.
+    if (rowCheck.meaningfulOkCount === 0) {
       ctx.addIssue({ code: 'custom', message: 'empty-structured-record', path: ['values'] });
     }
   });
 export type SaveFieldsRecordInput = z.infer<typeof SaveFieldsRecordInputSchema>;
+
+const StrictFieldColumnSchema = FieldColumnSchema.strict();
+const StrictStoredFieldValueSchema = StoredFieldValueSchema.strict();
+
+export const SaveListBatchRowInputSchema = z
+  .object({
+    rowIndex: z.number().int().nonnegative().max(MAX_LIST_CANDIDATES - 1),
+    values: z.array(StrictStoredFieldValueSchema).min(1).max(MAX_FIELDS),
+    warnings: z.array(z.string()).max(20),
+  })
+  .strict();
+export type SaveListBatchRowInput = z.infer<typeof SaveListBatchRowInputSchema>;
+
+export const SaveListBatchInputSchema = z
+  .object({
+    operationId: z.string().min(1).max(128),
+    target: SaveTargetSchema,
+    title: z.string().max(1000),
+    columns: z.array(StrictFieldColumnSchema).min(1).max(MAX_FIELDS),
+    rows: z.array(SaveListBatchRowInputSchema).min(1).max(MAX_LIST_CANDIDATES),
+    confirmedCount: z.number().int().min(1).max(MAX_LIST_CANDIDATES),
+    skippedCount: z.number().int().min(0).max(MAX_LIST_CANDIDATES),
+    warnings: z.array(z.string()).max(20),
+    sanitizedUrl: z.string().nullable(),
+    capturedAt: z.string().min(1),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    const colErr = validateFieldColumnsUnique(data.columns);
+    if (colErr) {
+      ctx.addIssue({ code: 'custom', message: colErr, path: ['columns'] });
+      return;
+    }
+    if (data.confirmedCount !== data.rows.length + data.skippedCount) {
+      ctx.addIssue({ code: 'custom', message: 'batch-count-mismatch', path: ['confirmedCount'] });
+      return;
+    }
+    if (data.sanitizedUrl !== null) {
+      const safeProvenance = sanitizePageUrl(data.sanitizedUrl);
+      if (!safeProvenance || safeProvenance !== data.sanitizedUrl) {
+        ctx.addIssue({ code: 'custom', message: 'unsanitized-provenance-url', path: ['sanitizedUrl'] });
+        return;
+      }
+    }
+
+    let totalChars = 0;
+    let prevRowIndex = -1;
+    const seenRowIndices = new Set<number>();
+
+    for (let r = 0; r < data.rows.length; r += 1) {
+      const row = data.rows[r]!;
+      if (row.rowIndex >= data.confirmedCount) {
+        ctx.addIssue({ code: 'custom', message: 'row-index-out-of-range', path: ['rows', r, 'rowIndex'] });
+        return;
+      }
+      if (seenRowIndices.has(row.rowIndex)) {
+        ctx.addIssue({ code: 'custom', message: 'duplicate-row-index', path: ['rows', r, 'rowIndex'] });
+        return;
+      }
+      if (row.rowIndex <= prevRowIndex) {
+        ctx.addIssue({ code: 'custom', message: 'unsorted-row-index', path: ['rows', r, 'rowIndex'] });
+        return;
+      }
+      seenRowIndices.add(row.rowIndex);
+      prevRowIndex = row.rowIndex;
+
+      const rowCheck = validateStructuredFieldValues(
+        data.columns,
+        row.values,
+        ['rows', r, 'values'],
+        ctx,
+      );
+      if (!rowCheck.ok) {
+        return;
+      }
+      if (rowCheck.meaningfulOkCount === 0 && rowCheck.meaningfulRawNumberCount === 0) {
+        ctx.addIssue({ code: 'custom', message: 'empty-list-row', path: ['rows', r, 'values'] });
+        return;
+      }
+      totalChars += rowCheck.totalChars;
+      if (totalChars > MAX_TOTAL_EXTRACTED_CHARS) {
+        ctx.addIssue({ code: 'custom', message: 'total-size-limit-exceeded', path: ['rows'] });
+        return;
+      }
+    }
+  });
+export type SaveListBatchInput = z.infer<typeof SaveListBatchInputSchema>;
+
+/** Deterministic per-row unique key preserving the existing IndexedDB `records.&operationId` index. */
+export function deriveListRowOperationId(batchOperationId: string, rowIndex: number): string {
+  return `lrow:${batchOperationId}:${rowIndex}`;
+}
 
 export const SaveRecordResultStatusSchema = z.enum([
   'saved',
@@ -489,6 +712,83 @@ export type SaveTextRecordResponse = z.infer<typeof SaveTextRecordResponseSchema
 
 export const SaveFieldsRecordResponseSchema = SaveTextRecordResponseSchema;
 export type SaveFieldsRecordResponse = SaveTextRecordResponse;
+
+export const SaveListBatchResponseSchema = z.object({
+  ok: z.boolean(),
+  status: SaveRecordResultStatusSchema,
+  operationId: z.string().min(1),
+  alreadySaved: z.boolean().optional(),
+  dataset: DatasetSchema.optional(),
+  run: RunSchema.optional(),
+  records: z.array(StoredListRecordSchema).optional(),
+  savedCount: z.number().int().nonnegative().optional(),
+  skippedCount: z.number().int().nonnegative().optional(),
+  existingDatasetId: z.string().optional(),
+  message: z.string().optional(),
+});
+export type SaveListBatchResponse = z.infer<typeof SaveListBatchResponseSchema>;
+
+/**
+ * Verifies full consistency of a successful SAVE_LIST_BATCH response against the
+ * immutable request snapshot before clearing `pendingSave` or marking the dataset saved.
+ */
+export function validateSaveListBatchSuccessResponse(
+  response: SaveListBatchResponse,
+  payload: SaveListBatchInput,
+): boolean {
+  if (!response.ok || response.status !== 'saved') {
+    return false;
+  }
+  if (response.operationId !== payload.operationId) {
+    return false;
+  }
+  const { dataset, run, records } = response;
+  if (!dataset || dataset.kind !== 'list' || !run || !records) {
+    return false;
+  }
+  if (payload.target.kind === 'existing') {
+    if (dataset.id !== payload.target.datasetId) {
+      return false;
+    }
+  } else {
+    const expectedKey = buildDatasetNormalizedKey('list', normalizeDatasetName(payload.target.name));
+    if (dataset.normalizedKey !== expectedKey) {
+      return false;
+    }
+  }
+  if (!areFieldSchemasCompatible(dataset.columns, payload.columns)) {
+    return false;
+  }
+  if (
+    run.recordKind !== 'list' ||
+    run.mode !== 'list' ||
+    run.datasetId !== dataset.id ||
+    run.operationId !== payload.operationId ||
+    run.recordCount !== payload.rows.length
+  ) {
+    return false;
+  }
+  if (response.savedCount !== payload.rows.length || records.length !== payload.rows.length) {
+    return false;
+  }
+  for (let i = 0; i < payload.rows.length; i += 1) {
+    const expRow = payload.rows[i]!;
+    const gotRec = records[i]!;
+    if (
+      gotRec.recordKind !== 'list' ||
+      gotRec.datasetId !== dataset.id ||
+      gotRec.runId !== run.id ||
+      gotRec.batchOperationId !== payload.operationId ||
+      gotRec.payloadHash !== run.payloadHash ||
+      gotRec.rowIndex !== expRow.rowIndex ||
+      gotRec.operationId !== deriveListRowOperationId(payload.operationId, expRow.rowIndex) ||
+      gotRec.values.length !== payload.columns.length
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export const ListDatasetsResponseSchema = z.object({
   ok: z.boolean(),
@@ -575,4 +875,28 @@ export async function computeFieldsSavePayloadHash(input: SaveFieldsRecordInput)
     };
   }
   return digestCanonical(JSON.stringify(canonicalObj));
+}
+
+export async function computeListSavePayloadHash(input: SaveListBatchInput): Promise<string> {
+  const canonical = JSON.stringify({
+    recordKind: 'list',
+    target:
+      input.target.kind === 'existing'
+        ? { kind: 'existing', datasetId: input.target.datasetId }
+        : { kind: 'new', name: normalizeDatasetName(input.target.name) },
+    title: input.title,
+    columns: normalizeFieldColumns(input.columns),
+    confirmedCount: input.confirmedCount,
+    savedCount: input.rows.length,
+    skippedCount: input.skippedCount,
+    rows: input.rows.map((row) => ({
+      rowIndex: row.rowIndex,
+      values: row.values,
+      warnings: row.warnings,
+    })),
+    warnings: input.warnings,
+    sanitizedUrl: sanitizeStoredProvenanceUrl(input.sanitizedUrl),
+    capturedAt: input.capturedAt,
+  });
+  return digestCanonical(canonical);
 }

@@ -22,7 +22,6 @@ import {
   ResolveListFieldResponseSchema,
   hasDuplicateIds,
   validateListRowsPreviewSnapshot,
-  type ListRowsPreviewSnapshot,
 } from '../../src/core/contracts/list';
 import {
   MAX_FIELDS,
@@ -38,14 +37,18 @@ import {
   MAX_DATASET_NAME_CHARS,
   MAX_STORED_TEXT_CHARS,
   SaveFieldsRecordResponseSchema,
+  SaveListBatchResponseSchema,
   SaveTextRecordResponseSchema,
   areFieldSchemasCompatible,
   normalizeDatasetName,
   normalizeFieldColumns,
+  validateSaveListBatchSuccessResponse,
   type Dataset,
   type FieldColumn,
   type FieldsDataset,
+  type ListDataset,
   type SaveFieldsRecordInput,
+  type SaveListBatchInput,
   type SaveTextRecordInput,
   type TextDataset,
 } from '../../src/core/contracts/storage';
@@ -70,7 +73,10 @@ import { applyTheme, saveTheme, type ThemeMode } from '../../src/ui/theme';
 import { DatasetsView } from '../../src/ui/DatasetsView';
 import {
   ListScopeView,
+  NEW_LIST_DATASET_VALUE,
+  computeListBatchDraft,
   type ListFieldDraft,
+  type ListRowPreviewState,
   type ListScopeState,
 } from '../../src/ui/ListScopeView';
 import { TemplatesView, type TemplateEditDraft } from '../../src/ui/TemplatesView';
@@ -206,12 +212,22 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const [listClearFailed, setListClearFailed] = useState(false);
   const [listFields, setListFields] = useState<ListFieldDraft[]>([]);
   const [pickingListFieldId, setPickingListFieldId] = useState<string | null>(null);
-  const [listRowPreview, setListRowPreview] = useState<ListRowsPreviewSnapshot | null>(null);
-  const [listRowPreviewOutdated, setListRowPreviewOutdated] = useState(false);
+  const [listRowPreviewState, setListRowPreviewState] = useState<ListRowPreviewState | null>(null);
+  const [selectedListTarget, setSelectedListTarget] = useState<string>(NEW_LIST_DATASET_VALUE);
+  const [newListDatasetName, setNewListDatasetName] = useState('');
+  const [savingList, setSavingList] = useState(false);
+  const [listSaveFeedback, setListSaveFeedback] = useState<{
+    kind: 'success' | 'error';
+    message: string;
+    existingDatasetId?: string;
+  } | null>(null);
   const [listExtractingRows, setListExtractingRows] = useState(false);
   const [listFieldsError, setListFieldsError] = useState<string | null>(null);
 
   const sessionGenRef = useRef(0);
+  const listPreviewEpochRef = useRef(0);
+  const listRowPreviewStateRef = useRef<ListRowPreviewState | null>(listRowPreviewState);
+  listRowPreviewStateRef.current = listRowPreviewState;
   const activeOpIdRef = useRef<string | null>(null);
   const activeTabIdRef = useRef<number | null>(null);
   const previewEpochRef = useRef(0);
@@ -336,8 +352,10 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         ? { ...prev, isStale: true, isConfirmed: false, confirmedCount: null, confirmedCandidateIds: [] }
         : null,
     );
-    setListRowPreview(null);
-    setListRowPreviewOutdated(false);
+    // Preserve any reviewed list preview and immutable pendingSave across navigation/refresh.
+    setListRowPreviewState((prev) =>
+      prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+    );
     setFields((prev) =>
       prev.map((field) => ({
         ...field,
@@ -563,12 +581,15 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             setListExtractingRows(false);
             setPickingListFieldId(null);
             setListScope(null);
-            setListRowPreview(null);
-            setListRowPreviewOutdated(false);
+            setListRowPreviewState((prev) =>
+              prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+            );
             setListStatus(
-              reason === 'lease-expired'
-                ? t('list.overlayLeaseExpiredStatus')
-                : t('list.overlayCancelledStatus'),
+              listRowPreviewStateRef.current
+                ? t('listSave.scopeExpiredPreserved')
+                : reason === 'lease-expired'
+                  ? t('list.overlayLeaseExpiredStatus')
+                  : t('list.overlayCancelledStatus'),
             );
           }
         }
@@ -2626,7 +2647,11 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     void refreshTemplates();
   };
 
-  const handleClearListOverlay = async (): Promise<boolean> => {
+  const handleClearListOverlay = async (preservePreview = false): Promise<boolean> => {
+    const hasPendingSave = Boolean(listRowPreviewStateRef.current?.pendingSave);
+    if (savingList || (hasPendingSave && !preservePreview)) {
+      return false;
+    }
     const token = activeListTokenRef.current;
     listOpSeqRef.current += 1;
     listExtractOpSeqRef.current += 1;
@@ -2634,8 +2659,15 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     if (!token) {
       setListClearFailed(false);
       setListScope(null);
-      setListRowPreview(null);
-      setListRowPreviewOutdated(false);
+      if (preservePreview || hasPendingSave) {
+        setListRowPreviewState((prev) =>
+          prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+        );
+      } else {
+        listPreviewEpochRef.current += 1;
+        setListRowPreviewState(null);
+        setListSaveFeedback(null);
+      }
       setListError(null);
       setListStatus(null);
       return true;
@@ -2651,8 +2683,15 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         }
         setListClearFailed(false);
         setListScope(null);
-        setListRowPreview(null);
-        setListRowPreviewOutdated(false);
+        if (preservePreview || Boolean(listRowPreviewStateRef.current?.pendingSave)) {
+          setListRowPreviewState((prev) =>
+            prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+          );
+        } else {
+          listPreviewEpochRef.current += 1;
+          setListRowPreviewState(null);
+          setListSaveFeedback(null);
+        }
         setListStatus(t('list.overlayCancelledStatus'));
         return true;
       }
@@ -2714,8 +2753,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           partialScopeConfirmed: false,
           staleCandidateIds: [],
         });
-        setListRowPreview(null);
-        setListRowPreviewOutdated(false);
+        setListRowPreviewState((prev) =>
+          prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+        );
       } else if (parsed.data.status === 'no-parent') {
         setListError(t('list.errorNoParent'));
       } else if (
@@ -2751,6 +2791,8 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       listBusy ||
       saving ||
       savingFields ||
+      savingList ||
+      Boolean(listRowPreviewStateRef.current?.pendingSave) ||
       loading ||
       extractingFields ||
       preview?.pendingSave ||
@@ -2765,7 +2807,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     }
 
     if (activeListTokenRef.current) {
-      const cleared = await handleClearListOverlay();
+      const cleared = await handleClearListOverlay(true);
       if (!cleared) {
         return;
       }
@@ -2889,8 +2931,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           partialScopeConfirmed: false,
           staleCandidateIds: [],
         });
-        setListRowPreview(null);
-        setListRowPreviewOutdated(false);
+        setListRowPreviewState((prev) =>
+          prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+        );
       } else if (parsed.success && parsed.data.status === 'no-parent') {
         setListError(t('list.errorNoParent'));
       } else if (parsed.success && parsed.data.status === 'no-child-history') {
@@ -3025,8 +3068,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         );
         if (confirmAndClearOverlay) {
           setListFieldsError(null);
-          setListRowPreview(null);
-          setListRowPreviewOutdated(false);
+          setListRowPreviewState((prev) =>
+            prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+          );
         }
       } else if (parsed.success && parsed.data.status === 'stale-candidates' && parsed.data.snapshot) {
         setListScope((prev) =>
@@ -3057,11 +3101,20 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
 
   const markListPreviewOutdated = () => {
     setListFieldsError(null);
-    setListRowPreviewOutdated((prev) => prev || listRowPreview !== null);
+    setListRowPreviewState((prev) =>
+      prev ? { ...prev, fieldsChanged: true, partialConfirmed: false } : null,
+    );
   };
 
   const handleAddListField = () => {
-    if (listFields.length >= MAX_FIELDS || listExtractingRows) return;
+    if (
+      listFields.length >= MAX_FIELDS ||
+      listExtractingRows ||
+      savingList ||
+      Boolean(listRowPreviewStateRef.current?.pendingSave)
+    ) {
+      return;
+    }
     setListFields((prev) => {
       if (prev.length >= MAX_FIELDS) return prev;
       let idx = prev.length + 1;
@@ -3087,7 +3140,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   };
 
   const handleRenameListField = (fieldId: string, name: string) => {
-    if (listExtractingRows) return;
+    if (listExtractingRows || savingList || Boolean(listRowPreviewStateRef.current?.pendingSave)) {
+      return;
+    }
     setListFields((prev) => prev.map((f) => (f.id === fieldId ? { ...f, name, error: null } : f)));
     markListPreviewOutdated();
   };
@@ -3096,7 +3151,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     fieldId: string,
     patch: Partial<Pick<ListFieldDraft, 'extractionType' | 'dataType' | 'numberLocale'>>,
   ) => {
-    if (listExtractingRows) return;
+    if (listExtractingRows || savingList || Boolean(listRowPreviewStateRef.current?.pendingSave)) {
+      return;
+    }
     setListFields((prev) =>
       prev.map((field) => {
         if (field.id !== fieldId) return field;
@@ -3123,7 +3180,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   };
 
   const handleMoveListField = (fieldId: string, direction: 'up' | 'down') => {
-    if (listExtractingRows) return;
+    if (listExtractingRows || savingList || Boolean(listRowPreviewStateRef.current?.pendingSave)) {
+      return;
+    }
     setListFields((prev) => {
       const idx = prev.findIndex((f) => f.id === fieldId);
       if (idx === -1) return prev;
@@ -3139,7 +3198,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   };
 
   const handleRemoveListField = (fieldId: string) => {
-    if (listExtractingRows) return;
+    if (listExtractingRows || savingList || Boolean(listRowPreviewStateRef.current?.pendingSave)) {
+      return;
+    }
     if (activeListFieldIdRef.current === fieldId) {
       void handleCancelSelection();
     }
@@ -3206,7 +3267,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
               : f,
           ),
         );
-        setListRowPreviewOutdated((prev) => prev || listRowPreview !== null);
+        setListRowPreviewState((prev) =>
+          prev ? { ...prev, fieldsChanged: true, partialConfirmed: false } : null,
+        );
       } else if (parsed.data.status === 'outside-sample-card') {
         setListFields((prev) =>
           prev.map((f) =>
@@ -3253,6 +3316,8 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       listExtractingRows ||
       saving ||
       savingFields ||
+      savingList ||
+      Boolean(listRowPreviewStateRef.current?.pendingSave) ||
       loading ||
       extractingFields ||
       preview?.pendingSave ||
@@ -3349,6 +3414,8 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       listExtractingRows ||
       listBusy ||
       pickerBusy ||
+      savingList ||
+      Boolean(listRowPreviewStateRef.current?.pendingSave) ||
       !scope ||
       !scope.isConfirmed ||
       scope.isStale ||
@@ -3432,8 +3499,27 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           setListFieldsError(t('list.errorExtractMismatch'));
           return;
         }
-        setListRowPreview(parsed.data.snapshot);
-        setListRowPreviewOutdated(false);
+        const columns: FieldColumn[] = normalizeFieldColumns(
+          expectedFields.map((f) => ({
+            id: f.id,
+            name: f.name,
+            extractionType: f.extractionType,
+            dataType: f.dataType,
+            ...(f.dataType === 'number' ? { numberLocale: f.numberLocale ?? 'en' } : {}),
+          })),
+        );
+        listPreviewEpochRef.current += 1;
+        setListSaveFeedback(null);
+        setListRowPreviewState({
+          snapshot: parsed.data.snapshot,
+          columns,
+          pageChanged: false,
+          fieldsChanged: false,
+          partialConfirmed: false,
+          staleConfirmed: false,
+          pendingSave: null,
+          savedDatasetIds: [],
+        });
       } else if (parsed.data.status === 'not-confirmed') {
         setListScope((prev) =>
           prev
@@ -3462,15 +3548,197 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     }
   };
 
+  const handleSaveListBatch = async () => {
+    const currentPreview = listRowPreviewStateRef.current;
+    if (!currentPreview || savingList) {
+      return;
+    }
+
+    const snap = currentPreview.snapshot;
+    const summary = computeListBatchDraft(snap);
+    let payload: SaveListBatchInput;
+
+    // Allow retrying an already-started immutable pendingSave safely across lease expiry/navigation.
+    if (currentPreview.pendingSave) {
+      payload = currentPreview.pendingSave;
+    } else {
+      if (listExtractingRows) {
+        return;
+      }
+      if (currentPreview.fieldsChanged) {
+        setListSaveFeedback({ kind: 'error', message: t('listSave.fieldsChangedBlocked') });
+        return;
+      }
+      if (summary.saveableRows.length === 0) {
+        setListSaveFeedback({ kind: 'error', message: t('listSave.noSaveableRows') });
+        return;
+      }
+      if (summary.isPartial && !currentPreview.partialConfirmed) {
+        return;
+      }
+      if (currentPreview.pageChanged && !currentPreview.staleConfirmed) {
+        return;
+      }
+
+      let target: SaveListBatchInput['target'];
+      if (selectedListTarget === NEW_LIST_DATASET_VALUE) {
+        const normalized = normalizeDatasetName(newListDatasetName);
+        if (normalized.length < 1 || normalized.length > MAX_DATASET_NAME_CHARS) {
+          setListSaveFeedback({ kind: 'error', message: t('save.errorInvalidName') });
+          return;
+        }
+        target = { kind: 'new', name: normalized };
+      } else {
+        if (currentPreview.savedDatasetIds.includes(selectedListTarget)) {
+          return;
+        }
+        const targetDs = datasets.find((ds) => ds.id === selectedListTarget);
+        if (!targetDs || targetDs.kind !== 'list') {
+          setListSaveFeedback({ kind: 'error', message: t('listSave.kindMismatch') });
+          return;
+        }
+        if (!areFieldSchemasCompatible(targetDs.columns, currentPreview.columns)) {
+          setListSaveFeedback({ kind: 'error', message: t('listSave.schemaIncompatible') });
+          return;
+        }
+        target = { kind: 'existing', datasetId: targetDs.id };
+      }
+
+      payload = {
+        operationId: nextId('lop'),
+        target,
+        title: snap.pageTitle,
+        columns: currentPreview.columns,
+        rows: summary.saveableRows,
+        confirmedCount: snap.rows.length,
+        skippedCount: summary.skippedCount,
+        warnings: [...snap.warnings],
+        sanitizedUrl: snap.sanitizedUrl,
+        capturedAt: snap.extractedAt,
+      };
+    }
+
+    const epochAtStart = listPreviewEpochRef.current;
+
+    setSavingList(true);
+    setListSaveFeedback(null);
+    setListRowPreviewState((prev) => (prev ? { ...prev, pendingSave: payload } : null));
+
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'SAVE_LIST_BATCH',
+        payload,
+      });
+
+      if (epochAtStart !== listPreviewEpochRef.current) {
+        return;
+      }
+
+      const parsed = SaveListBatchResponseSchema.safeParse(raw);
+      if (!parsed.success || parsed.data.operationId !== payload.operationId) {
+        setListSaveFeedback({ kind: 'error', message: t('listSave.pendingHint') });
+        return;
+      }
+
+      if (parsed.data.ok && parsed.data.status === 'saved' && parsed.data.dataset) {
+        if (!validateSaveListBatchSuccessResponse(parsed.data, payload)) {
+          setListSaveFeedback({ kind: 'error', message: t('listSave.pendingHint') });
+          return;
+        }
+        const savedDataset = parsed.data.dataset;
+        setListRowPreviewState((prev) =>
+          prev
+            ? {
+                ...prev,
+                pendingSave: null,
+                savedDatasetIds: prev.savedDatasetIds.includes(savedDataset.id)
+                  ? prev.savedDatasetIds
+                  : [...prev.savedDatasetIds, savedDataset.id],
+              }
+            : null,
+        );
+        setDatasets((prev) =>
+          prev.some((d) => d.id === savedDataset.id)
+            ? prev.map((d) => (d.id === savedDataset.id ? savedDataset : d))
+            : [savedDataset, ...prev],
+        );
+        setListSaveFeedback({
+          kind: 'success',
+          message: parsed.data.alreadySaved
+            ? t('listSave.alreadySavedStatus', {
+                name: savedDataset.name,
+                count: payload.rows.length,
+              })
+            : t('listSave.savedStatus', {
+                name: savedDataset.name,
+                count: payload.rows.length,
+              }),
+        });
+        if (payload.target.kind === 'new') {
+          setSelectedListTarget(savedDataset.id);
+          setNewListDatasetName('');
+        }
+        void refreshDatasets();
+        return;
+      }
+
+      if (parsed.data.status === 'name-conflict') {
+        setListRowPreviewState((prev) => (prev ? { ...prev, pendingSave: null } : null));
+        setListSaveFeedback({
+          kind: 'error',
+          message: t('save.errorNameConflict'),
+          existingDatasetId: parsed.data.existingDatasetId,
+        });
+        return;
+      }
+
+      if (parsed.data.status === 'schema-mismatch') {
+        setListRowPreviewState((prev) => (prev ? { ...prev, pendingSave: null } : null));
+        setListSaveFeedback({
+          kind: 'error',
+          message:
+            parsed.data.message === 'dataset-kind-mismatch'
+              ? t('listSave.kindMismatch')
+              : t('listSave.schemaIncompatible'),
+        });
+        return;
+      }
+
+      if (parsed.data.status === 'conflict') {
+        setListRowPreviewState((prev) => (prev ? { ...prev, pendingSave: null } : null));
+        setListSaveFeedback({ kind: 'error', message: t('save.errorConflict') });
+        return;
+      }
+
+      if (parsed.data.status === 'validation-error' || parsed.data.status === 'not-found') {
+        setListRowPreviewState((prev) => (prev ? { ...prev, pendingSave: null } : null));
+        setListSaveFeedback({
+          kind: 'error',
+          message: parsed.data.message || t('save.errorGeneric'),
+        });
+        return;
+      }
+
+      setListSaveFeedback({ kind: 'error', message: t('listSave.pendingHint') });
+    } catch {
+      if (epochAtStart !== listPreviewEpochRef.current) {
+        return;
+      }
+      setListSaveFeedback({ kind: 'error', message: t('listSave.pendingHint') });
+    } finally {
+      setSavingList(false);
+    }
+  };
+
   const handleModeSwitch = (nextMode: ExtractMode) => {
-    if (nextMode === extractMode || saveLocked || fieldsSaveLocked) {
+    if (nextMode === extractMode || saveLocked || fieldsSaveLocked || listSaveLocked) {
       return;
     }
     if (activeSelectionTokenRef.current) {
       void handleCancelSelection();
     }
     if (extractMode === 'list' && activeListTokenRef.current) {
-      void handleClearListOverlay();
+      void handleClearListOverlay(true);
     }
     setExtractMode(nextMode);
   };
@@ -3488,7 +3756,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       void handleCancelSelection();
     }
     if (activeTab === 'extract' && activeListTokenRef.current) {
-      void handleClearListOverlay();
+      void handleClearListOverlay(true);
     }
     setActiveTab(nextTab);
     if (nextTab === 'datasets') {
@@ -3544,13 +3812,16 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     context?.status === 'ready' && context.pageUrl ? deriveDefaultSiteRule(context.pageUrl) : null;
   const saveLocked = saving || Boolean(preview?.pendingSave);
   const fieldsSaveLocked = savingFields || Boolean(structuredPreview?.pendingSave);
+  const listSaveLocked = savingList || Boolean(listRowPreviewState?.pendingSave);
   const textDatasets = datasets.filter((ds): ds is TextDataset => ds.kind === 'text');
   const fieldsDatasets = datasets.filter((ds): ds is FieldsDataset => ds.kind === 'fields');
+  const listDatasets = datasets.filter((ds): ds is ListDataset => ds.kind === 'list');
   const canCapture =
     !busy &&
     !loading &&
     !saveLocked &&
     !fieldsSaveLocked &&
+    !listSaveLocked &&
     !extractingFields &&
     !isContextStale &&
     context?.status === 'ready';
@@ -3806,8 +4077,12 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             extractingRows={listExtractingRows}
             scope={listScope}
             listFields={listFields}
-            rowPreview={listRowPreview}
-            rowPreviewOutdated={listRowPreviewOutdated}
+            rowPreviewState={listRowPreviewState}
+            listDatasets={listDatasets}
+            selectedListTarget={selectedListTarget}
+            newListDatasetName={newListDatasetName}
+            savingList={savingList}
+            listSaveFeedback={listSaveFeedback}
             errorMessage={listError}
             fieldsError={listFieldsError}
             statusMessage={listStatus}
@@ -3824,7 +4099,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             }
             onRevalidate={() => void runListRevalidation(false)}
             onConfirmScope={() => void runListRevalidation(true)}
-            onClearScope={() => void handleClearListOverlay()}
+            onClearScope={() => void handleClearListOverlay(false)}
             onAddListField={handleAddListField}
             onRenameListField={handleRenameListField}
             onUpdateListFieldType={handleUpdateListFieldType}
@@ -3833,6 +4108,25 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             onPickListField={(fieldId) => void handlePickListField(fieldId)}
             onCancelPickListField={() => void handleCancelSelection()}
             onExtractRows={() => void handleExtractListRows()}
+            onSelectListTarget={(val) => {
+              setSelectedListTarget(val);
+              setListSaveFeedback(null);
+            }}
+            onChangeNewListDatasetName={(val) => {
+              setNewListDatasetName(val);
+              setListSaveFeedback(null);
+            }}
+            onToggleListPartialSaveConfirm={(checked) =>
+              setListRowPreviewState((prev) =>
+                prev ? { ...prev, partialConfirmed: checked } : null,
+              )
+            }
+            onToggleListStaleSaveConfirm={(checked) =>
+              setListRowPreviewState((prev) =>
+                prev ? { ...prev, staleConfirmed: checked } : null,
+              )
+            }
+            onSaveListBatch={() => void handleSaveListBatch()}
           />
         )}
 

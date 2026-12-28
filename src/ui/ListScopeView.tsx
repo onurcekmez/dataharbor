@@ -17,6 +17,102 @@ import {
   type ListScopeSnapshot,
 } from '../core/contracts/list';
 import type { PageContextToken } from '../core/contracts/messages';
+import {
+  MAX_DATASET_NAME_CHARS,
+  areFieldSchemasCompatible,
+  type FieldColumn,
+  type ListDataset,
+  type SaveListBatchInput,
+  type SaveListBatchRowInput,
+} from '../core/contracts/storage';
+
+export const NEW_LIST_DATASET_VALUE = '__new_list__';
+
+export interface ListBatchDraftSummary {
+  saveableRows: SaveListBatchRowInput[];
+  skippedStatusCount: number;
+  skippedEmptyCount: number;
+  skippedCount: number;
+  isPartial: boolean;
+}
+
+/**
+ * Splits a reviewed list row preview into saveable rows (preserving original `rowIndex`)
+ * and skipped counts without mutating or renumbering the snapshot.
+ */
+export function computeListBatchDraft(snapshot: ListRowsPreviewSnapshot): ListBatchDraftSummary {
+  const saveableRows: SaveListBatchRowInput[] = [];
+  let skippedStatusCount = 0;
+  let skippedEmptyCount = 0;
+
+  for (const row of snapshot.rows) {
+    if (
+      row.status === 'removed' ||
+      row.status === 'hidden' ||
+      row.status === 'moved' ||
+      row.status === 'unconfirmed'
+    ) {
+      skippedStatusCount += 1;
+      continue;
+    }
+
+    const hasValidOk = row.cells.some(
+      (cell) =>
+        cell.status === 'ok' &&
+        cell.value !== null &&
+        (typeof cell.value !== 'string' || cell.value.trim().length > 0),
+    );
+    const hasValidRawNumber = row.cells.some(
+      (cell) =>
+        cell.status === 'invalid-number' &&
+        cell.rawValue !== null &&
+        cell.rawValue.trim().length > 0,
+    );
+
+    if (!hasValidOk && !hasValidRawNumber) {
+      skippedEmptyCount += 1;
+      continue;
+    }
+
+    saveableRows.push({
+      rowIndex: row.index,
+      values: row.cells.map((cell) => ({
+        fieldId: cell.fieldId,
+        value: cell.value,
+        status: cell.status,
+        rawValue: cell.rawValue,
+        warnings: [...cell.warnings],
+      })),
+      warnings: [],
+    });
+  }
+
+  const skippedCount = skippedStatusCount + skippedEmptyCount;
+  const isPartial =
+    snapshot.truncated ||
+    skippedCount > 0 ||
+    snapshot.missingCellCount > 0 ||
+    snapshot.errorCellCount > 0;
+
+  return {
+    saveableRows,
+    skippedStatusCount,
+    skippedEmptyCount,
+    skippedCount,
+    isPartial,
+  };
+}
+
+export interface ListRowPreviewState {
+  snapshot: ListRowsPreviewSnapshot;
+  columns: FieldColumn[];
+  pageChanged: boolean;
+  fieldsChanged: boolean;
+  partialConfirmed: boolean;
+  staleConfirmed: boolean;
+  pendingSave: SaveListBatchInput | null;
+  savedDatasetIds: string[];
+}
 
 export interface ListScopeState {
   snapshot: ListScopeSnapshot;
@@ -59,8 +155,12 @@ interface ListScopeViewProps {
   extractingRows: boolean;
   scope: ListScopeState | null;
   listFields: ListFieldDraft[];
-  rowPreview: ListRowsPreviewSnapshot | null;
-  rowPreviewOutdated: boolean;
+  rowPreviewState: ListRowPreviewState | null;
+  listDatasets: ListDataset[];
+  selectedListTarget: string;
+  newListDatasetName: string;
+  savingList: boolean;
+  listSaveFeedback: { kind: 'success' | 'error'; message: string; existingDatasetId?: string } | null;
   errorMessage: string | null;
   fieldsError: string | null;
   statusMessage: string | null;
@@ -83,6 +183,11 @@ interface ListScopeViewProps {
   onPickListField: (fieldId: string) => void;
   onCancelPickListField: () => void;
   onExtractRows: () => void;
+  onSelectListTarget: (value: string) => void;
+  onChangeNewListDatasetName: (value: string) => void;
+  onToggleListPartialSaveConfirm: (checked: boolean) => void;
+  onToggleListStaleSaveConfirm: (checked: boolean) => void;
+  onSaveListBatch: () => void;
 }
 
 function getListFieldNameIssue(
@@ -103,8 +208,12 @@ export function ListScopeView({
   extractingRows,
   scope,
   listFields,
-  rowPreview,
-  rowPreviewOutdated,
+  rowPreviewState,
+  listDatasets,
+  selectedListTarget,
+  newListDatasetName,
+  savingList,
+  listSaveFeedback,
   errorMessage,
   fieldsError,
   statusMessage,
@@ -124,8 +233,47 @@ export function ListScopeView({
   onPickListField,
   onCancelPickListField,
   onExtractRows,
+  onSelectListTarget,
+  onChangeNewListDatasetName,
+  onToggleListPartialSaveConfirm,
+  onToggleListStaleSaveConfirm,
+  onSaveListBatch,
 }: ListScopeViewProps) {
   const { t } = useTranslation();
+
+  const rowPreview = rowPreviewState?.snapshot ?? null;
+  const hasPendingSave = Boolean(rowPreviewState?.pendingSave);
+  const saveLocked = savingList || hasPendingSave;
+  const batchSummary = rowPreview ? computeListBatchDraft(rowPreview) : null;
+  const selectedExistingDataset =
+    selectedListTarget !== NEW_LIST_DATASET_VALUE
+      ? listDatasets.find((ds) => ds.id === selectedListTarget) ?? null
+      : null;
+  const targetSchemaCompatible =
+    !selectedExistingDataset ||
+    !rowPreviewState ||
+    areFieldSchemasCompatible(selectedExistingDataset.columns, rowPreviewState.columns);
+  const isAlreadySaved = Boolean(
+    rowPreviewState &&
+      !hasPendingSave &&
+      selectedListTarget !== NEW_LIST_DATASET_VALUE &&
+      rowPreviewState.savedDatasetIds.includes(selectedListTarget),
+  );
+  const canSaveBatch =
+    Boolean(rowPreviewState) &&
+    Boolean(batchSummary) &&
+    !savingList &&
+    (hasPendingSave ||
+      (!extractingRows &&
+        !rowPreviewState!.fieldsChanged &&
+        batchSummary!.saveableRows.length > 0 &&
+        (!batchSummary!.isPartial || rowPreviewState!.partialConfirmed) &&
+        (!rowPreviewState!.pageChanged || rowPreviewState!.staleConfirmed) &&
+        (selectedListTarget === NEW_LIST_DATASET_VALUE
+          ? newListDatasetName.trim().length > 0 &&
+            newListDatasetName.trim().length <= MAX_DATASET_NAME_CHARS
+          : Boolean(selectedExistingDataset) && targetSchemaCompatible) &&
+        !isAlreadySaved));
 
   const snapshot = scope?.snapshot ?? null;
   const hasStaleCandidates = Boolean(scope && scope.staleCandidateIds.length > 0);
@@ -140,6 +288,7 @@ export function ListScopeView({
     !scope!.isStale &&
     !hasStaleCandidates &&
     !busy &&
+    !saveLocked &&
     !isPickingAny &&
     canInteract &&
     snapshot!.includedCount > 0 &&
@@ -153,6 +302,7 @@ export function ListScopeView({
     scopeReadyForFields &&
     !busy &&
     !extractingRows &&
+    !saveLocked &&
     !isPickingAny &&
     listFields.length > 0 &&
     !hasNameIssues &&
@@ -228,7 +378,7 @@ export function ListScopeView({
             <button
               type="button"
               className="dh-btn dh-btn-primary"
-              disabled={!canInteract || busy || isPickingField || extractingRows}
+              disabled={!canInteract || busy || saveLocked || isPickingField || extractingRows}
               onClick={onPickSample}
             >
               {scope ? t('list.reselectButton') : t('list.pickSampleButton')}
@@ -238,7 +388,7 @@ export function ListScopeView({
             <button
               type="button"
               className="dh-btn"
-              disabled={busy || isPickingAny || extractingRows}
+              disabled={busy || saveLocked || isPickingAny || extractingRows}
               onClick={onClearScope}
             >
               {t('list.clearButton')}
@@ -472,7 +622,9 @@ export function ListScopeView({
             <button
               type="button"
               className="dh-btn"
-              disabled={listFields.length >= MAX_FIELDS || busy || isPickingAny || extractingRows}
+              disabled={
+                listFields.length >= MAX_FIELDS || busy || saveLocked || isPickingAny || extractingRows
+              }
               onClick={onAddListField}
             >
               {t('fields.addButton')}
@@ -531,7 +683,7 @@ export function ListScopeView({
                           aria-label={t('fields.nameLabel')}
                           aria-invalid={nameIssue !== null}
                           value={field.name}
-                          disabled={busy || extractingRows}
+                          disabled={busy || saveLocked || extractingRows}
                           onChange={(event) => onRenameListField(field.id, event.target.value)}
                         />
                       </label>
@@ -540,7 +692,7 @@ export function ListScopeView({
                           type="button"
                           className="dh-btn dh-btn-small"
                           title={t('fields.moveUp')}
-                          disabled={index === 0 || busy || isPickingAny || extractingRows}
+                          disabled={index === 0 || busy || saveLocked || isPickingAny || extractingRows}
                           onClick={() => onMoveListField(field.id, 'up')}
                         >
                           ↑
@@ -549,7 +701,7 @@ export function ListScopeView({
                           type="button"
                           className="dh-btn dh-btn-small"
                           title={t('fields.moveDown')}
-                          disabled={index === listFields.length - 1 || busy || isPickingAny || extractingRows}
+                          disabled={index === listFields.length - 1 || busy || saveLocked || isPickingAny || extractingRows}
                           onClick={() => onMoveListField(field.id, 'down')}
                         >
                           ↓
@@ -558,7 +710,7 @@ export function ListScopeView({
                           type="button"
                           className="dh-btn dh-btn-small"
                           title={t('fields.removeButton')}
-                          disabled={busy || extractingRows}
+                          disabled={busy || saveLocked || extractingRows}
                           onClick={() => onRemoveListField(field.id)}
                         >
                           {t('fields.removeButton')}
@@ -583,7 +735,7 @@ export function ListScopeView({
                         <select
                           className="dh-select"
                           value={field.extractionType}
-                          disabled={busy || extractingRows}
+                          disabled={busy || saveLocked || extractingRows}
                           onChange={(event) =>
                             onUpdateListFieldType(field.id, {
                               extractionType: event.target.value as FieldExtractionType,
@@ -600,7 +752,7 @@ export function ListScopeView({
                         <select
                           className="dh-select"
                           value={field.dataType}
-                          disabled={busy || extractingRows}
+                          disabled={busy || saveLocked || extractingRows}
                           onChange={(event) =>
                             onUpdateListFieldType(field.id, {
                               dataType: event.target.value as FieldDataType,
@@ -620,7 +772,7 @@ export function ListScopeView({
                         <select
                           className="dh-select"
                           value={field.numberLocale}
-                          disabled={busy || extractingRows}
+                          disabled={busy || saveLocked || extractingRows}
                           onChange={(event) =>
                             onUpdateListFieldType(field.id, {
                               numberLocale: event.target.value as NumberLocale,
@@ -688,7 +840,7 @@ export function ListScopeView({
                         <button
                           type="button"
                           className="dh-btn dh-btn-small"
-                          disabled={!scopeReadyForFields || busy || isPickingAny || extractingRows}
+                          disabled={!scopeReadyForFields || busy || saveLocked || isPickingAny || extractingRows}
                           onClick={() => onPickListField(field.id)}
                         >
                           {sel ? t('fields.reselectButton') : t('fields.pickButton')}
@@ -703,7 +855,7 @@ export function ListScopeView({
         </section>
       )}
 
-      {rowPreview && (
+      {rowPreview && rowPreviewState && batchSummary && (
         <section className="dh-card" aria-labelledby="dh-list-preview-heading">
           <div className="dh-card-header">
             <h2 id="dh-list-preview-heading" className="dh-card-title">
@@ -717,9 +869,15 @@ export function ListScopeView({
             </span>
           </div>
 
-          {rowPreviewOutdated && (
+          {rowPreviewState.fieldsChanged && (
             <p className="dh-alert dh-alert-warning" role="status">
-              {t('list.rowPreviewOutdated')}
+              {t('listSave.fieldsChangedBlocked')}
+            </p>
+          )}
+
+          {rowPreviewState.pageChanged && (
+            <p className="dh-alert dh-alert-warning" role="status">
+              {t('listSave.scopeExpiredPreserved')}
             </p>
           )}
 
@@ -788,6 +946,157 @@ export function ListScopeView({
               </tbody>
             </table>
           </div>
+        </section>
+      )}
+
+      {rowPreview && rowPreviewState && batchSummary && (
+        <section className="dh-card" aria-labelledby="dh-list-save-heading">
+          <h2 id="dh-list-save-heading" className="dh-card-title">
+            {t('listSave.heading')}
+          </h2>
+          <p className="dh-text-muted">
+            {t('listSave.summary', {
+              save: batchSummary.saveableRows.length,
+              skip: batchSummary.skippedCount,
+              confirmed: rowPreview.confirmedCount,
+            })}
+          </p>
+          {batchSummary.skippedCount > 0 && (
+            <p className="dh-text-muted">
+              {t('listSave.skipBreakdown', {
+                status: batchSummary.skippedStatusCount,
+                empty: batchSummary.skippedEmptyCount,
+              })}
+            </p>
+          )}
+
+          {batchSummary.saveableRows.length === 0 && !hasPendingSave && (
+            <p className="dh-alert dh-alert-warning" role="alert">
+              {t('listSave.noSaveableRows')}
+            </p>
+          )}
+
+          {hasPendingSave && (
+            <p className="dh-alert dh-alert-warning" role="alert">
+              {t('listSave.pendingHint')}
+            </p>
+          )}
+
+          <label className="dh-field">
+            <span>{t('save.targetLabel')}</span>
+            <select
+              className="dh-select"
+              value={selectedListTarget}
+              disabled={saveLocked}
+              onChange={(event) => onSelectListTarget(event.target.value)}
+            >
+              <option value={NEW_LIST_DATASET_VALUE}>{t('save.newOption')}</option>
+              {listDatasets.map((ds) => {
+                const compatible = areFieldSchemasCompatible(ds.columns, rowPreviewState.columns);
+                return (
+                  <option key={ds.id} value={ds.id}>
+                    {compatible
+                      ? `${ds.name} (${ds.recordCount})`
+                      : t('fieldsSave.incompatibleOption', {
+                          name: ds.name,
+                          count: ds.recordCount,
+                        })}
+                  </option>
+                );
+              })}
+            </select>
+          </label>
+
+          {selectedListTarget === NEW_LIST_DATASET_VALUE && (
+            <label className="dh-field">
+              <span>{t('save.newNameLabel')}</span>
+              <input
+                type="text"
+                className="dh-input"
+                maxLength={MAX_DATASET_NAME_CHARS}
+                placeholder={t('save.newNamePlaceholder')}
+                value={newListDatasetName}
+                disabled={saveLocked}
+                onChange={(event) => onChangeNewListDatasetName(event.target.value)}
+              />
+            </label>
+          )}
+
+          {selectedExistingDataset && !targetSchemaCompatible && !hasPendingSave && (
+            <p className="dh-alert dh-alert-error" role="alert">
+              {t('listSave.schemaIncompatible')}
+            </p>
+          )}
+
+          {batchSummary.isPartial && batchSummary.saveableRows.length > 0 && !hasPendingSave && (
+            <label className="dh-checkbox">
+              <input
+                type="checkbox"
+                checked={rowPreviewState.partialConfirmed}
+                disabled={saveLocked || rowPreviewState.fieldsChanged}
+                onChange={(event) => onToggleListPartialSaveConfirm(event.target.checked)}
+              />
+              <span>
+                {t('listSave.partialConfirm', {
+                  save: batchSummary.saveableRows.length,
+                  skip: batchSummary.skippedCount,
+                })}
+              </span>
+            </label>
+          )}
+
+          {rowPreviewState.pageChanged && !hasPendingSave && (
+            <label className="dh-checkbox">
+              <input
+                type="checkbox"
+                checked={rowPreviewState.staleConfirmed}
+                disabled={saveLocked || rowPreviewState.fieldsChanged}
+                onChange={(event) => onToggleListStaleSaveConfirm(event.target.checked)}
+              />
+              <span>
+                {rowPreview.sanitizedUrl
+                  ? t('listSave.staleConfirmSource', { source: rowPreview.sanitizedUrl })
+                  : t('listSave.staleConfirmUnknown')}
+              </span>
+            </label>
+          )}
+
+          <div className="dh-actions">
+            <button
+              type="button"
+              className="dh-btn dh-btn-primary"
+              disabled={!canSaveBatch}
+              onClick={onSaveListBatch}
+            >
+              {savingList
+                ? t('listSave.saving')
+                : hasPendingSave
+                  ? t('listSave.retryButton')
+                  : isAlreadySaved
+                    ? t('save.savedButton')
+                    : t('listSave.saveButton', { count: batchSummary.saveableRows.length })}
+            </button>
+            {listSaveFeedback?.existingDatasetId && !hasPendingSave && (
+              <button
+                type="button"
+                className="dh-btn"
+                onClick={() => onSelectListTarget(listSaveFeedback.existingDatasetId!)}
+              >
+                {t('save.useExistingButton')}
+              </button>
+            )}
+          </div>
+
+          {listSaveFeedback && (
+            <p
+              className={`dh-alert ${
+                listSaveFeedback.kind === 'error' ? 'dh-alert-error' : 'dh-alert-success'
+              }`}
+              role={listSaveFeedback.kind === 'error' ? 'alert' : 'status'}
+            >
+              {listSaveFeedback.message}
+            </p>
+          )}
         </section>
       )}
     </>

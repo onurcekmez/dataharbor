@@ -5,6 +5,7 @@ import {
   type Dataset,
   type FieldColumn,
   type StoredFieldsRecord,
+  type StoredListRecord,
   type StoredRecord,
 } from '../core/contracts/storage';
 import {
@@ -144,8 +145,16 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
     count === 1 ? t('datasets.recordCountOne') : t('datasets.recordCount', { count });
 
   const kindBadge = (kind: Dataset['kind']) => (
-    <span className={`dh-status ${kind === 'fields' ? 'dh-status-ready' : 'dh-status-neutral'}`}>
-      {kind === 'fields' ? t('datasets.kindFields') : t('datasets.kindText')}
+    <span
+      className={`dh-status ${
+        kind === 'fields' || kind === 'list' ? 'dh-status-ready' : 'dh-status-neutral'
+      }`}
+    >
+      {kind === 'list'
+        ? t('datasets.kindList')
+        : kind === 'fields'
+          ? t('datasets.kindFields')
+          : t('datasets.kindText')}
     </span>
   );
 
@@ -194,7 +203,10 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
     return warning;
   };
 
-  const renderStructuredRecord = (record: StoredFieldsRecord, columns: FieldColumn[]) => {
+  const renderStructuredRecord = (
+    record: StoredFieldsRecord | StoredListRecord,
+    columns: FieldColumn[],
+  ) => {
     const colMap = new Map(columns.map((c) => [c.id, c]));
     return (
       <ul className="dh-field-list">
@@ -297,7 +309,7 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
                   </div>
                   <span className="dh-list-item-meta">
                     {formatRecordCount(ds.recordCount)}
-                    {ds.kind === 'fields'
+                    {ds.kind === 'fields' || ds.kind === 'list'
                       ? ` · ${t('datasets.columnCount', { count: ds.columns.length })}`
                       : ''}
                   </span>
@@ -344,7 +356,7 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
         </button>
       </div>
 
-      {selectedDataset.kind === 'fields' && !selectedRecord && (
+      {(selectedDataset.kind === 'fields' || selectedDataset.kind === 'list') && !selectedRecord && (
         <p className="dh-text-muted">
           {t('datasets.columnsLabel')}: {selectedDataset.columns.map((c) => c.name).join(', ')}
         </p>
@@ -442,14 +454,23 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
                   setSelectedRecordId(rec.id);
                 }}
               >
-                <span className="dh-list-item-title">{rec.title || t('datasets.untitled')}</span>
+                <span className="dh-list-item-title">
+                  {rec.recordKind === 'list'
+                    ? `${t('datasets.rowLabel', { index: rec.rowIndex + 1 })} · ${rec.title || t('datasets.untitled')}`
+                    : rec.title || t('datasets.untitled')}
+                </span>
                 <span className="dh-list-item-meta">
-                  {rec.recordKind === 'fields'
-                    ? `${rec.provenance.sanitizedUrl ?? 'fields'} · ${t('datasets.fieldsSummary', {
+                  {rec.recordKind === 'list'
+                    ? `${rec.provenance.sanitizedUrl ?? 'list'} · ${t('datasets.fieldsSummary', {
                         ok: rec.values.filter((v) => v.status === 'ok').length,
                         total: rec.values.length,
                       })}`
-                    : `${rec.provenance.sanitizedUrl ?? rec.strategy}${rec.isEdited ? ` · ${t('datasets.edited')}` : ''}`}
+                    : rec.recordKind === 'fields'
+                      ? `${rec.provenance.sanitizedUrl ?? 'fields'} · ${t('datasets.fieldsSummary', {
+                          ok: rec.values.filter((v) => v.status === 'ok').length,
+                          total: rec.values.length,
+                        })}`
+                      : `${rec.provenance.sanitizedUrl ?? rec.strategy}${rec.isEdited ? ` · ${t('datasets.edited')}` : ''}`}
                 </span>
               </button>
             </li>
@@ -462,6 +483,14 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
           <dl className="dh-meta">
             <dt>{t('capture.titleLabel')}</dt>
             <dd className="dh-meta-plain">{selectedRecord.title || t('datasets.untitled')}</dd>
+            {selectedRecord.recordKind === 'list' && (
+              <>
+                <dt>{t('datasets.recordsHeading')}</dt>
+                <dd className="dh-meta-plain">
+                  {t('datasets.rowLabel', { index: selectedRecord.rowIndex + 1 })}
+                </dd>
+              </>
+            )}
             {selectedRecord.recordKind === 'fields' && selectedRecord.template && (
               <>
                 <dt>{t('templates.provenanceLabel')}</dt>
@@ -477,10 +506,20 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
                 <dd>{selectedRecord.provenance.sanitizedUrl}</dd>
               </>
             )}
+            {selectedRecord.recordKind === 'list' && (
+              <>
+                <dt>{t('datasets.capturedAtLabel')}</dt>
+                <dd className="dh-meta-plain">{selectedRecord.provenance.capturedAt}</dd>
+                <dt>{t('datasets.savedAtLabel')}</dt>
+                <dd className="dh-meta-plain">{selectedRecord.provenance.savedAt}</dd>
+              </>
+            )}
           </dl>
-          {selectedRecord.recordKind === 'fields' && selectedDataset.kind === 'fields' ? (
+          {selectedRecord.recordKind === 'list' && selectedDataset.kind === 'list' ? (
             renderStructuredRecord(selectedRecord, selectedDataset.columns)
-          ) : selectedRecord.recordKind !== 'fields' ? (
+          ) : selectedRecord.recordKind === 'fields' && selectedDataset.kind === 'fields' ? (
+            renderStructuredRecord(selectedRecord, selectedDataset.columns)
+          ) : selectedRecord.recordKind !== 'fields' && selectedRecord.recordKind !== 'list' ? (
             <pre className="dh-pre">{selectedRecord.text}</pre>
           ) : null}
         </>

@@ -267,4 +267,92 @@ describe('DatasetsView response isolation', () => {
     expect(container.textContent).toContain('Sayı');
     expect(container.textContent).toContain('Geçersiz sayı');
   });
+
+  it('displays list datasets with preserved row numbers, provenance, and single-record detail', async () => {
+    const listDs: Dataset = {
+      id: 'ds_list_ui',
+      schemaVersion: 1,
+      name: 'Saved Jobs',
+      normalizedKey: 'list:saved jobs',
+      kind: 'list',
+      columns: [
+        { id: 'c_title', name: 'Role', extractionType: 'visible-text', dataType: 'text' },
+      ],
+      recordCount: 2,
+      createdAt: '2026-12-28T15:00:00.000Z',
+      updatedAt: '2026-12-28T15:01:00.000Z',
+    };
+    const listRecs: StoredRecord[] = [
+      {
+        id: 'rec_lr1',
+        schemaVersion: 1,
+        recordKind: 'list',
+        datasetId: 'ds_list_ui',
+        runId: 'run_lr',
+        operationId: 'lrow:lop_lr:0',
+        batchOperationId: 'lop_lr',
+        rowIndex: 0,
+        payloadHash: 'hash_lr',
+        mode: 'list',
+        title: 'Jobs',
+        values: [{ fieldId: 'c_title', value: 'Frontend Engineer', status: 'ok', rawValue: null, warnings: [] }],
+        warnings: [],
+        provenance: {
+          sanitizedUrl: 'https://example.com/jobs',
+          capturedAt: '2026-12-28T15:00:00.000Z',
+          savedAt: '2026-12-28T15:01:00.000Z',
+        },
+      },
+      {
+        id: 'rec_lr2',
+        schemaVersion: 1,
+        recordKind: 'list',
+        datasetId: 'ds_list_ui',
+        runId: 'run_lr',
+        operationId: 'lrow:lop_lr:2',
+        batchOperationId: 'lop_lr',
+        rowIndex: 2,
+        payloadHash: 'hash_lr',
+        mode: 'list',
+        title: 'Jobs',
+        values: [{ fieldId: 'c_title', value: 'Data Analyst', status: 'ok', rawValue: null, warnings: [] }],
+        warnings: [],
+        provenance: {
+          sanitizedUrl: 'https://example.com/jobs',
+          capturedAt: '2026-12-28T15:00:00.000Z',
+          savedAt: '2026-12-28T15:01:00.000Z',
+        },
+      },
+    ];
+
+    sendMessageMock.mockResolvedValue({ ok: true, datasetId: 'ds_list_ui', records: listRecs });
+    await act(async () => {
+      root.render(
+        React.createElement(DatasetsView, {
+          datasets: [listDs],
+          loading: false,
+          loadError: null,
+          onRefresh: async () => undefined,
+        }),
+      );
+    });
+    expect(container.textContent).toContain('List');
+    expect(container.textContent).toContain('1 columns');
+
+    await act(async () => {
+      getButton('Saved Jobs').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Row #1 · Jobs');
+    expect(container.textContent).toContain('Row #3 · Jobs');
+    expect(getButton('Copy JSON').disabled).toBe(false);
+
+    await act(async () => {
+      getButton('Row #3 · Jobs').click();
+    });
+    expect(container.textContent).toContain('Data Analyst');
+    expect(container.textContent).toContain('https://example.com/jobs');
+    expect(container.textContent).toContain('Captured at');
+    expect(container.textContent).toContain('Saved at');
+  });
 });

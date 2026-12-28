@@ -1,24 +1,33 @@
 import {
+  LIST_ENTITY_SCHEMA_VERSION,
   STORAGE_SCHEMA_VERSION,
   SaveFieldsRecordInputSchema,
   SaveFieldsRecordResponseSchema,
+  SaveListBatchInputSchema,
+  SaveListBatchResponseSchema,
   SaveTextRecordInputSchema,
   SaveTextRecordResponseSchema,
   areFieldSchemasCompatible,
   buildDatasetNormalizedKey,
   computeFieldsSavePayloadHash,
+  computeListSavePayloadHash,
   computeSavePayloadHash,
+  deriveListRowOperationId,
   normalizeFieldColumns,
   sanitizeStoredProvenanceUrl,
   type Dataset,
   type FieldsDataset,
+  type ListDataset,
   type RecordKind,
   type Run,
   type SaveFieldsRecordInput,
   type SaveFieldsRecordResponse,
+  type SaveListBatchInput,
+  type SaveListBatchResponse,
   type SaveTextRecordInput,
   type SaveTextRecordResponse,
   type StoredFieldsRecord,
+  type StoredListRecord,
   type StoredRecord,
   type StoredTextRecord,
   type TextDataset,
@@ -68,7 +77,10 @@ function getRunKind(run: Run | undefined): RecordKind | undefined {
   if (!run) {
     return undefined;
   }
-  return run.recordKind ?? (run.mode === 'fields' ? 'fields' : 'text');
+  return (
+    run.recordKind ??
+    (run.mode === 'list' ? 'list' : run.mode === 'fields' ? 'fields' : 'text')
+  );
 }
 
 export async function saveTextRecord(
@@ -490,6 +502,269 @@ export async function saveFieldsRecord(
   }
 }
 
+export async function saveListBatch(
+  rawInput: unknown,
+  db: DataHarborDB = getSharedDb(),
+): Promise<SaveListBatchResponse> {
+  const parsed = SaveListBatchInputSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    const fallbackOp =
+      rawInput &&
+      typeof rawInput === 'object' &&
+      typeof (rawInput as { operationId?: unknown }).operationId === 'string'
+        ? (rawInput as { operationId: string }).operationId
+        : 'unknown';
+    return SaveListBatchResponseSchema.parse({
+      ok: false,
+      status: 'validation-error',
+      operationId: fallbackOp || 'unknown',
+      message: parsed.error.issues[0]?.message ?? 'invalid-input',
+    });
+  }
+
+  const normalizedColumns = normalizeFieldColumns(parsed.data.columns);
+  const input: SaveListBatchInput = {
+    ...parsed.data,
+    columns: normalizedColumns,
+  };
+  const payloadHash = await computeListSavePayloadHash(input);
+  const safeUrl = sanitizeStoredProvenanceUrl(input.sanitizedUrl);
+  const expectedRowKeys = input.rows.map((row) => ({
+    rowIndex: row.rowIndex,
+    operationId: deriveListRowOperationId(input.operationId, row.rowIndex),
+  }));
+
+  try {
+    return await db.transaction('rw', [db.datasets, db.runs, db.records], async () => {
+      const existingRun = await db.runs.where('operationId').equals(input.operationId).first();
+      const existingBatchRecord = await db.records.where('operationId').equals(input.operationId).first();
+
+      if (existingRun) {
+        if (getRunKind(existingRun) !== 'list' || existingRun.payloadHash !== payloadHash) {
+          return SaveListBatchResponseSchema.parse({
+            ok: false,
+            status: 'conflict',
+            operationId: input.operationId,
+            message: 'operation-payload-mismatch',
+          });
+        }
+        if (input.target.kind === 'existing' && existingRun.datasetId !== input.target.datasetId) {
+          return SaveListBatchResponseSchema.parse({
+            ok: false,
+            status: 'conflict',
+            operationId: input.operationId,
+            message: 'operation-target-mismatch',
+          });
+        }
+
+        const existingDataset = await db.datasets.get(existingRun.datasetId);
+        const existingRecords = await db.records.where('runId').equals(existingRun.id).toArray();
+        const sortedExisting = existingRecords
+          .filter((rec): rec is StoredListRecord => getRecordKind(rec) === 'list')
+          .sort((a, b) => a.rowIndex - b.rowIndex);
+
+        // Verify complete integrity of run, dataset, record counts, rowIndex, recordKind, and hashes
+        // before acknowledging an idempotent retry.
+        const isConsistent =
+          Boolean(existingDataset) &&
+          existingDataset!.kind === 'list' &&
+          existingRun.recordCount === input.rows.length &&
+          existingRecords.length === input.rows.length &&
+          sortedExisting.length === input.rows.length &&
+          sortedExisting.every((rec, idx) => {
+            const expected = expectedRowKeys[idx]!;
+            return (
+              rec.datasetId === existingRun.datasetId &&
+              rec.runId === existingRun.id &&
+              rec.recordKind === 'list' &&
+              rec.payloadHash === payloadHash &&
+              rec.batchOperationId === input.operationId &&
+              rec.rowIndex === expected.rowIndex &&
+              rec.operationId === expected.operationId
+            );
+          });
+
+        if (!isConsistent) {
+          return SaveListBatchResponseSchema.parse({
+            ok: false,
+            status: 'conflict',
+            operationId: input.operationId,
+            message: 'incomplete-or-inconsistent-batch',
+          });
+        }
+
+        return SaveListBatchResponseSchema.parse({
+          ok: true,
+          status: 'saved',
+          operationId: input.operationId,
+          alreadySaved: true,
+          dataset: existingDataset,
+          run: existingRun,
+          records: sortedExisting,
+          savedCount: sortedExisting.length,
+          skippedCount: input.skippedCount,
+        });
+      }
+
+      // Cross-kind collision: batch operationId already used as a record operationId.
+      if (existingBatchRecord) {
+        return SaveListBatchResponseSchema.parse({
+          ok: false,
+          status: 'conflict',
+          operationId: input.operationId,
+          message: 'operation-payload-mismatch',
+        });
+      }
+
+      // Derived row operationId collision check across BOTH runs and records tables.
+      for (const expected of expectedRowKeys) {
+        const dupRec = await db.records.where('operationId').equals(expected.operationId).first();
+        const dupRun = await db.runs.where('operationId').equals(expected.operationId).first();
+        if (dupRec || dupRun) {
+          return SaveListBatchResponseSchema.parse({
+            ok: false,
+            status: 'conflict',
+            operationId: input.operationId,
+            message: 'row-operation-id-conflict',
+          });
+        }
+      }
+
+      const now = new Date().toISOString();
+      let dataset: ListDataset;
+
+      if (input.target.kind === 'existing') {
+        const found = await db.datasets.get(input.target.datasetId);
+        if (!found) {
+          return SaveListBatchResponseSchema.parse({
+            ok: false,
+            status: 'not-found',
+            operationId: input.operationId,
+            message: 'dataset-not-found',
+          });
+        }
+        if (found.kind !== 'list') {
+          return SaveListBatchResponseSchema.parse({
+            ok: false,
+            status: 'schema-mismatch',
+            operationId: input.operationId,
+            message: 'dataset-kind-mismatch',
+          });
+        }
+        if (!areFieldSchemasCompatible(found.columns, input.columns)) {
+          return SaveListBatchResponseSchema.parse({
+            ok: false,
+            status: 'schema-mismatch',
+            operationId: input.operationId,
+            message: 'schema-incompatible',
+          });
+        }
+        dataset = {
+          ...found,
+          recordCount: found.recordCount + input.rows.length,
+          updatedAt: now,
+        };
+        await db.datasets.put(dataset);
+      } else {
+        const normalizedKey = buildDatasetNormalizedKey('list', input.target.name);
+        const duplicate = await db.datasets.where('normalizedKey').equals(normalizedKey).first();
+        if (duplicate) {
+          return SaveListBatchResponseSchema.parse({
+            ok: false,
+            status: 'name-conflict',
+            operationId: input.operationId,
+            existingDatasetId: duplicate.id,
+            message: 'dataset-name-exists',
+          });
+        }
+        dataset = {
+          id: generateId('ds'),
+          schemaVersion: LIST_ENTITY_SCHEMA_VERSION,
+          name: input.target.name,
+          normalizedKey,
+          kind: 'list',
+          columns: input.columns,
+          recordCount: input.rows.length,
+          createdAt: now,
+          updatedAt: now,
+        };
+        await db.datasets.add(dataset);
+      }
+
+      const run: Run = {
+        id: generateId('run'),
+        schemaVersion: LIST_ENTITY_SCHEMA_VERSION,
+        recordKind: 'list',
+        datasetId: dataset.id,
+        operationId: input.operationId,
+        payloadHash,
+        mode: 'list',
+        status: 'completed',
+        recordCount: input.rows.length,
+        createdAt: now,
+      };
+
+      const records: StoredListRecord[] = input.rows.map((row) => ({
+        id: generateId('rec'),
+        schemaVersion: LIST_ENTITY_SCHEMA_VERSION,
+        recordKind: 'list',
+        datasetId: dataset.id,
+        runId: run.id,
+        operationId: deriveListRowOperationId(input.operationId, row.rowIndex),
+        batchOperationId: input.operationId,
+        rowIndex: row.rowIndex,
+        payloadHash,
+        mode: 'list',
+        title: input.title,
+        values: row.values.map((v) => ({
+          fieldId: v.fieldId,
+          value: v.value,
+          status: v.status,
+          rawValue: v.rawValue,
+          warnings: [...v.warnings],
+        })),
+        warnings: [...row.warnings],
+        provenance: {
+          sanitizedUrl: safeUrl,
+          capturedAt: input.capturedAt,
+          savedAt: now,
+        },
+      }));
+
+      await db.runs.add(run);
+      await db.records.bulkAdd(records);
+
+      return SaveListBatchResponseSchema.parse({
+        ok: true,
+        status: 'saved',
+        operationId: input.operationId,
+        alreadySaved: false,
+        dataset,
+        run,
+        records,
+        savedCount: records.length,
+        skippedCount: input.skippedCount,
+      });
+    });
+  } catch (error) {
+    const err = error as { name?: string; message?: string };
+    if (err?.name === 'ConstraintError' || err?.name === 'BulkError') {
+      return SaveListBatchResponseSchema.parse({
+        ok: false,
+        status: 'conflict',
+        operationId: input.operationId,
+        message: 'storage-constraint-conflict',
+      });
+    }
+    return SaveListBatchResponseSchema.parse({
+      ok: false,
+      status: 'storage-error',
+      operationId: input.operationId,
+      message: err?.message ?? 'storage-failure',
+    });
+  }
+}
+
 export async function listDatasets(db: DataHarborDB = getSharedDb()): Promise<Dataset[]> {
   return db.datasets.orderBy('updatedAt').reverse().toArray();
 }
@@ -499,7 +774,25 @@ export async function listRecordsByDataset(
   db: DataHarborDB = getSharedDb(),
 ): Promise<StoredRecord[]> {
   const records = await db.records.where('datasetId').equals(datasetId).toArray();
-  return records.sort((a, b) => b.provenance.savedAt.localeCompare(a.provenance.savedAt));
+  const hasListRecords = records.some((rec) => getRecordKind(rec) === 'list');
+  if (!hasListRecords) {
+    return records.sort((a, b) => b.provenance.savedAt.localeCompare(a.provenance.savedAt));
+  }
+  // Keep list batches grouped together without interleaving even when two batches share savedAt,
+  // and preserve original rowIndex order ascending inside each batch.
+  return records.sort((a, b) => {
+    const savedDiff = b.provenance.savedAt.localeCompare(a.provenance.savedAt);
+    if (savedDiff !== 0) {
+      return savedDiff;
+    }
+    if (a.runId !== b.runId) {
+      return b.runId.localeCompare(a.runId);
+    }
+    if (a.recordKind === 'list' && b.recordKind === 'list') {
+      return a.rowIndex - b.rowIndex;
+    }
+    return a.id.localeCompare(b.id);
+  });
 }
 
 export async function saveTemplate(

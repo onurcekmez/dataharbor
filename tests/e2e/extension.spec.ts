@@ -1298,6 +1298,39 @@ test('background list scope detects job cards, renders Shadow DOM overlay, valid
       'Data Analyst',
     ]);
 
+    // Slice 4C: Persist the extracted list batch to IndexedDB, reload the panel, and verify
+    // the dataset & row order survive panel reload and a full Chromium browser context restart.
+    const saveBatchRes = await panel.evaluate(async (snap) => {
+      return chrome.runtime.sendMessage({
+        type: 'SAVE_LIST_BATCH',
+        payload: {
+          operationId: 'e2e_lop_jobs_1',
+          target: { kind: 'new', name: 'E2E Jobs List' },
+          title: snap.pageTitle,
+          columns: snap.fields,
+          rows: snap.rows.map((r: { index: number; cells: Array<{ fieldId: string; value: string | number | null; status: string; rawValue: string | null; warnings: string[] }> }) => ({
+            rowIndex: r.index,
+            values: r.cells.map((c) => ({
+              fieldId: c.fieldId,
+              value: c.value,
+              status: c.status,
+              rawValue: c.rawValue,
+              warnings: c.warnings,
+            })),
+            warnings: [],
+          })),
+          confirmedCount: snap.rows.length,
+          skippedCount: 0,
+          warnings: [],
+          sanitizedUrl: snap.sanitizedUrl,
+          capturedAt: snap.extractedAt,
+        },
+      });
+    }, rowsRes.snapshot);
+    expect(saveBatchRes.ok, JSON.stringify(saveBatchRes)).toBe(true);
+    expect(saveBatchRes.dataset.kind).toBe('list');
+    expect(saveBatchRes.savedCount).toBe(2);
+
     // Clean up confirmed transient session via CLEAR_LIST_OVERLAY and verify content registry is cleared.
     const clearRes = await panel.evaluate(async (ctx) => {
       return chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: ctx });
@@ -1316,6 +1349,52 @@ test('background list scope detects job cards, renders Shadow DOM overlay, valid
       { ctx: token, scopeId: detectRes.snapshot.scopeSessionId, incl: validIds },
     );
     expect(revalAfterClear).toMatchObject({ ok: false, status: 'stale-context' });
+
+    // Panel reload check.
+    await panel.reload();
+    await expect(panel.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
+    const afterReload = await panel.evaluate(async (dsId: string) => {
+      return chrome.runtime.sendMessage({ type: 'LIST_RECORDS', datasetId: dsId });
+    }, saveBatchRes.dataset.id);
+    expect(afterReload.ok).toBe(true);
+    expect(afterReload.records.map((r: { rowIndex: number; values: Array<{ value: string }> }) => [r.rowIndex, r.values[0]!.value])).toEqual([
+      [0, 'Frontend Engineer'],
+      [1, 'Data Analyst'],
+    ]);
+
+    // Full Chromium context restart persistence check against the same profile dir.
+    await context.close();
+    const reopened = await chromium.launchPersistentContext(userDataDir, {
+      channel: 'chromium',
+      headless: true,
+      args: [`--disable-extensions-except=${testExtDir}`, `--load-extension=${testExtDir}`],
+    });
+    try {
+      let [sw2] = reopened.serviceWorkers();
+      if (!sw2) {
+        sw2 = await reopened.waitForEvent('serviceworker');
+      }
+      const extId2 = new URL(sw2.url()).host;
+      const panel2 = await reopened.newPage();
+      await panel2.goto(`chrome-extension://${extId2}/sidepanel.html`);
+      await expect(panel2.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
+      const afterRestart = await panel2.evaluate(async (dsId: string) => {
+        return chrome.runtime.sendMessage({ type: 'LIST_RECORDS', datasetId: dsId });
+      }, saveBatchRes.dataset.id);
+      expect(afterRestart.ok).toBe(true);
+      expect(afterRestart.records.map((r: { rowIndex: number; values: Array<{ value: string }> }) => [r.rowIndex, r.values[0]!.value])).toEqual([
+        [0, 'Frontend Engineer'],
+        [1, 'Data Analyst'],
+      ]);
+      // Open Datasets tab in UI and verify list dataset & rows render.
+      await panel2.getByRole('button', { name: 'Datasets' }).click();
+      await expect(panel2.getByRole('button', { name: /E2E Jobs List/ })).toBeVisible();
+      await panel2.getByRole('button', { name: /E2E Jobs List/ }).click();
+      await expect(panel2.getByRole('button', { name: /Row #1/ })).toBeVisible();
+      await expect(panel2.getByRole('button', { name: /Row #2/ })).toBeVisible();
+    } finally {
+      await reopened.close().catch(() => undefined);
+    }
   } finally {
     await context.close().catch(() => undefined);
     await server.close();

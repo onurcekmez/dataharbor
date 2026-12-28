@@ -3,6 +3,7 @@ import {
   CaptureModeSchema,
   CaptureStrategySchema,
   SaveFieldsRecordInputSchema,
+  SaveListBatchInputSchema,
   SaveTextRecordInputSchema,
   sanitizePageUrl,
   type CaptureMode,
@@ -89,6 +90,11 @@ export const SaveTextRecordRequestSchema = z.object({
 export const SaveFieldsRecordRequestSchema = z.object({
   type: z.literal('SAVE_FIELDS_RECORD'),
   payload: SaveFieldsRecordInputSchema,
+});
+
+export const SaveListBatchRequestSchema = z.object({
+  type: z.literal('SAVE_LIST_BATCH'),
+  payload: SaveListBatchInputSchema,
 });
 
 export const ListDatasetsRequestSchema = z.object({
@@ -247,6 +253,7 @@ export const RuntimeRequestSchema = z.discriminatedUnion('type', [
   CaptureTextRequestSchema,
   SaveTextRecordRequestSchema,
   SaveFieldsRecordRequestSchema,
+  SaveListBatchRequestSchema,
   ListDatasetsRequestSchema,
   ListRecordsRequestSchema,
   StartSelectionRequestSchema,

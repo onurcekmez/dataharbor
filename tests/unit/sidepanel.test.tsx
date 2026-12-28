@@ -3710,7 +3710,7 @@ describe('Quick Capture side panel UI', () => {
     expect(container.textContent).toContain('Total list character limit (100,000) reached.');
     expect(container.textContent).toContain('$99');
 
-    // Lease expiry preserves list field definitions while invalidating preview.
+    // Lease expiry preserves BOTH list field definitions AND the reviewed row preview with stale warning.
     await act(async () => {
       runtimeListeners.forEach((cb) =>
         cb(
@@ -3721,7 +3721,8 @@ describe('Quick Capture side panel UI', () => {
       );
     });
     expect(container.textContent).toContain('Your field definitions were preserved');
-    expect(container.querySelector('table.dh-preview-table')).toBeNull();
+    expect(container.textContent).toContain('The live list scope ended, but your reviewed row preview is preserved.');
+    expect(container.querySelector('table.dh-preview-table')).not.toBeNull();
     expect(container.querySelector('[data-list-field-id]')).not.toBeNull();
   });
 
@@ -3897,5 +3898,429 @@ describe('Quick Capture side panel UI', () => {
     expect(container.textContent).toContain(
       'List extraction response did not match the requested scope, fields, or rows.',
     );
+  });
+
+  it('saves reviewed list batch with partial/stale confirmations, preserves pendingSave across lease expiry, and retries same operationId', async () => {
+    const scopeSnap = {
+      scopeSessionId: 'lscope_save_4c',
+      parentSelector: 'section.jobs',
+      parentTag: 'section',
+      itemTag: 'article',
+      sampleCandidateId: 'lc_1',
+      candidates: [
+        { candidateId: 'lc_1', index: 0, tagName: 'article', textPreview: 'Card 1', matchStatus: 'matched', included: true, score: 1 },
+        { candidateId: 'lc_2', index: 1, tagName: 'article', textPreview: 'Card 2', matchStatus: 'matched', included: true, score: 1 },
+        { candidateId: 'lc_3', index: 2, tagName: 'article', textPreview: 'Card 3', matchStatus: 'matched', included: true, score: 1 },
+      ],
+      candidateCount: 3,
+      includedCount: 3,
+      ambiguousCount: 0,
+      hiddenSkippedCount: 0,
+      scannedSiblingCount: 3,
+      truncated: false,
+      scanLimitReason: null,
+      maxCandidates: 100,
+      maxSiblingsScanned: 500,
+      canStepUp: false,
+      canStepDown: false,
+      warnings: [],
+    };
+    const savePayloads: Array<{
+      operationId: string;
+      columns: Array<{ id: string; name: string; extractionType: string; dataType: string; numberLocale?: string }>;
+      rows: Array<{ rowIndex: number; values: Array<{ fieldId: string; value: string | number | null; status: string; rawValue: string | null; warnings: string[] }>; warnings: string[] }>;
+      skippedCount: number;
+      target: { kind: 'new'; name: string } | { kind: 'existing'; datasetId: string };
+    }> = [];
+    let saveAttempt = 0;
+    const savedDatasets: Array<Record<string, unknown>> = [];
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: {
+        type: string;
+        requestId?: string;
+        sessionGen?: number;
+        fields?: Array<{ id: string; name: string }>;
+        payload?: (typeof savePayloads)[number];
+      }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 62,
+            frameId: 0,
+            documentId: 'doc-62',
+            pageUrl: 'https://example.com/jobs',
+            sanitizedUrl: 'https://example.com/jobs',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({
+            ok: true,
+            datasets: [
+              {
+                id: 'ds_text_only',
+                schemaVersion: 2,
+                name: 'Wrong Text DS',
+                normalizedKey: 'text:wrong text ds',
+                kind: 'text',
+                recordCount: 1,
+                createdAt: '2026-12-28T10:00:00.000Z',
+                updatedAt: '2026-12-28T10:00:00.000Z',
+              },
+              ...savedDatasets,
+            ],
+          });
+        }
+        if (msg.type === 'START_SELECTION') {
+          return Promise.resolve({ ok: true, status: 'active' });
+        }
+        if (msg.type === 'DETECT_LIST_SCOPE') {
+          return Promise.resolve({ ok: true, status: 'detected', snapshot: scopeSnap });
+        }
+        if (msg.type === 'REVALIDATE_LIST_SCOPE') {
+          return Promise.resolve({ ok: true, status: 'validated', snapshot: scopeSnap });
+        }
+        if (msg.type === 'RESOLVE_LIST_FIELD') {
+          return Promise.resolve({
+            ok: true,
+            status: 'selected',
+            selector: 'span.price',
+            strategy: 'class',
+            tagName: 'span',
+            textPreview: '$10',
+            linkUrl: null,
+            imageUrl: null,
+            warnings: [],
+            positionalChecks: [],
+          });
+        }
+        if (msg.type === 'EXTRACT_LIST_ROWS') {
+          const fid = msg.fields?.[0]?.id ?? 'f1';
+          const fname = msg.fields?.[0]?.name ?? 'Price';
+          return Promise.resolve({
+            ok: true,
+            status: 'extracted',
+            snapshot: {
+              scopeSessionId: 'lscope_save_4c',
+              pageTitle: 'Jobs',
+              sanitizedUrl: 'https://example.com/jobs',
+              fields: [{ id: fid, name: fname, extractionType: 'visible-text', dataType: 'number', numberLocale: 'en' }],
+              rows: [
+                {
+                  rowId: 'lc_1',
+                  index: 0,
+                  status: 'ok',
+                  cells: [{ fieldId: fid, name: fname, extractionType: 'visible-text', dataType: 'number', numberLocale: 'en', status: 'ok', matchCount: 1, value: 100, rawValue: null, warnings: [] }],
+                },
+                {
+                  rowId: 'lc_2',
+                  index: 1,
+                  status: 'removed',
+                  cells: [{ fieldId: fid, name: fname, extractionType: 'visible-text', dataType: 'number', numberLocale: 'en', status: 'missing', matchCount: 0, value: null, rawValue: null, warnings: ['row-removed'] }],
+                },
+                {
+                  rowId: 'lc_3',
+                  index: 2,
+                  status: 'partial',
+                  cells: [{ fieldId: fid, name: fname, extractionType: 'visible-text', dataType: 'number', numberLocale: 'en', status: 'invalid-number', matchCount: 1, value: null, rawValue: '$99', warnings: ['invalid-number'] }],
+                },
+              ],
+              confirmedCount: 3,
+              extractedRowCount: 2,
+              skippedRowCount: 1,
+              missingCellCount: 1,
+              errorCellCount: 1,
+              totalChars: 6,
+              maxTotalChars: 100000,
+              maxFieldChars: 10000,
+              truncated: false,
+              warnings: [],
+              extractedAt: '2026-12-28T16:00:00.000Z',
+            },
+          });
+        }
+        if (msg.type === 'SAVE_LIST_BATCH' && msg.payload) {
+          saveAttempt += 1;
+          savePayloads.push(msg.payload);
+          if (saveAttempt === 1) {
+            return Promise.reject(new Error('ipc-lost'));
+          }
+          // Attempt 2: return an incomplete response missing `run` and `records` -> MUST preserve pendingSave!
+          if (saveAttempt === 2) {
+            return Promise.resolve({
+              ok: true,
+              status: 'saved',
+              operationId: msg.payload.operationId,
+              alreadySaved: false,
+              savedCount: msg.payload.rows.length,
+              skippedCount: msg.payload.skippedCount,
+              dataset: {
+                id: 'ds_list_saved',
+                schemaVersion: 1,
+                name: 'My Jobs',
+                normalizedKey: 'list:my jobs',
+                kind: 'list',
+                columns: msg.payload.columns,
+                recordCount: 2,
+                createdAt: '2026-12-28T16:00:00.000Z',
+                updatedAt: '2026-12-28T16:00:00.000Z',
+              },
+            });
+          }
+          // Attempt 3: return a complete, consistent response matching payload columns/target/rows/run.
+          const dsId =
+            msg.payload.target.kind === 'existing' ? msg.payload.target.datasetId : 'ds_list_saved';
+          const dsName =
+            msg.payload.target.kind === 'new' ? msg.payload.target.name : 'Dataset B';
+          const dsObj = {
+            id: dsId,
+            schemaVersion: 1,
+            name: dsName,
+            normalizedKey: `list:${dsName.toLowerCase()}`,
+            kind: 'list',
+            columns: msg.payload.columns,
+            recordCount: 2,
+            createdAt: '2026-12-28T16:00:00.000Z',
+            updatedAt: '2026-12-28T16:00:00.000Z',
+          };
+          const existingIdx = savedDatasets.findIndex((d) => d.id === dsId);
+          if (existingIdx === -1) savedDatasets.push(dsObj);
+          const runId = `run_${saveAttempt}`;
+          const hash = `hash_${saveAttempt}`;
+          return Promise.resolve({
+            ok: true,
+            status: 'saved',
+            operationId: msg.payload.operationId,
+            alreadySaved: false,
+            savedCount: msg.payload.rows.length,
+            skippedCount: msg.payload.skippedCount,
+            dataset: dsObj,
+            run: {
+              id: runId,
+              schemaVersion: 1,
+              recordKind: 'list',
+              datasetId: dsId,
+              operationId: msg.payload.operationId,
+              payloadHash: hash,
+              mode: 'list',
+              status: 'completed',
+              recordCount: msg.payload.rows.length,
+              createdAt: '2026-12-28T16:00:00.000Z',
+            },
+            records: msg.payload.rows.map((row, idx) => ({
+              id: `rec_${saveAttempt}_${idx}`,
+              schemaVersion: 1,
+              recordKind: 'list',
+              datasetId: dsId,
+              runId,
+              operationId: `lrow:${msg.payload!.operationId}:${row.rowIndex}`,
+              batchOperationId: msg.payload!.operationId,
+              rowIndex: row.rowIndex,
+              payloadHash: hash,
+              mode: 'list',
+              title: 'Jobs',
+              values: row.values,
+              warnings: row.warnings,
+              provenance: {
+                sanitizedUrl: 'https://example.com/jobs',
+                capturedAt: '2026-12-28T16:00:00.000Z',
+                savedAt: '2026-12-28T16:00:00.000Z',
+              },
+            })),
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+    act(() => {
+      getButton('List').click();
+    });
+    await act(async () => {
+      getButton('Pick sample item').click();
+    });
+    const tokSample = (
+      mockChrome.runtime.sendMessage.mock.calls.find(
+        (c) => (c[0] as { type: string }).type === 'START_SELECTION',
+      )?.[0] as { context: Record<string, unknown> }
+    ).context;
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: tokSample,
+            preview: { selectionRefId: 'ref_ls62', selector: '.job', strategy: 'class', status: 'unique', matchCount: 1, matchesTarget: true, tagName: 'article', textPreview: 'Card 1', linkUrl: null, imageUrl: null, warnings: [] },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 62 }, frameId: 0, documentId: 'doc-62' },
+        ),
+      );
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Confirm scope (3)').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Add field').click();
+    });
+    // Switch data type to Number so invalid-number-only row is kept.
+    const dataTypeSelect = Array.from(container.querySelectorAll('select')).find((s) =>
+      Array.from(s.options).some((o) => o.value === 'number'),
+    )!;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!;
+      setter.call(dataTypeSelect, 'number');
+      dataTypeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => {
+      getButton('Pick element').click();
+    });
+    const starts = mockChrome.runtime.sendMessage.mock.calls.filter(
+      (c) => (c[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const tokField = (starts[starts.length - 1]?.[0] as { context: Record<string, unknown> }).context;
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: tokField,
+            preview: { selectionRefId: 'ref_in62', selector: 'span.price', strategy: 'class', status: 'unique', matchCount: 1, matchesTarget: true, tagName: 'span', textPreview: '$10', linkUrl: null, imageUrl: null, warnings: [] },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 62 }, frameId: 0, documentId: 'doc-62' },
+        ),
+      );
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    await flushPromises();
+
+    // Verify EN localization uses real existing save.* keys (no raw keys visible).
+    expect(container.textContent).toContain('+ New dataset');
+    expect(container.textContent).toContain('New dataset name');
+    expect(container.textContent).not.toContain('save.newDatasetOption');
+    expect(container.textContent).not.toContain('save.newDatasetNameLabel');
+    expect(container.textContent).not.toContain('save.newDatasetPlaceholder');
+
+    // Switch to TR and verify localized save.* labels without raw keys.
+    const langSelect = Array.from(container.querySelectorAll('select')).find((s) =>
+      Array.from(s.options).some((o) => o.value === 'tr'),
+    ) as HTMLSelectElement;
+    expect(langSelect).toBeDefined();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!;
+      setter.call(langSelect, 'tr');
+      langSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('+ Yeni veri seti');
+    expect(container.textContent).toContain('Yeni veri seti adı');
+    expect(container.textContent).not.toContain('save.newDataset');
+    const trInput = Array.from(container.querySelectorAll('input[type="text"]')).pop() as HTMLInputElement;
+    expect(trInput.placeholder).toBe('ör. Okuma notları');
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!;
+      setter.call(langSelect, 'en');
+      langSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flushPromises();
+
+    // Cross-kind Text dataset must NOT appear in List save target dropdown.
+    expect(container.textContent).not.toContain('Wrong Text DS');
+    // Saveable = 2 (row 0 ok + row 2 invalid-number with $99), skipped = 1 (row 1 removed).
+    expect(container.textContent).toContain('Will save 2 rows · Skip 1 rows (out of 3 confirmed)');
+
+    // Enter new dataset name and confirm partial batch.
+    const targetInput = Array.from(container.querySelectorAll('input[type="text"]')).pop() as HTMLInputElement;
+    expect(targetInput.placeholder).toBe('e.g. Reading notes');
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(targetInput, 'My Jobs');
+      targetInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(getButton('Save list batch (2)').disabled).toBe(true);
+
+    const partialCb = Array.from(container.querySelectorAll('input[type="checkbox"]'))[0] as HTMLInputElement;
+    act(() => {
+      partialCb.click();
+    });
+    expect(getButton('Save list batch (2)').disabled).toBe(false);
+
+    // First save fails ambiguously -> pendingSave MUST remain and preserve original rowIndex [0, 2].
+    await act(async () => {
+      getButton('Save list batch (2)').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Retry safely with the same operation ID');
+    expect(savePayloads[0]!.rows.map((r) => r.rowIndex)).toEqual([0, 2]);
+    expect(savePayloads[0]!.skippedCount).toBe(1);
+
+    // Attempt 2: incomplete response missing run/records -> MUST preserve pendingSave and NOT mark saved!
+    await act(async () => {
+      getButton('Retry save').click();
+    });
+    await flushPromises();
+    expect(savePayloads.length).toBe(2);
+    expect(savePayloads[1]!.operationId).toBe(savePayloads[0]!.operationId);
+    expect(getButton('Retry save')).toBeDefined();
+    expect(container.textContent).not.toContain('Saved 2 rows to "My Jobs".');
+
+    // Lease expiry DURING pendingSave must NOT lose pendingSave or the preview.
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          { type: 'LIST_OVERLAY_CANCELLED', context: tokSample, reason: 'lease-expired' },
+          // @ts-expect-error mock sender
+          { tab: { id: 62 }, frameId: 0, documentId: 'doc-62' },
+        ),
+      );
+    });
+    expect(container.textContent).toContain('Retry save');
+    expect(container.querySelector('table.dh-preview-table')).not.toBeNull();
+
+    // Attempt 3: valid full response resolves, switches target to real dataset ID, and locks as Saved!
+    await act(async () => {
+      getButton('Retry save').click();
+    });
+    await flushPromises();
+    expect(savePayloads.length).toBe(3);
+    expect(savePayloads[2]!.operationId).toBe(savePayloads[0]!.operationId);
+    expect(container.textContent).toContain('Saved 2 rows to "My Jobs".');
+    const savedBtn = getButton('Saved');
+    expect(savedBtn.disabled).toBe(true);
+    // Attempting to click Saved sends zero additional SAVE_LIST_BATCH requests.
+    await act(async () => {
+      savedBtn.click();
+    });
+    expect(savePayloads.length).toBe(3);
+
+    // Target switching A -> B (new) -> A keeps A locked as Saved (no duplicate save!).
+    const targetSelect = Array.from(container.querySelectorAll('select')).find((s) =>
+      Array.from(s.options).some((o) => o.value === '__new_list__'),
+    )!;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!;
+      setter.call(targetSelect, '__new_list__');
+      targetSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(getButton('Save list batch (2)')).toBeDefined();
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!;
+      setter.call(targetSelect, 'ds_list_saved');
+      targetSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(getButton('Saved').disabled).toBe(true);
   });
 });

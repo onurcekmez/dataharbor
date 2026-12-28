@@ -108,9 +108,32 @@
     "loadError": "Could not load datasets.",
     "kindText": "Text",
     "kindFields": "Fields",
+    "kindList": "List",
     "columnCount": "{{count}} columns",
     "columnsLabel": "Columns",
-    "fieldsSummary": "{{ok}}/{{total}} extracted"
+    "fieldsSummary": "{{ok}}/{{total}} extracted",
+    "rowLabel": "Row #{{index}}",
+    "capturedAtLabel": "Captured at",
+    "savedAtLabel": "Saved at"
+  },
+  "listSave": {
+    "heading": "Save list batch",
+    "summary": "Will save {{save}} rows · Skip {{skip}} rows (out of {{confirmed}} confirmed)",
+    "skipBreakdown": "Skipped: {{status}} unavailable/unconfirmed, {{empty}} empty/no valid values",
+    "noSaveableRows": "No rows contain a valid typed value or safe invalid-number raw value to save.",
+    "fieldsChangedBlocked": "List fields changed — extract preview again before saving.",
+    "schemaIncompatible": "Selected dataset schema does not match these list columns. Choose a compatible list dataset or create a new one.",
+    "kindMismatch": "Cannot save list rows into a text or fields dataset.",
+    "partialConfirm": "I confirm saving this partial batch ({{save}} saved, {{skip}} skipped, preserving null/invalid cells and warnings).",
+    "staleConfirmSource": "Page or scope changed — I confirm saving this reviewed snapshot from {{source}}.",
+    "staleConfirmUnknown": "Page or scope changed — I confirm saving this reviewed snapshot from the previous page.",
+    "saveButton": "Save list batch ({{count}})",
+    "saving": "Saving list batch...",
+    "savedStatus": "Saved {{count}} rows to \"{{name}}\".",
+    "alreadySavedStatus": "Already saved {{count}} rows to \"{{name}}\".",
+    "retryButton": "Retry save",
+    "pendingHint": "Previous batch save could not be confirmed. Retry safely with the same operation ID (no duplicates).",
+    "scopeExpiredPreserved": "The live list scope ended, but your reviewed row preview is preserved. Reconfirm to save it or pick a new sample item to re-extract."
   },
   "fieldsSave": {
     "heading": "Save structured record",

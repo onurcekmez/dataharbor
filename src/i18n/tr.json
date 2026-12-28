@@ -108,9 +108,32 @@
     "loadError": "Veri setleri yüklenemedi.",
     "kindText": "Metin",
     "kindFields": "Alanlar",
+    "kindList": "Liste",
     "columnCount": "{{count}} kolon",
     "columnsLabel": "Kolonlar",
-    "fieldsSummary": "{{ok}}/{{total}} çıkarıldı"
+    "fieldsSummary": "{{ok}}/{{total}} çıkarıldı",
+    "rowLabel": "Satır #{{index}}",
+    "capturedAtLabel": "Yakalama zamanı",
+    "savedAtLabel": "Kayıt zamanı"
+  },
+  "listSave": {
+    "heading": "Liste grubunu kaydet",
+    "summary": "{{save}} satır kaydedilecek · {{skip}} satır atlanacak (onaylanan: {{confirmed}})",
+    "skipBreakdown": "Atlanan: {{status}} kullanılamaz/onaysız, {{empty}} boş/geçerli değer yok",
+    "noSaveableRows": "Kaydedilecek geçerli tipli değer veya güvenli geçersiz-sayı ham değeri içeren satır yok.",
+    "fieldsChangedBlocked": "Liste alanları değişti — kaydetmeden önce önizlemeyi yeniden çıkarın.",
+    "schemaIncompatible": "Seçilen veri seti şeması bu liste kolonlarıyla uyumlu değil. Uyumlu bir liste veri seti seçin veya yeni oluşturun.",
+    "kindMismatch": "Liste satırları metin veya alan veri setine kaydedilemez.",
+    "partialConfirm": "Bu kısmi grubu kaydetmeyi onaylıyorum ({{save}} kaydedilecek, {{skip}} atlanacak; null/geçersiz hücreler ve uyarılar korunur).",
+    "staleConfirmSource": "Sayfa veya kapsam değişti — {{source}} kaynağından alınan incelenmiş görüntüyü kaydetmeyi onaylıyorum.",
+    "staleConfirmUnknown": "Sayfa veya kapsam değişti — önceki sayfadan alınan incelenmiş görüntüyü kaydetmeyi onaylıyorum.",
+    "saveButton": "Liste grubunu kaydet ({{count}})",
+    "saving": "Liste grubu kaydediliyor...",
+    "savedStatus": "\"{{name}}\" veri setine {{count}} satır kaydedildi.",
+    "alreadySavedStatus": "\"{{name}}\" veri setine {{count}} satır zaten kaydedilmiş.",
+    "retryButton": "Kaydı yeniden dene",
+    "pendingHint": "Önceki toplu kayıt sonucu doğrulanamadı. Çoğaltma olmadan aynı işlem kimliğiyle güvenle yeniden deneyin.",
+    "scopeExpiredPreserved": "Canlı liste kapsamı sona erdi ancak incelenmiş satır önizlemeniz korundu. Kaydetmek için yeniden onaylayın veya yeniden çıkarmak üzere yeni bir örnek seçin."
   },
   "fieldsSave": {
     "heading": "Yapılandırılmış kaydı kaydet",
