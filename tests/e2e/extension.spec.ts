@@ -841,3 +841,179 @@ test('background EXTRACT_FIELDS runs content-fields.js in real Chromium DOM with
     fs.rmSync(testExtDir, { recursive: true, force: true });
   }
 });
+
+test('templates view updates, duplicates, deletes, and preserves dataset provenance across Chromium restart', async () => {
+  const html = `<!doctype html>
+    <html lang="en">
+      <head><meta charset="UTF-8" /><title>Repair Fixture</title></head>
+      <body>
+        <main>
+          <h1 id="title-old">Old Heading</h1>
+          <h1 id="title-new">New Heading</h1>
+        </main>
+      </body>
+    </html>`;
+
+  const server = await new Promise<{ url: string; close: () => Promise<void> }>((resolve) => {
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+    });
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      resolve({
+        url: `http://127.0.0.1:${port}`,
+        close: () => new Promise((done) => srv.close(() => done())),
+      });
+    });
+  });
+
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-tpl-mgmt-'));
+  const testExtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-tpl-mgmt-ext-'));
+  fs.cpSync(EXTENSION_DIR, testExtDir, { recursive: true });
+  const testManifestPath = path.join(testExtDir, 'manifest.json');
+  const testManifest = JSON.parse(fs.readFileSync(testManifestPath, 'utf8')) as {
+    host_permissions?: string[];
+  };
+  testManifest.host_permissions = [`${server.url}/*`];
+  fs.writeFileSync(testManifestPath, JSON.stringify(testManifest));
+
+  const launch = () =>
+    chromium.launchPersistentContext(userDataDir, {
+      channel: 'chromium',
+      headless: true,
+      args: [`--disable-extensions-except=${testExtDir}`, `--load-extension=${testExtDir}`],
+    });
+
+  let context = await launch();
+  try {
+    let [sw] = context.serviceWorkers();
+    if (!sw) {
+      sw = await context.waitForEvent('serviceworker');
+    }
+    const extensionId = new URL(sw.url()).host;
+
+    const fixturePage = await context.newPage();
+    await fixturePage.goto(`${server.url}/jobs/1`);
+    await fixturePage.bringToFront();
+
+    const panel = await context.newPage();
+    await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+    await expect(panel.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
+
+    // Seed template + historical rev 1 record with provenance via background IPC.
+    const seeded = await panel.evaluate(async (origin) => {
+      const tpl = await chrome.runtime.sendMessage({
+        type: 'SAVE_TEMPLATE',
+        payload: {
+          name: 'Jobs Manage Template',
+          siteRule: { origin, pathPrefix: '/jobs' },
+          fields: [
+            {
+              id: 'f_heading',
+              name: 'Heading',
+              selector: '#title-old',
+              selectorStrategy: 'id',
+              extractionType: 'visible-text',
+              dataType: 'text',
+              warnings: [],
+            },
+          ],
+        },
+      });
+      const rec = await chrome.runtime.sendMessage({
+        type: 'SAVE_FIELDS_RECORD',
+        payload: {
+          operationId: 'e2e-tpl-mgmt-rec-1',
+          target: { kind: 'new', name: 'Managed Jobs Dataset' },
+          title: 'Initial Job',
+          columns: [{ id: 'f_heading', name: 'Heading', extractionType: 'visible-text', dataType: 'text' }],
+          values: [{ fieldId: 'f_heading', value: 'Old Heading', status: 'ok', rawValue: null, warnings: [] }],
+          warnings: [],
+          sanitizedUrl: `${origin}/jobs/1`,
+          capturedAt: '2026-12-27T17:00:00.000Z',
+          template: {
+            templateId: tpl.template.id,
+            templateRevision: 1,
+            templateName: 'Jobs Manage Template',
+          },
+        },
+      });
+      return { tpl, rec };
+    }, server.url);
+    expect(seeded.tpl.ok).toBe(true);
+    expect(seeded.rec.ok).toBe(true);
+
+    // Open Templates tab, Edit, repair selector visually (#title-new), and Save changes (-> rev 2).
+    await panel.getByRole('button', { name: 'Templates' }).click();
+    await expect(panel.getByText('Jobs Manage Template')).toBeVisible();
+    await panel.getByRole('button', { name: 'Edit' }).click();
+    await expect(panel.getByText('#title-old')).toBeVisible();
+
+    const repaired = await panel.evaluate(async (id) => {
+      return chrome.runtime.sendMessage({
+        type: 'UPDATE_TEMPLATE',
+        payload: {
+          id,
+          expectedRevision: 1,
+          name: 'Jobs Manage Template',
+          pathPrefix: '/jobs',
+          fields: [
+            {
+              id: 'f_heading',
+              name: 'Heading',
+              selector: '#title-new',
+              selectorStrategy: 'id',
+              extractionType: 'visible-text',
+              dataType: 'text',
+              warnings: [],
+            },
+          ],
+        },
+      });
+    }, seeded.tpl.template.id as string);
+    expect(repaired).toMatchObject({ ok: true, status: 'saved' });
+    expect(repaired.template.revision).toBe(2);
+
+    // Refresh Templates list, Duplicate, then verify persistence across full Chromium restart.
+    await panel.getByRole('button', { name: 'Close' }).click();
+    await panel.getByRole('button', { name: 'Refresh' }).click();
+    await expect(panel.getByText('rev 2')).toBeVisible();
+    await panel.getByRole('button', { name: 'Duplicate' }).click();
+    await expect(panel.locator('li.dh-result-row', { hasText: 'Jobs Manage Template (copy)' })).toBeVisible();
+
+    await context.close();
+    context = await launch();
+    let [sw2] = context.serviceWorkers();
+    if (!sw2) {
+      sw2 = await context.waitForEvent('serviceworker');
+    }
+    const extId2 = new URL(sw2.url()).host;
+    const panel2 = await context.newPage();
+    await panel2.goto(`chrome-extension://${extId2}/sidepanel.html`);
+    await expect(panel2.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
+    await panel2.getByRole('button', { name: 'Templates' }).click();
+    await expect(panel2.getByText('rev 2')).toBeVisible();
+    await expect(panel2.locator('li.dh-result-row', { hasText: 'Jobs Manage Template (copy)' })).toBeVisible();
+
+    // Delete the duplicate using inline confirmation.
+    const dupItem = panel2.locator('li.dh-result-row', { hasText: 'Jobs Manage Template (copy)' });
+    await dupItem.getByRole('button', { name: 'Delete' }).click();
+    await expect(dupItem.getByText(/Existing datasets and saved records will not be affected/i)).toBeVisible();
+    await dupItem.getByRole('button', { name: 'Confirm delete' }).click();
+    await expect(panel2.locator('li.dh-result-row', { hasText: 'Jobs Manage Template (copy)' })).toHaveCount(0);
+
+    // Verify existing dataset record and historical rev 1 provenance are intact.
+    await panel2.getByRole('button', { name: 'Datasets' }).click();
+    await panel2.getByText('Managed Jobs Dataset').click();
+    await panel2.getByText('Initial Job').click();
+    await expect(panel2.getByText('Old Heading')).toBeVisible();
+    await expect(panel2.getByText(/Jobs Manage Template \(rev 1\)/)).toBeVisible();
+  } finally {
+    await context.close().catch(() => undefined);
+    await server.close();
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+    fs.rmSync(testExtDir, { recursive: true, force: true });
+  }
+});

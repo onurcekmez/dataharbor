@@ -2374,4 +2374,763 @@ describe('Quick Capture side panel UI', () => {
     expect(container.textContent).toContain('Extraction response did not match the requested fields.');
     expect(container.textContent).not.toContain('WRONG_REV_VALUE');
   });
+
+  it('manages templates independently of activeTab, guards unsaved edits, isolates selector repair, and blocks outdated new saves while keeping pendingSave retries', async () => {
+    let tplStore: Array<{
+      id: string;
+      schemaVersion: number;
+      revision: number;
+      name: string;
+      normalizedKey: string;
+      mode: string;
+      siteRule: { origin: string; pathPrefix?: string };
+      fields: Array<{
+        id: string;
+        name: string;
+        selector: string;
+        selectorStrategy: string;
+        extractionType: string;
+        dataType: string;
+        warnings: string[];
+      }>;
+      createdAt: string;
+      updatedAt: string;
+    }> = [
+      {
+        id: 'tpl_m1',
+        schemaVersion: 1,
+        revision: 1,
+        name: 'Job Rules',
+        normalizedKey: 'https://example.com|/jobs|job rules',
+        mode: 'fields',
+        siteRule: { origin: 'https://example.com', pathPrefix: '/jobs' },
+        fields: [
+          {
+            id: 'fld_stable_1',
+            name: 'Title',
+            selector: 'h1.old-title',
+            selectorStrategy: 'class',
+            extractionType: 'visible-text',
+            dataType: 'text',
+            warnings: [],
+          },
+        ],
+        createdAt: '2026-12-27T14:00:00.000Z',
+        updatedAt: '2026-12-27T14:00:00.000Z',
+      },
+    ];
+    let contextStatus: 'ready' | 'permission-denied' = 'permission-denied';
+    let saveAttempt = 0;
+    const savedOps: string[] = [];
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: {
+        type: string;
+        requestId?: string;
+        sessionGen?: number;
+        context?: unknown;
+        payload?: { id?: string; expectedRevision?: number; name?: string; pathPrefix?: string; fields?: typeof tplStore[0]['fields']; operationId?: string };
+      }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: contextStatus,
+            tabId: 30,
+            frameId: 0,
+            documentId: 'doc-30',
+            pageUrl: contextStatus === 'ready' ? 'https://example.com/jobs/7' : null,
+            sanitizedUrl: contextStatus === 'ready' ? 'https://example.com/jobs/7' : null,
+            origin: contextStatus === 'ready' ? 'https://example.com' : null,
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'LIST_TEMPLATES') {
+          return Promise.resolve({ ok: true, templates: tplStore });
+        }
+        if (msg.type === 'DUPLICATE_TEMPLATE') {
+          const copy = {
+            ...tplStore[0]!,
+            id: 'tpl_m1_copy',
+            revision: 1,
+            name: 'Job Rules (copy)',
+            normalizedKey: 'https://example.com|/jobs|job rules (copy)',
+          };
+          tplStore = [copy, ...tplStore];
+          return Promise.resolve({ ok: true, status: 'saved', template: copy });
+        }
+        if (msg.type === 'UPDATE_TEMPLATE') {
+          const existing = tplStore.find((t) => t.id === msg.payload?.id);
+          if (!existing || existing.revision !== msg.payload?.expectedRevision) {
+            return Promise.resolve({ ok: false, status: 'revision-conflict' });
+          }
+          const updated = {
+            ...existing,
+            revision: existing.revision + 1,
+            name: msg.payload!.name!,
+            siteRule: {
+              origin: existing.siteRule.origin,
+              ...(msg.payload!.pathPrefix ? { pathPrefix: msg.payload!.pathPrefix } : {}),
+            },
+            fields: msg.payload!.fields!,
+            updatedAt: '2026-12-27T16:30:00.000Z',
+          };
+          tplStore = tplStore.map((t) => (t.id === updated.id ? updated : t));
+          return Promise.resolve({ ok: true, status: 'saved', template: updated });
+        }
+        if (msg.type === 'DELETE_TEMPLATE') {
+          tplStore = tplStore.filter((t) => t.id !== msg.payload?.id);
+          return Promise.resolve({ ok: true, status: 'deleted', id: msg.payload?.id });
+        }
+        if (msg.type === 'START_SELECTION') {
+          return Promise.resolve({ ok: true, status: 'active' });
+        }
+        if (msg.type === 'RELEASE_SELECTION_REF') {
+          return Promise.resolve({ ok: true });
+        }
+        if (msg.type === 'EXTRACT_WITH_TEMPLATE') {
+          const cur = tplStore[0]!;
+          return Promise.resolve({
+            ok: true,
+            status: 'extracted',
+            context: msg.context,
+            snapshot: {
+              pageTitle: 'Job 7',
+              sanitizedUrl: 'https://example.com/jobs/7',
+              totalChars: 8,
+              maxTotalChars: 100000,
+              maxFieldChars: 10000,
+              maxFields: 25,
+              warnings: [],
+              extractedAt: '2026-12-27T16:40:00.000Z',
+              template: { templateId: cur.id, templateRevision: cur.revision, templateName: cur.name },
+              fields: [
+                { fieldId: 'fld_stable_1', name: 'Title', extractionType: 'visible-text', dataType: 'text', selector: cur.fields[0]!.selector, status: 'ok', matchCount: 1, value: 'Engineer', rawValue: null, warnings: [] },
+              ],
+            },
+          });
+        }
+        if (msg.type === 'SAVE_FIELDS_RECORD') {
+          saveAttempt += 1;
+          savedOps.push(msg.payload!.operationId!);
+          if (saveAttempt === 1) {
+            return Promise.reject(new Error('response-lost'));
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 'saved',
+            operationId: msg.payload!.operationId,
+            alreadySaved: true,
+            dataset: {
+              id: 'ds_retry_ok',
+              schemaVersion: 2,
+              name: 'Retry Set',
+              normalizedKey: 'fields:retry set',
+              kind: 'fields',
+              columns: [{ id: 'fld_stable_1', name: 'Title', extractionType: 'visible-text', dataType: 'text' }],
+              recordCount: 1,
+              createdAt: '2026-12-27T16:41:00.000Z',
+              updatedAt: '2026-12-27T16:41:00.000Z',
+            },
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    // Templates tab works even when activeTab is permission-denied.
+    await act(async () => {
+      getButton('Templates').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Job Rules');
+
+    // Duplicate works without activeTab permission.
+    await act(async () => {
+      getButton('Duplicate').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Job Rules (copy)');
+
+    // Delete requires explicit confirmation noting datasets are unaffected.
+    const deleteButtons = Array.from(container.querySelectorAll('button')).filter((b) => b.textContent === 'Delete');
+    act(() => {
+      deleteButtons[0]!.click();
+    });
+    expect(container.textContent).toContain('Existing datasets and saved records will not be affected.');
+    await act(async () => {
+      getButton('Confirm delete').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Deleted template "Job Rules (copy)".');
+    expect(container.querySelector('ul.dh-list')?.textContent ?? '').not.toContain('Job Rules (copy)');
+
+    // Edit draft dirty guard prevents silent loss on tab switch.
+    act(() => {
+      getButton('Edit').click();
+    });
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    const nameInput = container.querySelector('section[aria-labelledby="dh-template-edit-heading"] input[type="text"]') as HTMLInputElement;
+    act(() => {
+      setter?.call(nameInput, 'Job Rules Edited');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    // Repair selector is disabled while permission-denied.
+    expect(getButton('Repair selector').disabled).toBe(true);
+
+    act(() => {
+      getButton('Datasets').click();
+    });
+    expect(container.textContent).toContain('You have unsaved template changes.');
+    act(() => {
+      getButton('Keep editing').click();
+    });
+    expect(container.textContent).toContain('Edit template');
+
+    // Discard switches to the requested tab cleanly.
+    act(() => {
+      getButton('Datasets').click();
+    });
+    act(() => {
+      getButton('Discard changes').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Saved datasets');
+
+    // Now grant compatible page access and visually repair the selector in draft only.
+    contextStatus = 'ready';
+    act(() => {
+      getButton('Extract').click();
+    });
+    await act(async () => {
+      getButton('Refresh context').click();
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Templates').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Edit').click();
+    });
+    await act(async () => {
+      getButton('Repair selector').click();
+    });
+    await flushPromises();
+
+    const repairStart = mockChrome.runtime.sendMessage.mock.calls.filter(
+      (call) => (call[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const repairToken = (repairStart[repairStart.length - 1]?.[0] as { context: Record<string, unknown> }).context;
+
+    // Wrong-token event must be ignored.
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: { ...repairToken, requestId: 'stale-repair' },
+            preview: {
+              selectionRefId: 'ref_wrong',
+              selector: '#wrong',
+              strategy: 'id',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'h1',
+              textPreview: 'Wrong',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 30 }, frameId: 0, documentId: 'doc-30' },
+        ),
+      );
+    });
+    expect(container.textContent).toContain('h1.old-title');
+
+    // Valid repair event updates draft ONLY (preserving stable field ID, not persisting yet).
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: repairToken,
+            preview: {
+              selectionRefId: 'ref_repair_ok',
+              selector: 'h1[data-testid="job-title"]',
+              strategy: 'attribute',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'h1',
+              textPreview: 'Engineer',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: ['fragile-selector'],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 30 }, frameId: 0, documentId: 'doc-30' },
+        ),
+      );
+    });
+    expect(container.textContent).toContain('h1[data-testid="job-title"]');
+    expect(tplStore[0]!.revision).toBe(1);
+
+    // Save changes bumps template to rev 2.
+    await act(async () => {
+      getButton('Save changes').click();
+    });
+    await flushPromises();
+    expect(tplStore[0]!.revision).toBe(2);
+    expect(container.textContent).toContain('Saved "Job Rules" (rev 2).');
+
+    // Extract preview with rev 2, trigger ambiguous save -> pendingSave retry STILL succeeds even if template is deleted!
+    act(() => {
+      getButton('Extract').click();
+    });
+    act(() => {
+      getButton('Fields').click();
+    });
+    act(() => {
+      getButton('Select').click();
+    });
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    await flushPromises();
+
+    // First verify NEW save is blocked if template is revised before save starts.
+    tplStore = [{ ...tplStore[0]!, revision: 3 }];
+    await act(async () => {
+      getButton('Templates').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Extract').click();
+    });
+    expect(container.textContent).toContain('updated to a newer revision');
+    expect(getButton('Save structured record').disabled).toBe(true);
+
+    // Restore rev 2, start save (response lost -> pendingSave), then delete template -> Retry save MUST stay enabled with same operationId.
+    tplStore = [{ ...tplStore[0]!, revision: 2 }];
+    await act(async () => {
+      getButton('Templates').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Extract').click();
+    });
+    const dsInput = container.querySelector('input[placeholder="e.g. Reading notes"]') as HTMLInputElement;
+    act(() => {
+      setter?.call(dsInput, 'Retry Set');
+      dsInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      getButton('Save structured record').click();
+    });
+    await flushPromises();
+
+    tplStore = [];
+    await act(async () => {
+      getButton('Templates').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Extract').click();
+    });
+    expect(getButton('Retry save').disabled).toBe(false);
+    await act(async () => {
+      getButton('Retry save').click();
+    });
+    await flushPromises();
+    expect(savedOps).toHaveLength(2);
+    expect(savedOps[0]).toBe(savedOps[1]);
+    expect(container.textContent).toContain('Already saved to "Retry Set".');
+  });
+
+  it('cancels active and pending repair sessions on Discard changes, supports cancel retry, and isolates late responses', async () => {
+    const cancelCalls: Array<{ type: string; context?: { requestId?: string } }> = [];
+    const releasedRefs: string[] = [];
+    let cancelShouldSucceed = false;
+    let resolvePendingStart: ((val: unknown) => void) | null = null;
+    let startCount = 0;
+
+    const tpl = {
+      id: 'tpl_repair_discard',
+      schemaVersion: 1,
+      revision: 1,
+      name: 'Repair Template',
+      normalizedKey: 'https://example.com|/jobs|repair template',
+      mode: 'fields',
+      siteRule: { origin: 'https://example.com', pathPrefix: '/jobs' },
+      fields: [
+        {
+          id: 'fld_r1',
+          name: 'Title',
+          selector: 'h1.old-title',
+          selectorStrategy: 'class',
+          extractionType: 'visible-text',
+          dataType: 'text',
+          warnings: [],
+        },
+      ],
+      createdAt: '2026-12-27T14:00:00.000Z',
+      updatedAt: '2026-12-27T14:00:00.000Z',
+    };
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; context?: { requestId?: string }; selectionRefId?: string }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 40,
+            frameId: 0,
+            documentId: 'doc-40',
+            pageUrl: 'https://example.com/jobs/10',
+            sanitizedUrl: 'https://example.com/jobs/10',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'LIST_TEMPLATES') {
+          return Promise.resolve({ ok: true, templates: [tpl] });
+        }
+        if (msg.type === 'START_SELECTION') {
+          startCount += 1;
+          if (startCount === 1) {
+            return Promise.resolve({ ok: true, status: 'active' });
+          }
+          return new Promise((resolve) => {
+            resolvePendingStart = resolve;
+          });
+        }
+        if (msg.type === 'CANCEL_SELECTION') {
+          cancelCalls.push(msg);
+          return Promise.resolve(
+            cancelShouldSucceed ? { ok: true, status: 'cancelled' } : { ok: false, status: 'error' },
+          );
+        }
+        if (msg.type === 'RELEASE_SELECTION_REF') {
+          if (msg.selectionRefId) {
+            releasedRefs.push(msg.selectionRefId);
+          }
+          return Promise.resolve({ ok: true });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    // 1. Active repair session -> Discard changes on Datasets tab switch must cancel picker.
+    await act(async () => {
+      getButton('Templates').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Edit').click();
+    });
+
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    const nameInput = container.querySelector(
+      'section[aria-labelledby="dh-template-edit-heading"] input[type="text"]',
+    ) as HTMLInputElement;
+    act(() => {
+      setter?.call(nameInput, 'Renamed Dirty Draft');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    await act(async () => {
+      getButton('Repair selector').click();
+    });
+    await flushPromises();
+
+    const start1 = mockChrome.runtime.sendMessage.mock.calls.find(
+      (call) => (call[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const token1 = (start1?.[0] as { context: { requestId: string } }).context;
+
+    act(() => {
+      getButton('Datasets').click();
+    });
+    expect(container.textContent).toContain('You have unsaved template changes.');
+
+    await act(async () => {
+      getButton('Discard changes').click();
+    });
+    await flushPromises();
+    await flushPromises();
+
+    // Must have sent CANCEL_SELECTION with the exact repair token.
+    expect(cancelCalls.length).toBeGreaterThanOrEqual(1);
+    expect(cancelCalls[0]?.context?.requestId).toBe(token1.requestId);
+    // Cancel failed -> retry banner must remain visible on Datasets tab.
+    expect(container.textContent).toContain('Could not cancel selection overlay');
+
+    // Late ELEMENT_SELECTED arriving before cancel retry completes releases ref and clears stale error.
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: token1,
+            preview: {
+              selectionRefId: 'ref_late_after_discard',
+              selector: '#late',
+              strategy: 'id',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'h1',
+              textPreview: 'Late',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 40 }, frameId: 0, documentId: 'doc-40' },
+        ),
+      );
+    });
+    expect(releasedRefs).toContain('ref_late_after_discard');
+    expect(container.textContent).not.toContain('Could not cancel selection overlay');
+
+    // Retry cancel now succeeds cleanly as well.
+    cancelShouldSucceed = true;
+    await act(async () => {
+      getButton('Templates').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Edit').click();
+    });
+    const nameInputRetry = container.querySelector(
+      'section[aria-labelledby="dh-template-edit-heading"] input[type="text"]',
+    ) as HTMLInputElement;
+    act(() => {
+      setter?.call(nameInputRetry, 'Retry Cancel Draft');
+      nameInputRetry.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    cancelShouldSucceed = false;
+    await act(async () => {
+      getButton('Repair selector').click();
+    });
+    await flushPromises();
+    const startRetryCalls = mockChrome.runtime.sendMessage.mock.calls.filter(
+      (call) => (call[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const tokenRetry = (startRetryCalls[startRetryCalls.length - 1]?.[0] as { context: { requestId: string } }).context;
+    act(() => {
+      getButton('Datasets').click();
+    });
+    await act(async () => {
+      getButton('Discard changes').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Could not cancel selection overlay');
+    cancelShouldSucceed = true;
+    const cancelsBeforeRetry = cancelCalls.length;
+    await act(async () => {
+      getButton('Cancel selection').click();
+    });
+    await flushPromises();
+    expect(cancelCalls.length).toBe(cancelsBeforeRetry + 1);
+    expect(cancelCalls[cancelCalls.length - 1]?.context?.requestId).toBe(tokenRetry.requestId);
+    expect(container.textContent).not.toContain('Could not cancel selection overlay');
+
+    // 2. Pending START_SELECTION -> Discard changes before START_SELECTION resolves must cancel late mount.
+    await act(async () => {
+      getButton('Templates').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Edit').click();
+    });
+    const nameInput2 = container.querySelector(
+      'section[aria-labelledby="dh-template-edit-heading"] input[type="text"]',
+    ) as HTMLInputElement;
+    act(() => {
+      setter?.call(nameInput2, 'Pending Repair Draft');
+      nameInput2.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    act(() => {
+      getButton('Repair selector').click();
+    });
+    const startCalls = mockChrome.runtime.sendMessage.mock.calls.filter(
+      (call) => (call[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const token2 = (startCalls[startCalls.length - 1]?.[0] as { context: { requestId: string } }).context;
+
+    act(() => {
+      getButton('Datasets').click();
+    });
+    const cancelsBeforeDiscard = cancelCalls.length;
+    await act(async () => {
+      getButton('Discard changes').click();
+    });
+    await flushPromises();
+    expect(cancelCalls.length).toBeGreaterThan(cancelsBeforeDiscard);
+
+    const cancelsBeforeLateResolve = cancelCalls.length;
+    await act(async () => {
+      resolvePendingStart?.({ ok: true, status: 'active' });
+    });
+    await flushPromises();
+    expect(cancelCalls.length).toBeGreaterThan(cancelsBeforeLateResolve);
+    expect(cancelCalls[cancelCalls.length - 1]?.context?.requestId).toBe(token2.requestId);
+  });
+
+  it('preserves unsaved dirty draft and old expectedRevision on Refresh after revision conflict until explicitly discarded', async () => {
+    let storedTemplate = {
+      id: 'tpl_rev_conflict',
+      schemaVersion: 1,
+      revision: 1,
+      name: 'Conflict Template',
+      normalizedKey: 'https://example.com|/jobs|conflict template',
+      mode: 'fields',
+      siteRule: { origin: 'https://example.com', pathPrefix: '/jobs' },
+      fields: [
+        {
+          id: 'fld_c1',
+          name: 'Title',
+          selector: 'h1.title',
+          selectorStrategy: 'class',
+          extractionType: 'visible-text',
+          dataType: 'text',
+          warnings: [],
+        },
+      ],
+      createdAt: '2026-12-27T14:00:00.000Z',
+      updatedAt: '2026-12-27T14:00:00.000Z',
+    };
+    const expectedRevisionsSent: number[] = [];
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; payload?: { expectedRevision?: number } }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 41,
+            frameId: 0,
+            documentId: 'doc-41',
+            pageUrl: 'https://example.com/jobs/11',
+            sanitizedUrl: 'https://example.com/jobs/11',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'LIST_TEMPLATES') {
+          return Promise.resolve({ ok: true, templates: [storedTemplate] });
+        }
+        if (msg.type === 'UPDATE_TEMPLATE') {
+          const exp = msg.payload?.expectedRevision ?? -1;
+          expectedRevisionsSent.push(exp);
+          if (exp !== storedTemplate.revision) {
+            return Promise.resolve({ ok: false, status: 'revision-conflict' });
+          }
+          return Promise.resolve({ ok: true, status: 'saved', template: storedTemplate });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    await act(async () => {
+      getButton('Templates').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Edit').click();
+    });
+
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    const nameInput = container.querySelector(
+      'section[aria-labelledby="dh-template-edit-heading"] input[type="text"]',
+    ) as HTMLInputElement;
+    act(() => {
+      setter?.call(nameInput, 'My Unsaved Local Edit');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // Remote/another tab updates the template to rev 2 while draft is open.
+    storedTemplate = { ...storedTemplate, revision: 2, name: 'Remote Rev 2' };
+
+    await act(async () => {
+      getButton('Save changes').click();
+    });
+    await flushPromises();
+    expect(expectedRevisionsSent).toEqual([1]);
+    expect(container.textContent).toContain('This template changed elsewhere.');
+    expect(getButton('Refresh')).toBeTruthy();
+
+    const editSection = () =>
+      container.querySelector('section[aria-labelledby="dh-template-edit-heading"]')!;
+    const refreshBtn = Array.from(editSection().querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Refresh',
+    );
+    expect(refreshBtn).toBeTruthy();
+
+    // Clicking Refresh must NOT silently wipe the dirty draft; it must ask explicitly.
+    await act(async () => {
+      refreshBtn!.click();
+    });
+    await flushPromises();
+
+    const inputAfterRefresh = container.querySelector(
+      'section[aria-labelledby="dh-template-edit-heading"] input[type="text"]',
+    ) as HTMLInputElement | null;
+    expect(inputAfterRefresh).not.toBeNull();
+    expect(inputAfterRefresh?.value).toBe('My Unsaved Local Edit');
+    expect(container.textContent).toContain('You have unsaved template changes.');
+    expect(container.textContent).toContain('rev 1');
+
+    // Keep editing preserves draft and old expectedRevision (never silently targets rev 2).
+    act(() => {
+      getButton('Keep editing').click();
+    });
+    await act(async () => {
+      getButton('Save changes').click();
+    });
+    await flushPromises();
+    expect(expectedRevisionsSent).toEqual([1, 1]);
+    expect(container.textContent).toContain('This template changed elsewhere.');
+
+    // Explicit Discard returns to refreshed list showing rev 2.
+    act(() => {
+      getButton('Close').click();
+    });
+    act(() => {
+      getButton('Discard changes').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Remote Rev 2');
+    expect(container.textContent).toContain('rev 2');
+  });
 });

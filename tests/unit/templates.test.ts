@@ -21,6 +21,8 @@ import {
 import { formatExportJson, formatExportMarkdown } from '../../src/core/export/formatters';
 import { DataHarborDB } from '../../src/storage/db';
 import {
+  deleteTemplate,
+  duplicateTemplate,
   getTemplateById,
   listDatasets,
   listRecordsByDataset,
@@ -28,6 +30,7 @@ import {
   saveFieldsRecord,
   saveTemplate,
   saveTextRecord,
+  updateTemplate,
 } from '../../src/storage/repository';
 
 let db: DataHarborDB;
@@ -454,5 +457,327 @@ describe('manual vs template extraction trust boundary and dataset provenance', 
     expect(retry.ok).toBe(true);
     expect(retry.alreadySaved).toBe(true);
     expect(await db.records.count()).toBe(1);
+  });
+});
+
+describe('template update, duplicate, delete, and revision compatibility', () => {
+  it('handles real updates, no-ops, revision conflicts, name conflicts, immutable origin, and suspicious selectors', async () => {
+    const first = (
+      await saveTemplate(
+        {
+          name: 'Jobs v1',
+          siteRule: { origin: 'https://example.com', pathPrefix: '/jobs' },
+          fields: [
+            {
+              id: 'stable-title',
+              name: 'Title',
+              selector: 'h1.job-title',
+              selectorStrategy: 'class',
+              extractionType: 'visible-text',
+              dataType: 'text',
+              warnings: [],
+            },
+          ],
+        },
+        db,
+      )
+    ).template!;
+
+    await saveTemplate(
+      {
+        name: 'Other Jobs',
+        siteRule: { origin: 'https://example.com', pathPrefix: '/jobs' },
+        fields: first.fields,
+      },
+      db,
+    );
+
+    // No-op update does NOT bump revision.
+    const noOp = await updateTemplate(
+      {
+        id: first.id,
+        expectedRevision: 1,
+        name: first.name,
+        pathPrefix: first.siteRule.pathPrefix,
+        fields: first.fields,
+      },
+      db,
+    );
+    expect(noOp).toMatchObject({ ok: true, status: 'no-changes' });
+    expect(noOp.template?.revision).toBe(1);
+
+    // Name conflict within same site scope.
+    const conflict = await updateTemplate(
+      {
+        id: first.id,
+        expectedRevision: 1,
+        name: 'other jobs',
+        pathPrefix: '/jobs',
+        fields: first.fields,
+      },
+      db,
+    );
+    expect(conflict.status).toBe('name-conflict');
+
+    // Suspicious selector rejected at repository boundary.
+    const badSel = await updateTemplate(
+      {
+        id: first.id,
+        expectedRevision: 1,
+        name: 'Jobs v1',
+        pathPrefix: '/jobs',
+        fields: [{ ...first.fields[0]!, selector: 'div[data-testid="auth-token"]' }],
+      },
+      db,
+    );
+    expect(badSel.status).toBe('validation-error');
+
+    // Real selector update bumps revision while preserving id, createdAt, origin, and field ID.
+    const updated = await updateTemplate(
+      {
+        id: first.id,
+        expectedRevision: 1,
+        name: 'Jobs v1',
+        pathPrefix: '/jobs',
+        // Attempted origin change is not accepted in schema and remains immutable.
+        origin: 'https://evil.example',
+        fields: [
+          {
+            ...first.fields[0]!,
+            selector: 'h1[data-testid="job-title"]',
+            selectorStrategy: 'attribute',
+          },
+        ],
+      },
+      db,
+    );
+    expect(updated.ok).toBe(true);
+    expect(updated.status).toBe('saved');
+    expect(updated.template?.id).toBe(first.id);
+    expect(updated.template?.schemaVersion).toBe(first.schemaVersion);
+    expect(updated.template?.createdAt).toBe(first.createdAt);
+    expect(updated.template?.revision).toBe(2);
+    expect(updated.template?.siteRule.origin).toBe('https://example.com');
+    expect(updated.template?.fields[0]?.id).toBe('stable-title');
+
+    // Stale expectedRevision rejected without overwriting.
+    const staleUpdate = await updateTemplate(
+      {
+        id: first.id,
+        expectedRevision: 1,
+        name: 'Should Fail',
+        pathPrefix: '/jobs',
+        fields: first.fields,
+      },
+      db,
+    );
+    expect(staleUpdate.status).toBe('revision-conflict');
+    expect((await getTemplateById(first.id, db))?.name).toBe('Jobs v1');
+  });
+
+  it('duplicates with new ID, revision 1, auto copy suffix, and preserved stable field IDs', async () => {
+    const orig = (
+      await saveTemplate(
+        {
+          name: 'Product Detail',
+          siteRule: { origin: 'https://shop.example', pathPrefix: '/p' },
+          fields: [
+            {
+              id: 'field-sku',
+              name: 'SKU',
+              selector: '#sku',
+              selectorStrategy: 'id',
+              extractionType: 'visible-text',
+              dataType: 'text',
+              warnings: [],
+            },
+          ],
+        },
+        db,
+      )
+    ).template!;
+
+    const copy1 = await duplicateTemplate({ id: orig.id }, db);
+    const copy2 = await duplicateTemplate({ id: orig.id }, db);
+    expect(copy1.ok).toBe(true);
+    expect(copy1.template?.id).not.toBe(orig.id);
+    expect(copy1.template?.revision).toBe(1);
+    expect(copy1.template?.name).toBe('Product Detail (copy)');
+    expect(copy1.template?.fields[0]?.id).toBe('field-sku');
+    expect(copy2.template?.name).toBe('Product Detail (copy 2)');
+
+    expect((await duplicateTemplate({ id: 'tpl_missing' }, db)).status).toBe('not-found');
+  });
+
+  it('enforces expectedRevision on delete, preserves historical records/provenance, and keeps selector-only updates append-compatible while rejecting column changes', async () => {
+    const tpl1 = (
+      await saveTemplate(
+        {
+          name: 'Listings',
+          siteRule: { origin: 'https://example.com', pathPrefix: '/items' },
+          fields: [
+            {
+              id: 'col-title',
+              name: 'Title',
+              selector: '.old-title',
+              selectorStrategy: 'class',
+              extractionType: 'visible-text',
+              dataType: 'text',
+              warnings: [],
+            },
+          ],
+        },
+        db,
+      )
+    ).template!;
+
+    const colsV1 = [{ id: 'col-title', name: 'Title', extractionType: 'visible-text' as const, dataType: 'text' as const }];
+    const savedV1 = await saveFieldsRecord(
+      {
+        operationId: 'fop_hist_1',
+        target: { kind: 'new', name: 'Items Dataset' },
+        title: 'Item 1',
+        columns: colsV1,
+        values: [{ fieldId: 'col-title', value: 'First', status: 'ok', rawValue: null, warnings: [] }],
+        warnings: [],
+        sanitizedUrl: 'https://example.com/items/1',
+        capturedAt: '2026-12-27T16:00:00.000Z',
+        template: { templateId: tpl1.id, templateRevision: 1, templateName: tpl1.name },
+      },
+      db,
+    );
+    expect(savedV1.ok).toBe(true);
+    const datasetId = savedV1.dataset!.id;
+
+    // Selector-only update -> rev 2 stays append-compatible with existing dataset.
+    const tpl2 = (
+      await updateTemplate(
+        {
+          id: tpl1.id,
+          expectedRevision: 1,
+          name: tpl1.name,
+          pathPrefix: '/items',
+          fields: [{ ...tpl1.fields[0]!, selector: '.new-title' }],
+        },
+        db,
+      )
+    ).template!;
+    expect(tpl2.revision).toBe(2);
+
+    const savedV2 = await saveFieldsRecord(
+      {
+        operationId: 'fop_hist_2',
+        target: { kind: 'existing', datasetId },
+        title: 'Item 2',
+        columns: colsV1,
+        values: [{ fieldId: 'col-title', value: 'Second', status: 'ok', rawValue: null, warnings: [] }],
+        warnings: [],
+        sanitizedUrl: 'https://example.com/items/2',
+        capturedAt: '2026-12-27T16:01:00.000Z',
+        template: { templateId: tpl2.id, templateRevision: 2, templateName: tpl2.name },
+      },
+      db,
+    );
+    expect(savedV2.ok).toBe(true);
+
+    // Column rename -> rev 3 MUST trigger schema-mismatch when appending to old dataset.
+    const tpl3 = (
+      await updateTemplate(
+        {
+          id: tpl1.id,
+          expectedRevision: 2,
+          name: tpl2.name,
+          pathPrefix: '/items',
+          fields: [{ ...tpl2.fields[0]!, name: 'Heading' }],
+        },
+        db,
+      )
+    ).template!;
+    const mismatch = await saveFieldsRecord(
+      {
+        operationId: 'fop_hist_3',
+        target: { kind: 'existing', datasetId },
+        title: 'Item 3',
+        columns: [{ id: 'col-title', name: 'Heading', extractionType: 'visible-text', dataType: 'text' }],
+        values: [{ fieldId: 'col-title', value: 'Third', status: 'ok', rawValue: null, warnings: [] }],
+        warnings: [],
+        sanitizedUrl: 'https://example.com/items/3',
+        capturedAt: '2026-12-27T16:02:00.000Z',
+        template: { templateId: tpl3.id, templateRevision: 3, templateName: tpl3.name },
+      },
+      db,
+    );
+    expect(mismatch.status).toBe('schema-mismatch');
+
+    // Delete with stale revision fails; delete with current revision succeeds without touching dataset/records.
+    expect((await deleteTemplate({ id: tpl1.id, expectedRevision: 1 }, db)).status).toBe('revision-conflict');
+    expect((await deleteTemplate({ id: tpl1.id, expectedRevision: 3 }, db)).status).toBe('deleted');
+
+    const recs = (await listRecordsByDataset(datasetId, db)) as StoredFieldsRecord[];
+    expect(recs).toHaveLength(2);
+    expect(recs.find((r) => r.operationId === 'fop_hist_1')?.template).toEqual({
+      templateId: tpl1.id,
+      templateRevision: 1,
+      templateName: 'Listings',
+    });
+    expect(recs.find((r) => r.operationId === 'fop_hist_2')?.template).toEqual({
+      templateId: tpl1.id,
+      templateRevision: 2,
+      templateName: 'Listings',
+    });
+  });
+
+  it('returns explicit storage-error on database failures without losing existing templates', async () => {
+    const saved = (
+      await saveTemplate(
+        {
+          name: 'Resilient Template',
+          siteRule: { origin: 'https://example.com' },
+          fields: [
+            {
+              id: 'f_res',
+              name: 'Title',
+              selector: 'h1',
+              selectorStrategy: 'id',
+              extractionType: 'visible-text',
+              dataType: 'text',
+              warnings: [],
+            },
+          ],
+        },
+        db,
+      )
+    ).template!;
+
+    const origPut = db.templates.put.bind(db.templates);
+    const origAdd = db.templates.add.bind(db.templates);
+    const origDelete = db.templates.delete.bind(db.templates);
+
+    db.templates.put = () => Dexie.Promise.reject(new Error('quota-exceeded'));
+    const updFail = await updateTemplate(
+      {
+        id: saved.id,
+        expectedRevision: 1,
+        name: 'Updated Name',
+        fields: saved.fields,
+      },
+      db,
+    );
+    expect(updFail).toMatchObject({ ok: false, status: 'storage-error' });
+    db.templates.put = origPut;
+
+    db.templates.add = () => Dexie.Promise.reject(new Error('write-failed'));
+    const dupFail = await duplicateTemplate({ id: saved.id }, db);
+    expect(dupFail).toMatchObject({ ok: false, status: 'storage-error' });
+    db.templates.add = origAdd;
+
+    db.templates.delete = () => Dexie.Promise.reject(new Error('delete-failed'));
+    const delFail = await deleteTemplate({ id: saved.id, expectedRevision: 1 }, db);
+    expect(delFail).toMatchObject({ ok: false, status: 'storage-error' });
+    db.templates.delete = origDelete;
+
+    const intact = await getTemplateById(saved.id, db);
+    expect(intact?.name).toBe('Resilient Template');
+    expect(intact?.revision).toBe(1);
   });
 });

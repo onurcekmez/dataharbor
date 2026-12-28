@@ -71,6 +71,7 @@ interface FieldPickerViewProps {
   defaultPathPrefix: string;
   matchingTemplates: Template[];
   selectedTemplate: Template | null;
+  templateOutdatedReason: 'deleted' | 'revised' | null;
   templateSaveOpen: boolean;
   templateName: string;
   templatePathPrefix: string;
@@ -134,6 +135,7 @@ export function FieldPickerView({
   currentOrigin,
   matchingTemplates,
   selectedTemplate,
+  templateOutdatedReason,
   templateSaveOpen,
   templateName,
   templatePathPrefix,
@@ -972,6 +974,7 @@ export function FieldPickerView({
           (hasPending ||
             (!alreadySaved &&
               !structuredPreview.fieldsChanged &&
+              templateOutdatedReason === null &&
               meaningfulCount > 0 &&
               !isTargetIncompatible &&
               (!isPartial || structuredPreview.partialConfirmed) &&
@@ -1036,7 +1039,19 @@ export function FieldPickerView({
               </p>
             )}
 
-            {!hasPending && !structuredPreview.fieldsChanged && meaningfulCount === 0 && (
+            {!hasPending && !structuredPreview.fieldsChanged && templateOutdatedReason === 'deleted' && (
+              <p className="dh-alert dh-alert-warning" role="alert">
+                {t('templates.outdatedDeletedBlocked')}
+              </p>
+            )}
+
+            {!hasPending && !structuredPreview.fieldsChanged && templateOutdatedReason === 'revised' && (
+              <p className="dh-alert dh-alert-warning" role="alert">
+                {t('templates.outdatedRevisedBlocked')}
+              </p>
+            )}
+
+            {!hasPending && !structuredPreview.fieldsChanged && templateOutdatedReason === null && meaningfulCount === 0 && (
               <p className="dh-alert dh-alert-error" role="alert">
                 {t('fieldsSave.noMeaningfulData')}
               </p>
@@ -1048,7 +1063,11 @@ export function FieldPickerView({
               </p>
             )}
 
-            {!hasPending && !structuredPreview.fieldsChanged && meaningfulCount > 0 && isPartial && (
+            {!hasPending &&
+              !structuredPreview.fieldsChanged &&
+              templateOutdatedReason === null &&
+              meaningfulCount > 0 &&
+              isPartial && (
               <label className="dh-checkbox-row">
                 <input
                   type="checkbox"
@@ -1062,6 +1081,7 @@ export function FieldPickerView({
 
             {!hasPending &&
               !structuredPreview.fieldsChanged &&
+              templateOutdatedReason === null &&
               meaningfulCount > 0 &&
               structuredPreview.pageChanged && (
                 <label className="dh-checkbox-row">

@@ -280,3 +280,137 @@ export const ListTemplatesResponseSchema = z.object({
   message: z.string().optional(),
 });
 export type ListTemplatesResponse = z.infer<typeof ListTemplatesResponseSchema>;
+
+function validateUniqueTemplateFields(
+  fields: ReadonlyArray<TemplateFieldDefinition>,
+  ctx: z.RefinementCtx,
+): void {
+  const seenIds = new Set<string>();
+  const seenNames = new Set<string>();
+  for (let i = 0; i < fields.length; i += 1) {
+    const f = fields[i]!;
+    if (seenIds.has(f.id)) {
+      ctx.addIssue({ code: 'custom', message: 'duplicate-field-id', path: ['fields', i, 'id'] });
+      return;
+    }
+    seenIds.add(f.id);
+    const key = normalizeTemplateFieldName(f.name).toLocaleLowerCase('en-US');
+    if (seenNames.has(key)) {
+      ctx.addIssue({ code: 'custom', message: 'duplicate-field-name', path: ['fields', i, 'name'] });
+      return;
+    }
+    seenNames.add(key);
+  }
+}
+
+export const UpdateTemplateInputSchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    expectedRevision: z.number().int().positive(),
+    name: z
+      .string()
+      .transform(normalizeTemplateName)
+      .refine((v) => v.length >= 1 && v.length <= MAX_TEMPLATE_NAME_CHARS, {
+        message: 'invalid-template-name',
+      }),
+    pathPrefix: z.string().max(MAX_PATH_PREFIX_CHARS).optional(),
+    fields: z.array(TemplateFieldDefinitionSchema).min(1).max(MAX_FIELDS),
+  })
+  .superRefine((data, ctx) => {
+    const prefixCheck = normalizePathPrefix(data.pathPrefix);
+    if (!prefixCheck.ok) {
+      ctx.addIssue({ code: 'custom', message: 'invalid-path-prefix', path: ['pathPrefix'] });
+      return;
+    }
+    validateUniqueTemplateFields(data.fields, ctx);
+  });
+export type UpdateTemplateInput = z.infer<typeof UpdateTemplateInputSchema>;
+
+export const UpdateTemplateResponseSchema = z.object({
+  ok: z.boolean(),
+  status: z.enum([
+    'saved',
+    'no-changes',
+    'not-found',
+    'revision-conflict',
+    'name-conflict',
+    'validation-error',
+    'storage-error',
+  ]),
+  template: TemplateSchema.optional(),
+  existingTemplateId: z.string().optional(),
+  message: z.string().optional(),
+});
+export type UpdateTemplateResponse = z.infer<typeof UpdateTemplateResponseSchema>;
+
+export const DuplicateTemplateInputSchema = z.object({
+  id: z.string().min(1).max(128),
+  name: z
+    .string()
+    .transform(normalizeTemplateName)
+    .refine((v) => v.length >= 1 && v.length <= MAX_TEMPLATE_NAME_CHARS, {
+      message: 'invalid-template-name',
+    })
+    .optional(),
+});
+export type DuplicateTemplateInput = z.infer<typeof DuplicateTemplateInputSchema>;
+
+export const DuplicateTemplateResponseSchema = z.object({
+  ok: z.boolean(),
+  status: z.enum(['saved', 'not-found', 'name-conflict', 'validation-error', 'storage-error']),
+  template: TemplateSchema.optional(),
+  existingTemplateId: z.string().optional(),
+  message: z.string().optional(),
+});
+export type DuplicateTemplateResponse = z.infer<typeof DuplicateTemplateResponseSchema>;
+
+export const DeleteTemplateInputSchema = z.object({
+  id: z.string().min(1).max(128),
+  expectedRevision: z.number().int().positive(),
+});
+export type DeleteTemplateInput = z.infer<typeof DeleteTemplateInputSchema>;
+
+export const DeleteTemplateResponseSchema = z.object({
+  ok: z.boolean(),
+  status: z.enum(['deleted', 'not-found', 'revision-conflict', 'storage-error']),
+  id: z.string().min(1),
+  message: z.string().optional(),
+});
+export type DeleteTemplateResponse = z.infer<typeof DeleteTemplateResponseSchema>;
+
+export function hasTemplateContentChanged(
+  existing: Template,
+  next: { name: string; siteRule: SiteRule; fields: TemplateFieldDefinition[] },
+): boolean {
+  if (existing.name !== next.name) {
+    return true;
+  }
+  if (
+    existing.siteRule.origin !== next.siteRule.origin ||
+    (existing.siteRule.pathPrefix ?? '') !== (next.siteRule.pathPrefix ?? '')
+  ) {
+    return true;
+  }
+  if (existing.fields.length !== next.fields.length) {
+    return true;
+  }
+  for (let i = 0; i < existing.fields.length; i += 1) {
+    const a = existing.fields[i]!;
+    const b = next.fields[i]!;
+    const locA = a.dataType === 'number' ? a.numberLocale ?? 'en' : undefined;
+    const locB = b.dataType === 'number' ? b.numberLocale ?? 'en' : undefined;
+    if (
+      a.id !== b.id ||
+      a.name !== b.name ||
+      a.selector !== b.selector ||
+      a.selectorStrategy !== b.selectorStrategy ||
+      a.extractionType !== b.extractionType ||
+      a.dataType !== b.dataType ||
+      locA !== locB ||
+      a.warnings.join(',') !== b.warnings.join(',')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}

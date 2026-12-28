@@ -14,7 +14,12 @@ import {
   MAX_FIELDS,
   StructuredPreviewSnapshotSchema,
 } from './fields';
-import { SaveTemplateInputSchema } from './templates';
+import {
+  DeleteTemplateInputSchema,
+  DuplicateTemplateInputSchema,
+  SaveTemplateInputSchema,
+  UpdateTemplateInputSchema,
+} from './templates';
 import { MAX_SELECTOR_LENGTH } from '../extraction/selectorEngine';
 
 export { CaptureModeSchema, CaptureStrategySchema, sanitizePageUrl };
@@ -123,6 +128,21 @@ export const ListTemplatesRequestSchema = z.object({
   type: z.literal('LIST_TEMPLATES'),
 });
 
+export const UpdateTemplateRequestSchema = z.object({
+  type: z.literal('UPDATE_TEMPLATE'),
+  payload: UpdateTemplateInputSchema,
+});
+
+export const DuplicateTemplateRequestSchema = z.object({
+  type: z.literal('DUPLICATE_TEMPLATE'),
+  payload: DuplicateTemplateInputSchema,
+});
+
+export const DeleteTemplateRequestSchema = z.object({
+  type: z.literal('DELETE_TEMPLATE'),
+  payload: DeleteTemplateInputSchema,
+});
+
 export const ExtractWithTemplateRequestSchema = z.object({
   type: z.literal('EXTRACT_WITH_TEMPLATE'),
   templateId: z.string().min(1).max(128),
@@ -168,6 +188,9 @@ export const RuntimeRequestSchema = z.discriminatedUnion('type', [
   ExtractFieldsRequestSchema,
   SaveTemplateRequestSchema,
   ListTemplatesRequestSchema,
+  UpdateTemplateRequestSchema,
+  DuplicateTemplateRequestSchema,
+  DeleteTemplateRequestSchema,
   ExtractWithTemplateRequestSchema,
   ReleaseSelectionRefRequestSchema,
   CheckSelectionLeaseRequestSchema,

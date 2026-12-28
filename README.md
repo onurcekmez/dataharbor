@@ -2,7 +2,7 @@
 
 A free, open-source (MIT), local-first, visual no-code browser extension for extracting structured web data from user-authorized pages.
 
-> **Status:** Early development. Readable page text capture, selected text capture, editable preview, visual element picking with CSS selector generation/validation, structured field extraction with typed previews, reusable field extraction templates (create, discover, run), local dataset persistence for text and structured records, JSON/Markdown exports, and persistent light/dark themes are implemented. Template editing/management, list extraction, and advanced exports (CSV, XLSX, AI-ready Markdown) are not yet implemented. See [docs/PROJECT_STATE.md](docs/PROJECT_STATE.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status:** Early development. Readable page text capture, selected text capture, editable preview, visual element picking with CSS selector generation/validation, structured field extraction with typed previews, reusable field extraction templates (create, discover, run, edit, duplicate, delete, visual selector repair), local dataset persistence for text and structured records, JSON/Markdown exports, and persistent light/dark themes are implemented. Repeating list extraction, template JSON import/export, and advanced exports (CSV, XLSX, AI-ready Markdown) are not yet implemented. See [docs/PROJECT_STATE.md](docs/PROJECT_STATE.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Current capabilities
 
@@ -21,13 +21,14 @@ A free, open-source (MIT), local-first, visual no-code browser extension for ext
 - **CSS selector generation and validation:** zero-dependency deterministic selector engine with CSS escaping, dynamic-class and suspicious-value filtering, live uniqueness verification (no silent first-match), fragile-selector warnings, ephemeral target identity checks (`removed`/`hidden`/`replaced`) with explicit reference release on reselection/removal, and privacy-filtered element previews (sanitized HTTP/HTTPS URLs only; hidden and editable content excluded)
 - **Structured field extraction and typed previews (`Extract` → `Fields`):** multi-field editor supporting immutable field IDs, unique normalized names, reordering, removal, and extraction types (`visible-text`, `link-url`, `image-url`) with data types (`text`, `number` with strict EN/TR parsing and precision checks, explicit `http://`/`https://` `url`); enforces live element identity, per-field/total size limits including raw values, and distinct status badges (`Extracted`, `Missing (null)`, `Ambiguous`, `Invalid number`, `Invalid URL`, `Excluded`, `Limit exceeded`, `Fragile selector`)
 - **Reusable field templates:** save validated, non-suspicious field rule sets scoped to an exact HTTP/HTTPS origin and optional segment-boundary path prefix (`templates` store in IndexedDB `v3`); matching templates appear as suggestions only (no automatic extraction or extra host permissions), preserve manual drafts, run through a separate background-resolved extraction path with strict manual-vs-template trust separation, and record optional `template` provenance on compatible datasets and exports
+- **Template management and visual selector repair (`Templates` tab):** list, edit, duplicate, and delete saved templates independently of active-tab permissions with optimistic revision checks (`expectedRevision`), immutable origins, explicit path-prefix scope confirmation, unsaved-change discard guards across cancel/tab switch/revision conflict, inline delete confirmation that preserves historical dataset records and provenance, draft-only visual selector repair on compatible authorized pages, and outdated/deleted preview save blocking (while keeping immutable pending-save retries enabled)
 - Persistent **Light** and **Dark** themes using semantic design tokens (follows OS preference on first use)
 - Runtime **English** (default) and **Turkish** UI localization (`i18next` / `react-i18next`)
 - Automated checks via ESLint, TypeScript, Vitest (`jsdom` + `fake-indexeddb`), Playwright (isolated Chromium), and GitHub Actions CI
 
 ## Planned scope (not yet implemented)
 
-- Template editing, duplication, deletion, selector repair, and JSON import/export
+- Template JSON import/export and advanced manual CSS editing
 - Repeating list extraction
 - Dataset editing, deduplication, safe CSV, and AI-ready Markdown exports
 - Selected open tabs, run history, full-page dashboard, and XLSX evaluation

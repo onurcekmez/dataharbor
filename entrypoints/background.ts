@@ -27,6 +27,8 @@ import {
   type SelectorValidationResponse,
 } from '../src/core/contracts/selection';
 import {
+  deleteTemplate,
+  duplicateTemplate,
   listDatasets,
   listRecordsByDataset,
   listTemplates,
@@ -34,10 +36,14 @@ import {
   saveFieldsRecord,
   saveTemplate,
   saveTextRecord,
+  updateTemplate,
 } from '../src/storage/repository';
 import {
+  DeleteTemplateResponseSchema,
+  DuplicateTemplateResponseSchema,
   ListTemplatesResponseSchema,
   SaveTemplateResponseSchema,
+  UpdateTemplateResponseSchema,
   matchesSiteRule,
   type TemplateProvenance,
 } from '../src/core/contracts/templates';
@@ -1649,6 +1655,52 @@ export default defineBackground(() => {
             ListTemplatesResponseSchema.parse({
               ok: false,
               templates: [],
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'UPDATE_TEMPLATE') {
+      updateTemplate(request.payload)
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            UpdateTemplateResponseSchema.parse({
+              ok: false,
+              status: 'storage-error',
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'DUPLICATE_TEMPLATE') {
+      duplicateTemplate(request.payload)
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            DuplicateTemplateResponseSchema.parse({
+              ok: false,
+              status: 'storage-error',
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'DELETE_TEMPLATE') {
+      deleteTemplate(request.payload)
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            DeleteTemplateResponseSchema.parse({
+              ok: false,
+              status: 'storage-error',
+              id: request.payload.id,
               message: error instanceof Error ? error.message : String(error),
             }),
           ),
