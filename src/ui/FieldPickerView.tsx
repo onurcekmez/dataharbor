@@ -18,6 +18,12 @@ import {
   type FieldsDataset,
   type SaveFieldsRecordInput,
 } from '../core/contracts/storage';
+import type { DedupeAmbiguousAction, DedupePolicy } from '../core/contracts/dedupe';
+import {
+  DedupeReviewPanel,
+  isDedupeReviewReadyToSave,
+  type DedupeReviewState,
+} from './DedupeReviewPanel';
 import {
   MAX_PATH_PREFIX_CHARS,
   MAX_TEMPLATE_NAME_CHARS,
@@ -116,6 +122,11 @@ interface FieldPickerViewProps {
   onChangeTemplatePathPrefix: (prefix: string) => void;
   onToggleTemplateScopeConfirm: (checked: boolean) => void;
   onSaveTemplate: () => void;
+  fieldsDedupeReview: DedupeReviewState;
+  fieldsDedupeSnapshotKey: string | null;
+  onCheckFieldsDuplicates: () => void;
+  onSelectFieldsDedupePolicy: (policy: DedupePolicy) => void;
+  onSelectFieldsAmbiguousAction: (action: DedupeAmbiguousAction) => void;
 }
 
 function getFieldNameIssue(fields: FieldDraft[], field: FieldDraft): 'empty' | 'duplicate' | null {
@@ -177,6 +188,11 @@ export function FieldPickerView({
   onChangeTemplatePathPrefix,
   onToggleTemplateScopeConfirm,
   onSaveTemplate,
+  fieldsDedupeReview,
+  fieldsDedupeSnapshotKey,
+  onCheckFieldsDuplicates,
+  onSelectFieldsDedupePolicy,
+  onSelectFieldsAmbiguousAction,
 }: FieldPickerViewProps) {
   const { t } = useTranslation();
   const isPicking = pickingFieldId !== null;
@@ -965,6 +981,25 @@ export function FieldPickerView({
           structuredPreview.lastSavedSignature !== null &&
           structuredPreview.lastSavedSignature === sig;
         const hasPending = Boolean(structuredPreview.pendingSave);
+        const canCheckDuplicates =
+          !savingFields &&
+          !busy &&
+          !extracting &&
+          !isPicking &&
+          !saveLocked &&
+          !hasPending &&
+          !structuredPreview.fieldsChanged &&
+          templateOutdatedReason === null &&
+          meaningfulCount > 0 &&
+          !isTargetIncompatible &&
+          (selectedTarget === NEW_FIELDS_DATASET_VALUE
+            ? newDatasetName.trim().length > 0 &&
+              newDatasetName.trim().length <= MAX_DATASET_NAME_CHARS
+            : selectedDataset !== null);
+        const dedupeReady = isDedupeReviewReadyToSave(
+          fieldsDedupeReview,
+          fieldsDedupeSnapshotKey,
+        );
         const canSaveFields =
           !savingFields &&
           !busy &&
@@ -977,6 +1012,7 @@ export function FieldPickerView({
               templateOutdatedReason === null &&
               meaningfulCount > 0 &&
               !isTargetIncompatible &&
+              dedupeReady &&
               (!isPartial || structuredPreview.partialConfirmed) &&
               (!structuredPreview.pageChanged || structuredPreview.staleConfirmed)));
 
@@ -1099,6 +1135,24 @@ export function FieldPickerView({
                       : t('fieldsSave.staleConfirmUnknown')}
                   </span>
                 </label>
+              )}
+
+            {!hasPending &&
+              !structuredPreview.fieldsChanged &&
+              templateOutdatedReason === null &&
+              meaningfulCount > 0 &&
+              !isTargetIncompatible && (
+                <DedupeReviewPanel
+                  mode="fields"
+                  reviewState={fieldsDedupeReview}
+                  currentSnapshotKey={fieldsDedupeSnapshotKey}
+                  onCheckDuplicates={onCheckFieldsDuplicates}
+                  onSelectPolicy={onSelectFieldsDedupePolicy}
+                  onSelectAmbiguousAction={onSelectFieldsAmbiguousAction}
+                  disabled={fieldsSaveLocked || saveLocked}
+                  canCheck={canCheckDuplicates}
+                  hasPendingSave={hasPending}
+                />
               )}
 
             <div className="dh-actions">

@@ -14,6 +14,7 @@ import {
 } from '../src/core/contracts/messages';
 import type { FieldExtractionRequestItem } from '../src/core/contracts/fields';
 import {
+  CheckSaveDuplicatesResponseSchema,
   ListDatasetsResponseSchema,
   ListRecordsResponseSchema,
   SaveFieldsRecordResponseSchema,
@@ -42,6 +43,7 @@ import {
   type SelectorValidationResponse,
 } from '../src/core/contracts/selection';
 import {
+  checkSaveDuplicates,
   deleteTemplate,
   duplicateTemplate,
   listDatasets,
@@ -2816,6 +2818,21 @@ export default defineBackground(() => {
               ok: false,
               status: 'storage-error',
               operationId: request.payload.operationId,
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'CHECK_SAVE_DUPLICATES') {
+      checkSaveDuplicates(request.payload)
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            CheckSaveDuplicatesResponseSchema.parse({
+              ok: false,
+              status: 'storage-error',
               message: error instanceof Error ? error.message : String(error),
             }),
           ),

@@ -38,6 +38,7 @@ import {
   SelectorValidationResponseSchema,
 } from '../../src/core/contracts/selection';
 import {
+  CheckSaveDuplicatesResponseSchema,
   ListDatasetsResponseSchema,
   MAX_DATASET_NAME_CHARS,
   MAX_STORED_TEXT_CHARS,
@@ -45,18 +46,34 @@ import {
   SaveListBatchResponseSchema,
   SaveTextRecordResponseSchema,
   areFieldSchemasCompatible,
+  buildFieldsReviewPayload,
+  buildListReviewPayload,
+  buildTextReviewPayload,
   normalizeDatasetName,
   normalizeFieldColumns,
+  validateCheckSaveDuplicatesResponse,
+  validateSaveFieldsRecordSuccessResponse,
   validateSaveListBatchSuccessResponse,
+  validateSaveTextRecordSuccessResponse,
+  type CheckSaveDuplicatesResponse,
   type Dataset,
   type FieldColumn,
   type FieldsDataset,
   type ListDataset,
+  type SaveDedupeOptions,
   type SaveFieldsRecordInput,
   type SaveListBatchInput,
   type SaveTextRecordInput,
   type TextDataset,
 } from '../../src/core/contracts/storage';
+import type { DedupePolicy } from '../../src/core/contracts/dedupe';
+import {
+  DedupeReviewPanel,
+  createIdleDedupeReviewState,
+  formatDedupeResultSummary,
+  isDedupeReviewReadyToSave,
+  type DedupeReviewState,
+} from '../../src/ui/DedupeReviewPanel';
 import {
   DeleteTemplateResponseSchema,
   DuplicateTemplateResponseSchema,
@@ -191,11 +208,18 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     message: string;
     conflictDatasetId?: string;
   } | null>(null);
+  const [textEnableSelectionDedupe, setTextEnableSelectionDedupe] = useState(false);
+  const [textDedupeReview, setTextDedupeReview] = useState<DedupeReviewState>(
+    createIdleDedupeReviewState,
+  );
 
   const [selectedFieldsTarget, setSelectedFieldsTarget] = useState<string>(NEW_FIELDS_DATASET_VALUE);
   const [newFieldsDatasetName, setNewFieldsDatasetName] = useState<string>('');
   const [savingFields, setSavingFields] = useState(false);
   const [fieldsSaveFeedback, setFieldsSaveFeedback] = useState<FieldsSaveFeedback | null>(null);
+  const [fieldsDedupeReview, setFieldsDedupeReview] = useState<DedupeReviewState>(
+    createIdleDedupeReviewState,
+  );
 
   const [templates, setTemplates] = useState<Template[]>([]);
   const [templatesLoading, setTemplatesLoading] = useState(false);
@@ -243,6 +267,12 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     message: string;
     existingDatasetId?: string;
   } | null>(null);
+  const [listDedupeKeyFieldIdsByTarget, setListDedupeKeyFieldIdsByTarget] = useState<
+    Record<string, string[]>
+  >({});
+  const [listDedupeReview, setListDedupeReview] = useState<DedupeReviewState>(
+    createIdleDedupeReviewState,
+  );
   const [listExtractingRows, setListExtractingRows] = useState(false);
   const [listFieldsError, setListFieldsError] = useState<string | null>(null);
   const [selectedListTemplate, setSelectedListTemplate] = useState<ListTemplate | null>(null);
@@ -258,6 +288,26 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
 
   const sessionGenRef = useRef(0);
   const listPreviewEpochRef = useRef(0);
+  const textDedupeSeqRef = useRef(0);
+  const fieldsDedupeSeqRef = useRef(0);
+  const listDedupeSeqRef = useRef(0);
+  const textDedupeSnapshotKeyRef = useRef<string | null>(null);
+  const fieldsDedupeSnapshotKeyRef = useRef<string | null>(null);
+  const listDedupeSnapshotKeyRef = useRef<string | null>(null);
+  const textReviewedPayloadRef = useRef<{
+    snapshotKey: string;
+    payload: Omit<SaveTextRecordInput, 'operationId' | 'dedupe'>;
+    enableSelectionDedupe: boolean;
+  } | null>(null);
+  const fieldsReviewedPayloadRef = useRef<{
+    snapshotKey: string;
+    payload: Omit<SaveFieldsRecordInput, 'operationId' | 'dedupe'>;
+  } | null>(null);
+  const listReviewedPayloadRef = useRef<{
+    snapshotKey: string;
+    payload: Omit<SaveListBatchInput, 'operationId' | 'dedupe'>;
+    keyFieldIds: string[];
+  } | null>(null);
   const listRowPreviewStateRef = useRef<ListRowPreviewState | null>(listRowPreviewState);
   listRowPreviewStateRef.current = listRowPreviewState;
   const activeOpIdRef = useRef<string | null>(null);
@@ -1170,6 +1220,196 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     preview.lastSavedSignature !== null &&
     preview.lastSavedSignature === makeContentSignature(preview.editedText, currentTargetKey);
 
+  // Build normalized target & payload snapshot key for Text duplicate review.
+  const textReviewTarget: SaveTextRecordInput['target'] | null =
+    selectedTarget === NEW_DATASET_VALUE
+      ? (() => {
+          const normalized = normalizeDatasetName(newDatasetName);
+          return normalized.length >= 1 && normalized.length <= MAX_DATASET_NAME_CHARS
+            ? { kind: 'new' as const, name: normalized }
+            : null;
+        })()
+      : { kind: 'existing' as const, datasetId: selectedTarget };
+
+  const textDedupeSnapshotKey: string | null =
+    preview && textReviewTarget && preview.editedText.trim().length > 0 && preview.editedText.length <= MAX_STORED_TEXT_CHARS
+      ? JSON.stringify(
+          buildTextReviewPayload({
+            target: textReviewTarget,
+            mode: preview.snapshot.mode,
+            strategy: preview.snapshot.strategy,
+            title: preview.snapshot.title,
+            text: preview.editedText,
+            isEdited: preview.isEdited,
+            warnings: preview.snapshot.warnings,
+            sanitizedUrl: preview.snapshot.sanitizedUrl,
+            capturedAt: preview.snapshot.capturedAt,
+            enableSelectionDedupe:
+              preview.snapshot.mode === 'selection' ? textEnableSelectionDedupe : false,
+          }),
+        )
+      : null;
+  textDedupeSnapshotKeyRef.current = textDedupeSnapshotKey;
+
+  const buildSaveDedupeOptions = (
+    review: DedupeReviewState,
+    resp: CheckSaveDuplicatesResponse,
+    extras?: { keyFieldIds?: string[]; enableSelectionDedupe?: boolean },
+  ): SaveDedupeOptions => {
+    const semantic = validateCheckSaveDuplicatesResponse(resp);
+    if (!semantic.ok) {
+      throw new Error('invalid-duplicate-check-response');
+    }
+    const actualRequiresResolution = semantic.matched > 0 || semantic.ambiguous > 0;
+    if (actualRequiresResolution && !review.policy) {
+      throw new Error('explicit-dedupe-policy-required');
+    }
+    const policy: DedupePolicy = actualRequiresResolution ? review.policy! : 'keep';
+    if (semantic.ambiguous > 0 && policy !== 'keep' && !review.ambiguousAction) {
+      throw new Error('explicit-ambiguous-action-required');
+    }
+    const expectedMatches = resp.items!.map((item) => ({
+      index: item.index,
+      identityStatus: item.identityStatus,
+      matches: item.matches.map((m) => ({ id: m.id, revision: m.revision })),
+    }));
+    const opts: SaveDedupeOptions = {
+      policy,
+      expectedMatches,
+      expectedMatchFingerprint: resp.matchFingerprint!,
+    };
+    if (semantic.ambiguous > 0 && policy !== 'keep' && review.ambiguousAction) {
+      opts.ambiguousAction = review.ambiguousAction;
+    }
+    if (extras?.keyFieldIds && extras.keyFieldIds.length > 0) {
+      opts.keyFieldIds = [...extras.keyFieldIds];
+    }
+    if (extras?.enableSelectionDedupe) {
+      opts.enableSelectionDedupe = true;
+    }
+    return opts;
+  };
+
+  // Invalidate any pending or completed duplicate review whenever its snapshotKey changes
+  // (covers A -> B -> A transitions across all three modes without touching pendingSave).
+  const prevTextSnapshotKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (prevTextSnapshotKeyRef.current !== textDedupeSnapshotKey) {
+      prevTextSnapshotKeyRef.current = textDedupeSnapshotKey;
+      textDedupeSeqRef.current += 1;
+      textReviewedPayloadRef.current = null;
+      setTextDedupeReview((prev) =>
+        prev.status === 'idle' && prev.snapshotKey === null ? prev : createIdleDedupeReviewState(),
+      );
+    }
+  }, [textDedupeSnapshotKey]);
+
+  const handleCheckTextDuplicates = async () => {
+    if (!preview || !textReviewTarget || !textDedupeSnapshotKey || saving || busy || loading || preview.pendingSave) {
+      return;
+    }
+    const seq = textDedupeSeqRef.current + 1;
+    textDedupeSeqRef.current = seq;
+    const epochAtStart = previewEpochRef.current;
+    const snapshotKeyAtStart = textDedupeSnapshotKey;
+    const enableSel = preview.snapshot.mode === 'selection' ? textEnableSelectionDedupe : false;
+    const basePayload: Omit<SaveTextRecordInput, 'operationId' | 'dedupe'> = {
+      target: textReviewTarget,
+      mode: preview.snapshot.mode,
+      strategy: preview.snapshot.strategy,
+      title: preview.snapshot.title,
+      text: preview.editedText,
+      isEdited: preview.isEdited,
+      warnings: [...preview.snapshot.warnings],
+      sanitizedUrl: preview.snapshot.sanitizedUrl,
+      capturedAt: preview.snapshot.capturedAt,
+    };
+
+    setSaveFeedback(null);
+    setTextDedupeReview({
+      status: 'checking',
+      snapshotKey: snapshotKeyAtStart,
+      response: null,
+      error: null,
+      policy: null,
+      ambiguousAction: null,
+    });
+
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'CHECK_SAVE_DUPLICATES',
+        payload: {
+          recordKind: 'text',
+          target: basePayload.target,
+          mode: basePayload.mode,
+          strategy: basePayload.strategy,
+          title: basePayload.title,
+          text: basePayload.text,
+          isEdited: basePayload.isEdited,
+          warnings: basePayload.warnings,
+          sanitizedUrl: basePayload.sanitizedUrl,
+          capturedAt: basePayload.capturedAt,
+          ...(enableSel ? { enableSelectionDedupe: true } : {}),
+        },
+      });
+      if (
+        seq !== textDedupeSeqRef.current ||
+        epochAtStart !== previewEpochRef.current ||
+        snapshotKeyAtStart !== textDedupeSnapshotKeyRef.current
+      ) {
+        return;
+      }
+      const parsed = CheckSaveDuplicatesResponseSchema.safeParse(raw);
+      const semantic = parsed.success
+        ? validateCheckSaveDuplicatesResponse(parsed.data, {
+            recordKind: 'text',
+            target: basePayload.target,
+            expectedItemIndices: [0],
+          })
+        : { ok: false as const, reason: 'schema-invalid' };
+      if (!parsed.success || !semantic.ok) {
+        setTextDedupeReview({
+          status: 'error',
+          snapshotKey: snapshotKeyAtStart,
+          response: null,
+          error: t('dedupe.checkError'),
+          policy: null,
+          ambiguousAction: null,
+        });
+        return;
+      }
+      textReviewedPayloadRef.current = {
+        snapshotKey: snapshotKeyAtStart,
+        payload: basePayload,
+        enableSelectionDedupe: enableSel,
+      };
+      setTextDedupeReview({
+        status: 'ready',
+        snapshotKey: snapshotKeyAtStart,
+        response: parsed.data,
+        error: null,
+        policy: null,
+        ambiguousAction: null,
+      });
+    } catch {
+      if (
+        seq !== textDedupeSeqRef.current ||
+        epochAtStart !== previewEpochRef.current ||
+        snapshotKeyAtStart !== textDedupeSnapshotKeyRef.current
+      ) {
+        return;
+      }
+      setTextDedupeReview({
+        status: 'error',
+        snapshotKey: snapshotKeyAtStart,
+        response: null,
+        error: t('dedupe.checkError'),
+        policy: null,
+        ambiguousAction: null,
+      });
+    }
+  };
+
   const handleSave = async () => {
     if (!preview || saving || busy || loading) {
       return;
@@ -1198,29 +1438,26 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     if (preview.pendingSave) {
       payload = preview.pendingSave;
     } else {
-      let target: SaveTextRecordInput['target'];
-      if (selectedTarget === NEW_DATASET_VALUE) {
-        const normalized = normalizeDatasetName(newDatasetName);
-        if (normalized.length < 1 || normalized.length > MAX_DATASET_NAME_CHARS) {
-          setSaveFeedback({ kind: 'error', message: t('save.errorInvalidName') });
-          return;
-        }
-        target = { kind: 'new', name: normalized };
-      } else {
-        target = { kind: 'existing', datasetId: selectedTarget };
+      if (!textReviewTarget) {
+        setSaveFeedback({ kind: 'error', message: t('save.errorInvalidName') });
+        return;
+      }
+      if (!isDedupeReviewReadyToSave(textDedupeReview, textDedupeSnapshotKey)) {
+        setSaveFeedback({ kind: 'error', message: t('dedupe.reviewRequiredError') });
+        return;
+      }
+      const reviewed = textReviewedPayloadRef.current;
+      if (!reviewed || reviewed.snapshotKey !== textDedupeSnapshotKey) {
+        setSaveFeedback({ kind: 'error', message: t('dedupe.reviewRequiredError') });
+        return;
       }
 
       payload = {
         operationId: nextId('op'),
-        target,
-        mode: preview.snapshot.mode,
-        strategy: preview.snapshot.strategy,
-        title: preview.snapshot.title,
-        text: preview.editedText,
-        isEdited: preview.isEdited,
-        warnings: [...preview.snapshot.warnings],
-        sanitizedUrl: preview.snapshot.sanitizedUrl,
-        capturedAt: preview.snapshot.capturedAt,
+        ...reviewed.payload,
+        dedupe: buildSaveDedupeOptions(textDedupeReview, textDedupeReview.response!, {
+          enableSelectionDedupe: reviewed.enableSelectionDedupe,
+        }),
       };
     }
 
@@ -1248,10 +1485,16 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       }
 
       if (parsed.data.ok && parsed.data.status === 'saved' && parsed.data.dataset) {
+        if (!validateSaveTextRecordSuccessResponse(parsed.data, payload)) {
+          setSaveFeedback({ kind: 'error', message: t('save.ambiguousHint') });
+          return;
+        }
         const savedDataset = parsed.data.dataset;
         const savedTargetKey = `existing:${savedDataset.id}`;
         setSelectedTarget(savedDataset.id);
         setNewDatasetName('');
+        setTextDedupeReview(createIdleDedupeReviewState());
+        textReviewedPayloadRef.current = null;
         setPreview((prev) =>
           prev
             ? {
@@ -1263,16 +1506,44 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         );
         setSaveFeedback({
           kind: 'success',
-          message: parsed.data.alreadySaved
-            ? t('save.alreadySavedStatus', { name: savedDataset.name })
-            : savedDataset.recordCount === 1
-              ? t('save.savedStatusOne', { name: savedDataset.name })
-              : t('save.savedStatus', {
-                  name: savedDataset.name,
-                  count: savedDataset.recordCount,
-                }),
+          message: parsed.data.counts
+            ? formatDedupeResultSummary(
+                t,
+                parsed.data.counts,
+                savedDataset.name,
+                savedDataset.recordCount,
+                { alreadySaved: parsed.data.alreadySaved },
+              )
+            : parsed.data.alreadySaved
+              ? t('save.alreadySavedStatus', { name: savedDataset.name })
+              : savedDataset.recordCount === 1
+                ? t('save.savedStatusOne', { name: savedDataset.name })
+                : t('save.savedStatus', {
+                    name: savedDataset.name,
+                    count: savedDataset.recordCount,
+                  }),
         });
         void refreshDatasets();
+        return;
+      }
+
+      if (
+        parsed.data.status === 'match-changed' ||
+        parsed.data.status === 'review-required' ||
+        parsed.data.status === 'ambiguous-resolution-required'
+      ) {
+        setPreview((prev) => (prev ? { ...prev, pendingSave: null } : null));
+        setTextDedupeReview(createIdleDedupeReviewState());
+        textReviewedPayloadRef.current = null;
+        setSaveFeedback({
+          kind: 'error',
+          message:
+            parsed.data.status === 'match-changed'
+              ? t('dedupe.matchChangedError')
+              : parsed.data.status === 'ambiguous-resolution-required'
+                ? t('dedupe.ambiguousActionError')
+                : t('dedupe.reviewRequiredError'),
+        });
         return;
       }
 
@@ -2048,6 +2319,173 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     return null;
   })();
 
+  const fieldsReviewTarget: SaveFieldsRecordInput['target'] | null =
+    selectedFieldsTarget === NEW_FIELDS_DATASET_VALUE
+      ? (() => {
+          const normalized = normalizeDatasetName(newFieldsDatasetName);
+          return normalized.length >= 1 && normalized.length <= MAX_DATASET_NAME_CHARS
+            ? { kind: 'new' as const, name: normalized }
+            : null;
+        })()
+      : { kind: 'existing' as const, datasetId: selectedFieldsTarget };
+
+  const fieldsDedupeSnapshotKey: string | null =
+    structuredPreview && fieldsReviewTarget && !structuredPreview.fieldsChanged
+      ? JSON.stringify(
+          buildFieldsReviewPayload({
+            target: fieldsReviewTarget,
+            title: structuredPreview.snapshot.pageTitle,
+            columns: structuredPreview.columns,
+            values: structuredPreview.snapshot.fields.map((f) => ({
+              fieldId: f.fieldId,
+              value: f.value,
+              status: f.status,
+              rawValue: f.rawValue,
+              warnings: [...f.warnings],
+            })),
+            warnings: structuredPreview.snapshot.warnings,
+            sanitizedUrl: structuredPreview.snapshot.sanitizedUrl,
+            capturedAt: structuredPreview.snapshot.extractedAt,
+            template: structuredPreview.snapshot.template,
+          }),
+        )
+      : null;
+  fieldsDedupeSnapshotKeyRef.current = fieldsDedupeSnapshotKey;
+
+  const prevFieldsSnapshotKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (prevFieldsSnapshotKeyRef.current !== fieldsDedupeSnapshotKey) {
+      prevFieldsSnapshotKeyRef.current = fieldsDedupeSnapshotKey;
+      fieldsDedupeSeqRef.current += 1;
+      fieldsReviewedPayloadRef.current = null;
+      setFieldsDedupeReview((prev) =>
+        prev.status === 'idle' && prev.snapshotKey === null ? prev : createIdleDedupeReviewState(),
+      );
+    }
+  }, [fieldsDedupeSnapshotKey]);
+
+  const handleCheckFieldsDuplicates = async () => {
+    if (
+      !structuredPreview ||
+      !fieldsReviewTarget ||
+      !fieldsDedupeSnapshotKey ||
+      savingFields ||
+      busy ||
+      loading ||
+      extractingFields ||
+      pickingFieldId !== null ||
+      structuredPreview.pendingSave ||
+      structuredPreview.fieldsChanged
+    ) {
+      return;
+    }
+    const snap = structuredPreview.snapshot;
+    const basePayload: Omit<SaveFieldsRecordInput, 'operationId' | 'dedupe'> = {
+      target: fieldsReviewTarget,
+      title: snap.pageTitle,
+      columns: structuredPreview.columns,
+      values: snap.fields.map((f) => ({
+        fieldId: f.fieldId,
+        value: f.value,
+        status: f.status,
+        rawValue: f.rawValue,
+        warnings: [...f.warnings],
+      })),
+      warnings: [...snap.warnings],
+      sanitizedUrl: snap.sanitizedUrl,
+      capturedAt: snap.extractedAt,
+      ...(snap.template ? { template: { ...snap.template } } : {}),
+    };
+    const seq = fieldsDedupeSeqRef.current + 1;
+    fieldsDedupeSeqRef.current = seq;
+    const epochAtStart = structuredPreviewEpochRef.current;
+    const snapshotKeyAtStart = fieldsDedupeSnapshotKey;
+
+    setFieldsSaveFeedback(null);
+    setFieldsDedupeReview({
+      status: 'checking',
+      snapshotKey: snapshotKeyAtStart,
+      response: null,
+      error: null,
+      policy: null,
+      ambiguousAction: null,
+    });
+
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'CHECK_SAVE_DUPLICATES',
+        payload: {
+          recordKind: 'fields',
+          target: basePayload.target,
+          title: basePayload.title,
+          columns: basePayload.columns,
+          values: basePayload.values,
+          warnings: basePayload.warnings,
+          sanitizedUrl: basePayload.sanitizedUrl,
+          capturedAt: basePayload.capturedAt,
+          ...(basePayload.template ? { template: basePayload.template } : {}),
+        },
+      });
+      if (
+        seq !== fieldsDedupeSeqRef.current ||
+        epochAtStart !== structuredPreviewEpochRef.current ||
+        snapshotKeyAtStart !== fieldsDedupeSnapshotKeyRef.current
+      ) {
+        return;
+      }
+      const parsed = CheckSaveDuplicatesResponseSchema.safeParse(raw);
+      const semantic = parsed.success
+        ? validateCheckSaveDuplicatesResponse(parsed.data, {
+            recordKind: 'fields',
+            target: basePayload.target,
+            expectedItemIndices: [0],
+          })
+        : { ok: false as const, reason: 'schema-invalid' };
+      if (!parsed.success || !semantic.ok) {
+        setFieldsDedupeReview({
+          status: 'error',
+          snapshotKey: snapshotKeyAtStart,
+          response: null,
+          error:
+            parsed.success && parsed.data.status === 'schema-mismatch'
+              ? t('fieldsSave.schemaIncompatible')
+              : t('dedupe.checkError'),
+          policy: null,
+          ambiguousAction: null,
+        });
+        return;
+      }
+      fieldsReviewedPayloadRef.current = {
+        snapshotKey: snapshotKeyAtStart,
+        payload: basePayload,
+      };
+      setFieldsDedupeReview({
+        status: 'ready',
+        snapshotKey: snapshotKeyAtStart,
+        response: parsed.data,
+        error: null,
+        policy: null,
+        ambiguousAction: null,
+      });
+    } catch {
+      if (
+        seq !== fieldsDedupeSeqRef.current ||
+        epochAtStart !== structuredPreviewEpochRef.current ||
+        snapshotKeyAtStart !== fieldsDedupeSnapshotKeyRef.current
+      ) {
+        return;
+      }
+      setFieldsDedupeReview({
+        status: 'error',
+        snapshotKey: snapshotKeyAtStart,
+        response: null,
+        error: t('dedupe.checkError'),
+        policy: null,
+        ambiguousAction: null,
+      });
+    }
+  };
+
   const handleSaveFields = async () => {
     if (!structuredPreview || savingFields || busy || loading || extractingFields || pickingFieldId !== null) {
       return;
@@ -2087,16 +2525,11 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       if (structuredPreview.pageChanged && !structuredPreview.staleConfirmed) {
         return;
       }
-
-      let target: SaveFieldsRecordInput['target'];
-      if (selectedFieldsTarget === NEW_FIELDS_DATASET_VALUE) {
-        const normalized = normalizeDatasetName(newFieldsDatasetName);
-        if (normalized.length < 1 || normalized.length > MAX_DATASET_NAME_CHARS) {
-          setFieldsSaveFeedback({ kind: 'error', message: t('save.errorInvalidName') });
-          return;
-        }
-        target = { kind: 'new', name: normalized };
-      } else {
+      if (!fieldsReviewTarget) {
+        setFieldsSaveFeedback({ kind: 'error', message: t('save.errorInvalidName') });
+        return;
+      }
+      if (selectedFieldsTarget !== NEW_FIELDS_DATASET_VALUE) {
         const targetDs = datasets.find((ds) => ds.id === selectedFieldsTarget);
         if (!targetDs || targetDs.kind !== 'fields') {
           setFieldsSaveFeedback({ kind: 'error', message: t('fieldsSave.kindMismatch') });
@@ -2106,25 +2539,21 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           setFieldsSaveFeedback({ kind: 'error', message: t('fieldsSave.schemaIncompatible') });
           return;
         }
-        target = { kind: 'existing', datasetId: targetDs.id };
+      }
+      if (!isDedupeReviewReadyToSave(fieldsDedupeReview, fieldsDedupeSnapshotKey)) {
+        setFieldsSaveFeedback({ kind: 'error', message: t('dedupe.reviewRequiredError') });
+        return;
+      }
+      const reviewed = fieldsReviewedPayloadRef.current;
+      if (!reviewed || reviewed.snapshotKey !== fieldsDedupeSnapshotKey) {
+        setFieldsSaveFeedback({ kind: 'error', message: t('dedupe.reviewRequiredError') });
+        return;
       }
 
       payload = {
         operationId: nextId('fop'),
-        target,
-        title: snap.pageTitle,
-        columns: structuredPreview.columns,
-        values: snap.fields.map((f) => ({
-          fieldId: f.fieldId,
-          value: f.value,
-          status: f.status,
-          rawValue: f.rawValue,
-          warnings: [...f.warnings],
-        })),
-        warnings: [...snap.warnings],
-        sanitizedUrl: snap.sanitizedUrl,
-        capturedAt: snap.extractedAt,
-        ...(snap.template ? { template: { ...snap.template } } : {}),
+        ...reviewed.payload,
+        dedupe: buildSaveDedupeOptions(fieldsDedupeReview, fieldsDedupeReview.response!),
       };
     }
 
@@ -2150,10 +2579,16 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       }
 
       if (parsed.data.ok && parsed.data.status === 'saved' && parsed.data.dataset) {
+        if (!validateSaveFieldsRecordSuccessResponse(parsed.data, payload)) {
+          setFieldsSaveFeedback({ kind: 'error', message: t('save.ambiguousHint') });
+          return;
+        }
         const savedDataset = parsed.data.dataset;
         const savedSig = `existing:${savedDataset.id}::${snap.extractedAt}::${snap.totalChars}`;
         setSelectedFieldsTarget(savedDataset.id);
         setNewFieldsDatasetName('');
+        setFieldsDedupeReview(createIdleDedupeReviewState());
+        fieldsReviewedPayloadRef.current = null;
         setStructuredPreview((prev) =>
           prev
             ? {
@@ -2165,16 +2600,44 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         );
         setFieldsSaveFeedback({
           kind: 'success',
-          message: parsed.data.alreadySaved
-            ? t('save.alreadySavedStatus', { name: savedDataset.name })
-            : savedDataset.recordCount === 1
-              ? t('save.savedStatusOne', { name: savedDataset.name })
-              : t('save.savedStatus', {
-                  name: savedDataset.name,
-                  count: savedDataset.recordCount,
-                }),
+          message: parsed.data.counts
+            ? formatDedupeResultSummary(
+                t,
+                parsed.data.counts,
+                savedDataset.name,
+                savedDataset.recordCount,
+                { alreadySaved: parsed.data.alreadySaved },
+              )
+            : parsed.data.alreadySaved
+              ? t('save.alreadySavedStatus', { name: savedDataset.name })
+              : savedDataset.recordCount === 1
+                ? t('save.savedStatusOne', { name: savedDataset.name })
+                : t('save.savedStatus', {
+                    name: savedDataset.name,
+                    count: savedDataset.recordCount,
+                  }),
         });
         void refreshDatasets();
+        return;
+      }
+
+      if (
+        parsed.data.status === 'match-changed' ||
+        parsed.data.status === 'review-required' ||
+        parsed.data.status === 'ambiguous-resolution-required'
+      ) {
+        setStructuredPreview((prev) => (prev ? { ...prev, pendingSave: null } : null));
+        setFieldsDedupeReview(createIdleDedupeReviewState());
+        fieldsReviewedPayloadRef.current = null;
+        setFieldsSaveFeedback({
+          kind: 'error',
+          message:
+            parsed.data.status === 'match-changed'
+              ? t('dedupe.matchChangedError')
+              : parsed.data.status === 'ambiguous-resolution-required'
+                ? t('dedupe.ambiguousActionError')
+                : t('dedupe.reviewRequiredError'),
+        });
         return;
       }
 
@@ -5165,6 +5628,236 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     }
   };
 
+  const selectedExistingListDataset =
+    selectedListTarget !== NEW_LIST_DATASET_VALUE
+      ? datasets.find(
+          (ds): ds is ListDataset => ds.kind === 'list' && ds.id === selectedListTarget,
+        ) ?? null
+      : null;
+
+  const selectedTargetListKeys = listDedupeKeyFieldIdsByTarget[selectedListTarget] ?? [];
+
+  const effectiveListKeyFieldIds: string[] = (() => {
+    if (!listRowPreviewState) return [];
+    const colIds = new Set(listRowPreviewState.columns.map((c) => c.id));
+    if (selectedExistingListDataset?.dedupeConfig?.mode === 'fields') {
+      return selectedExistingListDataset.dedupeConfig.keyFieldIds.filter((id) => colIds.has(id));
+    }
+    if (selectedExistingListDataset?.dedupeConfig?.mode === 'none') {
+      return [];
+    }
+    return selectedTargetListKeys.filter((id) => colIds.has(id));
+  })();
+
+  const listReviewTarget: SaveListBatchInput['target'] | null =
+    selectedListTarget === NEW_LIST_DATASET_VALUE
+      ? (() => {
+          const normalized = normalizeDatasetName(newListDatasetName);
+          return normalized.length >= 1 && normalized.length <= MAX_DATASET_NAME_CHARS
+            ? { kind: 'new' as const, name: normalized }
+            : null;
+        })()
+      : { kind: 'existing' as const, datasetId: selectedListTarget };
+
+  const listDedupeSnapshotKey: string | null = (() => {
+    if (!listRowPreviewState || !listReviewTarget || listRowPreviewState.fieldsChanged) {
+      return null;
+    }
+    const snap = listRowPreviewState.snapshot;
+    const summary = computeListBatchDraft(snap);
+    if (summary.saveableRows.length === 0) {
+      return null;
+    }
+    return JSON.stringify(
+      buildListReviewPayload({
+        target: listReviewTarget,
+        title: snap.pageTitle,
+        columns: listRowPreviewState.columns,
+        rows: summary.saveableRows,
+        confirmedCount: snap.rows.length,
+        skippedCount: summary.skippedCount,
+        warnings: snap.warnings,
+        sanitizedUrl: snap.sanitizedUrl,
+        capturedAt: snap.extractedAt,
+        template: snap.template,
+        keyFieldIds: effectiveListKeyFieldIds.length > 0 ? effectiveListKeyFieldIds : undefined,
+      }),
+    );
+  })();
+  listDedupeSnapshotKeyRef.current = listDedupeSnapshotKey;
+
+  const prevListSnapshotKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (prevListSnapshotKeyRef.current !== listDedupeSnapshotKey) {
+      prevListSnapshotKeyRef.current = listDedupeSnapshotKey;
+      listDedupeSeqRef.current += 1;
+      listReviewedPayloadRef.current = null;
+      setListDedupeReview((prev) =>
+        prev.status === 'idle' && prev.snapshotKey === null ? prev : createIdleDedupeReviewState(),
+      );
+    }
+  }, [listDedupeSnapshotKey]);
+
+  const handleCheckListDuplicates = async () => {
+    const currentPreview = listRowPreviewStateRef.current;
+    if (
+      !currentPreview ||
+      !listReviewTarget ||
+      !listDedupeSnapshotKey ||
+      savingList ||
+      listExtractingRows ||
+      currentPreview.pendingSave ||
+      currentPreview.fieldsChanged
+    ) {
+      return;
+    }
+    const snap = currentPreview.snapshot;
+    const summary = computeListBatchDraft(snap);
+    if (summary.saveableRows.length === 0) {
+      return;
+    }
+    const keyFieldIdsToSend =
+      selectedExistingListDataset?.dedupeConfig?.mode === 'fields'
+        ? undefined
+        : effectiveListKeyFieldIds.length > 0
+          ? [...effectiveListKeyFieldIds]
+          : undefined;
+    const basePayload: Omit<SaveListBatchInput, 'operationId' | 'dedupe'> = {
+      target: listReviewTarget,
+      title: snap.pageTitle,
+      columns: currentPreview.columns,
+      rows: summary.saveableRows,
+      confirmedCount: snap.rows.length,
+      skippedCount: summary.skippedCount,
+      warnings: [...snap.warnings],
+      sanitizedUrl: snap.sanitizedUrl,
+      capturedAt: snap.extractedAt,
+      ...(snap.template ? { template: { ...snap.template } } : {}),
+    };
+    const seq = listDedupeSeqRef.current + 1;
+    listDedupeSeqRef.current = seq;
+    const epochAtStart = listPreviewEpochRef.current;
+    const snapshotKeyAtStart = listDedupeSnapshotKey;
+
+    setListSaveFeedback(null);
+    setListDedupeReview({
+      status: 'checking',
+      snapshotKey: snapshotKeyAtStart,
+      response: null,
+      error: null,
+      policy: null,
+      ambiguousAction: null,
+    });
+
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'CHECK_SAVE_DUPLICATES',
+        payload: {
+          recordKind: 'list',
+          target: basePayload.target,
+          title: basePayload.title,
+          columns: basePayload.columns,
+          rows: basePayload.rows,
+          confirmedCount: basePayload.confirmedCount,
+          skippedCount: basePayload.skippedCount,
+          warnings: basePayload.warnings,
+          sanitizedUrl: basePayload.sanitizedUrl,
+          capturedAt: basePayload.capturedAt,
+          ...(basePayload.template ? { template: basePayload.template } : {}),
+          ...(keyFieldIdsToSend ? { keyFieldIds: keyFieldIdsToSend } : {}),
+        },
+      });
+      if (
+        seq !== listDedupeSeqRef.current ||
+        epochAtStart !== listPreviewEpochRef.current ||
+        snapshotKeyAtStart !== listDedupeSnapshotKeyRef.current
+      ) {
+        return;
+      }
+      const parsed = CheckSaveDuplicatesResponseSchema.safeParse(raw);
+      if (parsed.success && parsed.data.status === 'dedupe-config-mismatch') {
+        setListDedupeKeyFieldIdsByTarget((prev) => {
+          const next = { ...prev };
+          delete next[selectedListTarget];
+          return next;
+        });
+        void refreshDatasets();
+        setListDedupeReview({
+          status: 'error',
+          snapshotKey: snapshotKeyAtStart,
+          response: null,
+          error: t('dedupe.configMismatchError'),
+          policy: null,
+          ambiguousAction: null,
+        });
+        return;
+      }
+      const semantic = parsed.success
+        ? validateCheckSaveDuplicatesResponse(parsed.data, {
+            recordKind: 'list',
+            target: basePayload.target,
+            expectedItemIndices: basePayload.rows.map((r) => r.rowIndex),
+            expectedListDedupeConfig: selectedExistingListDataset?.dedupeConfig,
+            requestedListKeyFieldIds: keyFieldIdsToSend,
+          })
+        : { ok: false as const, reason: 'schema-invalid' };
+      if (!parsed.success || !semantic.ok) {
+        if (!semantic.ok && (semantic.reason === 'dedupe-config-mismatch' || semantic.reason === 'unexpected-dedupe-config')) {
+          setListDedupeKeyFieldIdsByTarget((prev) => {
+            const next = { ...prev };
+            delete next[selectedListTarget];
+            return next;
+          });
+          void refreshDatasets();
+        }
+        setListDedupeReview({
+          status: 'error',
+          snapshotKey: snapshotKeyAtStart,
+          response: null,
+          error:
+            !semantic.ok &&
+            (semantic.reason === 'dedupe-config-mismatch' || semantic.reason === 'unexpected-dedupe-config')
+              ? t('dedupe.configMismatchError')
+              : parsed.success && parsed.data.status === 'schema-mismatch'
+                ? t('listSave.schemaIncompatible')
+                : t('dedupe.checkError'),
+          policy: null,
+          ambiguousAction: null,
+        });
+        return;
+      }
+      listReviewedPayloadRef.current = {
+        snapshotKey: snapshotKeyAtStart,
+        payload: basePayload,
+        keyFieldIds: keyFieldIdsToSend ?? [],
+      };
+      setListDedupeReview({
+        status: 'ready',
+        snapshotKey: snapshotKeyAtStart,
+        response: parsed.data,
+        error: null,
+        policy: null,
+        ambiguousAction: null,
+      });
+    } catch {
+      if (
+        seq !== listDedupeSeqRef.current ||
+        epochAtStart !== listPreviewEpochRef.current ||
+        snapshotKeyAtStart !== listDedupeSnapshotKeyRef.current
+      ) {
+        return;
+      }
+      setListDedupeReview({
+        status: 'error',
+        snapshotKey: snapshotKeyAtStart,
+        response: null,
+        error: t('dedupe.checkError'),
+        policy: null,
+        ambiguousAction: null,
+      });
+    }
+  };
+
   const handleSaveListBatch = async () => {
     const currentPreview = listRowPreviewStateRef.current;
     if (!currentPreview || savingList) {
@@ -5204,16 +5897,11 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       if (currentPreview.pageChanged && !currentPreview.staleConfirmed) {
         return;
       }
-
-      let target: SaveListBatchInput['target'];
-      if (selectedListTarget === NEW_LIST_DATASET_VALUE) {
-        const normalized = normalizeDatasetName(newListDatasetName);
-        if (normalized.length < 1 || normalized.length > MAX_DATASET_NAME_CHARS) {
-          setListSaveFeedback({ kind: 'error', message: t('save.errorInvalidName') });
-          return;
-        }
-        target = { kind: 'new', name: normalized };
-      } else {
+      if (!listReviewTarget) {
+        setListSaveFeedback({ kind: 'error', message: t('save.errorInvalidName') });
+        return;
+      }
+      if (selectedListTarget !== NEW_LIST_DATASET_VALUE) {
         if (currentPreview.savedDatasetIds.includes(selectedListTarget)) {
           return;
         }
@@ -5226,21 +5914,23 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           setListSaveFeedback({ kind: 'error', message: t('listSave.schemaIncompatible') });
           return;
         }
-        target = { kind: 'existing', datasetId: targetDs.id };
+      }
+      if (!isDedupeReviewReadyToSave(listDedupeReview, listDedupeSnapshotKey)) {
+        setListSaveFeedback({ kind: 'error', message: t('dedupe.reviewRequiredError') });
+        return;
+      }
+      const reviewed = listReviewedPayloadRef.current;
+      if (!reviewed || reviewed.snapshotKey !== listDedupeSnapshotKey) {
+        setListSaveFeedback({ kind: 'error', message: t('dedupe.reviewRequiredError') });
+        return;
       }
 
       payload = {
         operationId: nextId('lop'),
-        target,
-        title: snap.pageTitle,
-        columns: currentPreview.columns,
-        rows: summary.saveableRows,
-        confirmedCount: snap.rows.length,
-        skippedCount: summary.skippedCount,
-        warnings: [...snap.warnings],
-        sanitizedUrl: snap.sanitizedUrl,
-        capturedAt: snap.extractedAt,
-        ...(snap.template ? { template: { ...snap.template } } : {}),
+        ...reviewed.payload,
+        dedupe: buildSaveDedupeOptions(listDedupeReview, listDedupeReview.response!, {
+          keyFieldIds: reviewed.keyFieldIds.length > 0 ? reviewed.keyFieldIds : undefined,
+        }),
       };
     }
 
@@ -5272,6 +5962,8 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           return;
         }
         const savedDataset = parsed.data.dataset;
+        setListDedupeReview(createIdleDedupeReviewState());
+        listReviewedPayloadRef.current = null;
         setListRowPreviewState((prev) =>
           prev
             ? {
@@ -5290,21 +5982,63 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         );
         setListSaveFeedback({
           kind: 'success',
-          message: parsed.data.alreadySaved
-            ? t('listSave.alreadySavedStatus', {
-                name: savedDataset.name,
-                count: payload.rows.length,
-              })
-            : t('listSave.savedStatus', {
-                name: savedDataset.name,
-                count: payload.rows.length,
-              }),
+          message: parsed.data.counts
+            ? formatDedupeResultSummary(
+                t,
+                parsed.data.counts,
+                savedDataset.name,
+                savedDataset.recordCount,
+                {
+                  skippedEmptyCount: payload.skippedCount,
+                  alreadySaved: parsed.data.alreadySaved,
+                },
+              )
+            : parsed.data.alreadySaved
+              ? t('listSave.alreadySavedStatus', {
+                  name: savedDataset.name,
+                  count: payload.rows.length,
+                })
+              : t('listSave.savedStatus', {
+                  name: savedDataset.name,
+                  count: payload.rows.length,
+                }),
         });
         if (payload.target.kind === 'new') {
           setSelectedListTarget(savedDataset.id);
           setNewListDatasetName('');
         }
         void refreshDatasets();
+        return;
+      }
+
+      if (
+        parsed.data.status === 'match-changed' ||
+        parsed.data.status === 'review-required' ||
+        parsed.data.status === 'ambiguous-resolution-required' ||
+        parsed.data.status === 'dedupe-config-mismatch'
+      ) {
+        setListRowPreviewState((prev) => (prev ? { ...prev, pendingSave: null } : null));
+        setListDedupeReview(createIdleDedupeReviewState());
+        listReviewedPayloadRef.current = null;
+        if (parsed.data.status === 'dedupe-config-mismatch') {
+          setListDedupeKeyFieldIdsByTarget((prev) => {
+            const next = { ...prev };
+            delete next[selectedListTarget];
+            return next;
+          });
+          void refreshDatasets();
+        }
+        setListSaveFeedback({
+          kind: 'error',
+          message:
+            parsed.data.status === 'match-changed'
+              ? t('dedupe.matchChangedError')
+              : parsed.data.status === 'ambiguous-resolution-required'
+                ? t('dedupe.ambiguousActionError')
+                : parsed.data.status === 'dedupe-config-mismatch'
+                  ? t('dedupe.configMismatchError')
+                  : t('dedupe.reviewRequiredError'),
+        });
         return;
       }
 
@@ -5751,7 +6485,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     !loading &&
     !saving &&
     !isCurrentContentAlreadySaved &&
-    (!preview.isStale || preview.staleConfirmed || Boolean(preview.pendingSave));
+    (Boolean(preview.pendingSave) ||
+      (isDedupeReviewReadyToSave(textDedupeReview, textDedupeSnapshotKey) &&
+        (!preview.isStale || preview.staleConfirmed)));
 
   return (
     <main className="dh-shell">
@@ -5935,11 +6671,17 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             onValidateSelector={(fieldId) => void handleValidateSelector(fieldId)}
             onExtractFields={() => void handleExtractFields()}
             onSelectTarget={(next) => {
+              fieldsDedupeSeqRef.current += 1;
+              fieldsReviewedPayloadRef.current = null;
+              setFieldsDedupeReview(createIdleDedupeReviewState());
               setSelectedFieldsTarget(next);
               setFieldsSaveFeedback(null);
               setStructuredPreview((prev) => (prev ? { ...prev, staleConfirmed: false } : null));
             }}
             onChangeNewDatasetName={(next) => {
+              fieldsDedupeSeqRef.current += 1;
+              fieldsReviewedPayloadRef.current = null;
+              setFieldsDedupeReview(createIdleDedupeReviewState());
               setNewFieldsDatasetName(next);
               setFieldsSaveFeedback(null);
               setStructuredPreview((prev) => (prev ? { ...prev, staleConfirmed: false } : null));
@@ -5986,6 +6728,19 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             }}
             onToggleTemplateScopeConfirm={(checked) => setTemplateScopeConfirmed(checked)}
             onSaveTemplate={() => void handleSaveTemplate()}
+            fieldsDedupeReview={fieldsDedupeReview}
+            fieldsDedupeSnapshotKey={fieldsDedupeSnapshotKey}
+            onCheckFieldsDuplicates={() => void handleCheckFieldsDuplicates()}
+            onSelectFieldsDedupePolicy={(policy) =>
+              setFieldsDedupeReview((prev) => ({
+                ...prev,
+                policy,
+                ambiguousAction: null,
+              }))
+            }
+            onSelectFieldsAmbiguousAction={(action) =>
+              setFieldsDedupeReview((prev) => ({ ...prev, ambiguousAction: action }))
+            }
           />
         )}
 
@@ -6040,10 +6795,16 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             onCancelPickListField={() => void handleCancelSelection()}
             onExtractRows={() => void handleExtractListRows()}
             onSelectListTarget={(val) => {
+              listDedupeSeqRef.current += 1;
+              listReviewedPayloadRef.current = null;
+              setListDedupeReview(createIdleDedupeReviewState());
               setSelectedListTarget(val);
               setListSaveFeedback(null);
             }}
             onChangeNewListDatasetName={(val) => {
+              listDedupeSeqRef.current += 1;
+              listReviewedPayloadRef.current = null;
+              setListDedupeReview(createIdleDedupeReviewState());
               setNewListDatasetName(val);
               setListSaveFeedback(null);
             }}
@@ -6093,6 +6854,30 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             }}
             onToggleListTplScopeConfirm={setListTplScopeConfirmed}
             onSaveListTemplate={() => void handleSaveListTemplate()}
+            listDedupeReview={listDedupeReview}
+            listDedupeSnapshotKey={listDedupeSnapshotKey}
+            listDedupeKeyFieldIds={effectiveListKeyFieldIds}
+            onChangeListDedupeKeyFieldIds={(ids) => {
+              listDedupeSeqRef.current += 1;
+              listReviewedPayloadRef.current = null;
+              setListDedupeReview(createIdleDedupeReviewState());
+              setListDedupeKeyFieldIdsByTarget((prev) => ({
+                ...prev,
+                [selectedListTarget]: ids,
+              }));
+              setListSaveFeedback(null);
+            }}
+            onCheckListDuplicates={() => void handleCheckListDuplicates()}
+            onSelectListDedupePolicy={(policy) =>
+              setListDedupeReview((prev) => ({
+                ...prev,
+                policy,
+                ambiguousAction: null,
+              }))
+            }
+            onSelectListAmbiguousAction={(action) =>
+              setListDedupeReview((prev) => ({ ...prev, ambiguousAction: action }))
+            }
           />
         )}
 
@@ -6213,6 +6998,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
                 value={selectedTarget}
                 disabled={saveLocked}
                 onChange={(event) => {
+                  textDedupeSeqRef.current += 1;
+                  textReviewedPayloadRef.current = null;
+                  setTextDedupeReview(createIdleDedupeReviewState());
                   setSelectedTarget(event.target.value);
                   setSaveFeedback(null);
                   setPreview((prev) => (prev ? { ...prev, staleConfirmed: false } : null));
@@ -6238,6 +7026,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
                   value={newDatasetName}
                   disabled={saveLocked}
                   onChange={(event) => {
+                    textDedupeSeqRef.current += 1;
+                    textReviewedPayloadRef.current = null;
+                    setTextDedupeReview(createIdleDedupeReviewState());
                     setNewDatasetName(event.target.value);
                     setSaveFeedback(null);
                     setPreview((prev) => (prev ? { ...prev, staleConfirmed: false } : null));
@@ -6260,6 +7051,43 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
                 />
                 <span>{t('save.staleConfirm')}</span>
               </label>
+            )}
+
+            {!preview.pendingSave && !isCurrentContentAlreadySaved && (
+              <DedupeReviewPanel
+                mode="text"
+                textMode={preview.snapshot.mode}
+                enableSelectionDedupe={textEnableSelectionDedupe}
+                onToggleSelectionDedupe={(enabled) => {
+                  textDedupeSeqRef.current += 1;
+                  textReviewedPayloadRef.current = null;
+                  setTextDedupeReview(createIdleDedupeReviewState());
+                  setTextEnableSelectionDedupe(enabled);
+                  setSaveFeedback(null);
+                }}
+                reviewState={textDedupeReview}
+                currentSnapshotKey={textDedupeSnapshotKey}
+                onCheckDuplicates={() => void handleCheckTextDuplicates()}
+                onSelectPolicy={(policy) =>
+                  setTextDedupeReview((prev) => ({
+                    ...prev,
+                    policy,
+                    ambiguousAction: null,
+                  }))
+                }
+                onSelectAmbiguousAction={(action) =>
+                  setTextDedupeReview((prev) => ({ ...prev, ambiguousAction: action }))
+                }
+                disabled={saveLocked}
+                canCheck={
+                  !busy &&
+                  !loading &&
+                  !saving &&
+                  textDedupeSnapshotKey !== null &&
+                  (!preview.isStale || preview.staleConfirmed)
+                }
+                hasPendingSave={Boolean(preview.pendingSave)}
+              />
             )}
 
             <div className="dh-actions">

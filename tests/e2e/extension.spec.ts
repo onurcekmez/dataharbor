@@ -1891,3 +1891,512 @@ test('background list scope detects job cards, renders Shadow DOM overlay, valid
     fs.rmSync(testExtDir, { recursive: true, force: true });
   }
 });
+
+test('Slice 5A.1: real Chromium v3->v4 migration, CHECK_SAVE_DUPLICATES, WebCrypto pre-hashing, all-skipped batch, and retry after restart', async () => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-5a1-'));
+  const context = await chromium.launchPersistentContext(userDataDir, {
+    channel: 'chromium',
+    headless: true,
+    args: [
+      `--disable-extensions-except=${EXTENSION_DIR}`,
+      `--load-extension=${EXTENSION_DIR}`,
+    ],
+  });
+
+  try {
+    let [sw] = context.serviceWorkers();
+    if (!sw) sw = await context.waitForEvent('serviceworker');
+    const extensionId = new URL(sw.url()).host;
+
+    const panel = await context.newPage();
+    // Load static manifest.json first so sidepanel.html has not opened the DB yet,
+    // then seed a real Chromium IndexedDB v3 `dataharbor` database before the extension opens v4.
+    await panel.goto(`chrome-extension://${extensionId}/manifest.json`);
+    const seededV3 = await panel.evaluate(async () => {
+      await new Promise<void>((resolve) => {
+        const del = indexedDB.deleteDatabase('dataharbor');
+        del.onsuccess = () => resolve();
+        del.onerror = () => resolve();
+        del.onblocked = () => resolve();
+      });
+      return new Promise<boolean>((resolve, reject) => {
+        // Dexie stores schema version N as raw IndexedDB version N * 10 (v3 -> 30).
+        const req = indexedDB.open('dataharbor', 30);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          const ds = db.createObjectStore('datasets', { keyPath: 'id' });
+          ds.createIndex('normalizedKey', 'normalizedKey', { unique: true });
+          ds.createIndex('name', 'name');
+          ds.createIndex('updatedAt', 'updatedAt');
+          const runs = db.createObjectStore('runs', { keyPath: 'id' });
+          runs.createIndex('datasetId', 'datasetId');
+          runs.createIndex('operationId', 'operationId', { unique: true });
+          runs.createIndex('createdAt', 'createdAt');
+          const rec = db.createObjectStore('records', { keyPath: 'id' });
+          rec.createIndex('datasetId', 'datasetId');
+          rec.createIndex('runId', 'runId');
+          rec.createIndex('operationId', 'operationId', { unique: true });
+          rec.createIndex('[datasetId+savedAt]', ['datasetId', 'savedAt']);
+          const tpl = db.createObjectStore('templates', { keyPath: 'id' });
+          tpl.createIndex('normalizedKey', 'normalizedKey', { unique: true });
+          tpl.createIndex('siteRule.origin', 'siteRule.origin');
+          tpl.createIndex('name', 'name');
+          tpl.createIndex('updatedAt', 'updatedAt');
+        };
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction(['datasets', 'runs', 'records', 'templates'], 'readwrite');
+          tx.objectStore('datasets').add({
+            id: 'ds_v3_pw',
+            schemaVersion: 2,
+            name: 'Pre-Upgrade Notes',
+            normalizedKey: 'text:pre-upgrade notes',
+            kind: 'text',
+            recordCount: 1,
+            createdAt: '2026-12-01T00:00:00.000Z',
+            updatedAt: '2026-12-01T00:00:00.000Z',
+          });
+          tx.objectStore('runs').add({
+            id: 'run_v3_pw',
+            schemaVersion: 2,
+            recordKind: 'text',
+            datasetId: 'ds_v3_pw',
+            operationId: 'op_v3_pw',
+            payloadHash: 'hash_v3_pw',
+            mode: 'page',
+            status: 'completed',
+            recordCount: 1,
+            createdAt: '2026-12-01T00:00:00.000Z',
+          });
+          tx.objectStore('records').add({
+            id: 'rec_v3_pw',
+            schemaVersion: 2,
+            recordKind: 'text',
+            datasetId: 'ds_v3_pw',
+            runId: 'run_v3_pw',
+            operationId: 'op_v3_pw',
+            payloadHash: 'hash_v3_pw',
+            mode: 'page',
+            strategy: 'readability',
+            title: 'Pre-upgrade article',
+            text: 'Historical body',
+            isEdited: false,
+            warnings: [],
+            provenance: {
+              sanitizedUrl: 'https://example.com/old-article',
+              capturedAt: '2026-12-01T00:00:00.000Z',
+              savedAt: '2026-12-01T00:00:00.000Z',
+            },
+          });
+          tx.oncomplete = () => {
+            db.close();
+            resolve(true);
+          };
+          tx.onerror = () => reject(tx.error);
+        };
+      });
+    });
+    expect(seededV3).toBe(true);
+
+    // Opening sidepanel triggers the real extension Dexie v3 -> v4 upgrade.
+    await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+    await expect(panel.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
+
+    const dbMeta = await panel.evaluate(async () => {
+      const dsResp = await chrome.runtime.sendMessage({ type: 'LIST_DATASETS' });
+      const recResp = await chrome.runtime.sendMessage({
+        type: 'LIST_RECORDS',
+        datasetId: 'ds_v3_pw',
+      });
+      return new Promise<{
+        version: number;
+        stores: string[];
+        indexes: string[];
+        hasOldDs: boolean;
+        oldRecId: string | null;
+        oldRecHash: string | null;
+      }>((resolve, reject) => {
+        const req = indexedDB.open('dataharbor');
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          const db = req.result;
+          const stores = Array.from(db.objectStoreNames).sort();
+          const tx = db.transaction('records', 'readonly');
+          const indexes = Array.from(tx.objectStore('records').indexNames).sort();
+          const version = db.version;
+          db.close();
+          resolve({
+            version,
+            stores,
+            indexes,
+            hasOldDs: Array.isArray(dsResp?.datasets) && dsResp.datasets.some((d: { id: string }) => d.id === 'ds_v3_pw'),
+            oldRecId: recResp?.records?.[0]?.id ?? null,
+            oldRecHash: recResp?.records?.[0]?.payloadHash ?? null,
+          });
+        };
+      });
+    });
+    // Dexie stores schema version 4 as raw IndexedDB version 40.
+    expect(dbMeta.version).toBe(40);
+    expect(dbMeta.stores).toEqual(
+      expect.arrayContaining(['datasets', 'operationReceipts', 'records', 'runs', 'templates']),
+    );
+    expect(dbMeta.indexes).toContain('[datasetId+dedupeKey]');
+    expect(dbMeta.hasOldDs).toBe(true);
+    expect(dbMeta.oldRecId).toBe('rec_v3_pw');
+    expect(dbMeta.oldRecHash).toBe('hash_v3_pw');
+
+    // Legacy text save (no dedupe option) -> read-only duplicate check -> update -> legacy retry.
+    const textLegacyRes = await panel.evaluate(async () => {
+      return chrome.runtime.sendMessage({
+        type: 'SAVE_TEXT_RECORD',
+        payload: {
+          operationId: 'e2e_txt_leg_1',
+          target: { kind: 'new', name: 'E2E Dedupe Text' },
+          mode: 'page',
+          strategy: 'readability',
+          title: 'Original',
+          text: 'Original body',
+          isEdited: false,
+          warnings: [],
+          sanitizedUrl: 'https://example.com/e2e-doc',
+          capturedAt: '2026-12-29T08:00:00.000Z',
+        },
+      });
+    });
+    expect(textLegacyRes.ok).toBe(true);
+    const dsTextId = textLegacyRes.dataset.id as string;
+
+    const textCheck = await panel.evaluate(async (datasetId: string) => {
+      return chrome.runtime.sendMessage({
+        type: 'CHECK_SAVE_DUPLICATES',
+        payload: {
+          recordKind: 'text',
+          target: { kind: 'existing', datasetId },
+          mode: 'page',
+          strategy: 'readability',
+          title: 'Updated',
+          text: 'Updated body',
+          isEdited: false,
+          warnings: [],
+          sanitizedUrl: 'https://example.com/e2e-doc',
+          capturedAt: '2026-12-29T09:00:00.000Z',
+        },
+      });
+    }, dsTextId);
+    expect(textCheck.ok).toBe(true);
+    expect(textCheck.requiresExplicitResolution).toBe(true);
+    expect(textCheck.items[0].identityStatus).toBe('matched');
+
+    const textUpdateRes = await panel.evaluate(
+      async ({ datasetId, check }) => {
+        return chrome.runtime.sendMessage({
+          type: 'SAVE_TEXT_RECORD',
+          payload: {
+            operationId: 'e2e_txt_upd_1',
+            target: { kind: 'existing', datasetId },
+            mode: 'page',
+            strategy: 'readability',
+            title: 'Updated',
+            text: 'Updated body',
+            isEdited: false,
+            warnings: [],
+            sanitizedUrl: 'https://example.com/e2e-doc',
+            capturedAt: '2026-12-29T09:00:00.000Z',
+            dedupe: {
+              policy: 'update',
+              expectedMatches: check.items.map(
+                (i: { index: number; identityStatus: string; matches: Array<{ id: string; revision: number }> }) => ({
+                  index: i.index,
+                  identityStatus: i.identityStatus,
+                  matches: i.matches.map((m) => ({ id: m.id, revision: m.revision })),
+                }),
+              ),
+              expectedMatchFingerprint: check.matchFingerprint,
+            },
+          },
+        });
+      },
+      { datasetId: dsTextId, check: textCheck },
+    );
+    expect(textUpdateRes.ok).toBe(true);
+    expect(textUpdateRes.counts).toEqual({
+      created: 0,
+      updated: 1,
+      skipped: 0,
+      kept: 0,
+      ambiguous: 0,
+    });
+    expect(textUpdateRes.dataset.recordCount).toBe(1);
+    expect(textUpdateRes.record.recordRevision).toBe(2);
+
+    // Real Chromium list save with WebCrypto SHA-256 pre-hashing (no TransactionInactiveError).
+    const listColumns = [
+      { id: 'url', name: 'URL', extractionType: 'link-url', dataType: 'url' },
+      { id: 'title', name: 'Title', extractionType: 'visible-text', dataType: 'text' },
+    ];
+    const listInit = await panel.evaluate(async (columns) => {
+      return chrome.runtime.sendMessage({
+        type: 'SAVE_LIST_BATCH',
+        payload: {
+          operationId: 'e2e_list_op_1',
+          target: { kind: 'new', name: 'E2E Dedupe List' },
+          title: 'Catalog',
+          columns,
+          rows: [
+            {
+              rowIndex: 0,
+              values: [
+                { fieldId: 'url', value: 'https://example.com/p/001', status: 'ok', rawValue: null, warnings: [] },
+                { fieldId: 'title', value: 'Item 1', status: 'ok', rawValue: null, warnings: [] },
+              ],
+              warnings: [],
+            },
+            {
+              rowIndex: 1,
+              values: [
+                { fieldId: 'url', value: 'https://example.com/p/002', status: 'ok', rawValue: null, warnings: [] },
+                { fieldId: 'title', value: 'Item 2', status: 'ok', rawValue: null, warnings: [] },
+              ],
+              warnings: [],
+            },
+          ],
+          confirmedCount: 2,
+          skippedCount: 0,
+          warnings: [],
+          sanitizedUrl: 'https://example.com/catalog',
+          capturedAt: '2026-12-29T09:00:00.000Z',
+          dedupe: { policy: 'keep', keyFieldIds: ['url'] },
+        },
+      });
+    }, listColumns);
+    expect(listInit.ok).toBe(true);
+    expect(listInit.counts).toEqual({ created: 2, updated: 0, skipped: 0, kept: 0, ambiguous: 0 });
+    const dsListId = listInit.dataset.id as string;
+
+    // All-skipped batch against existing list dataset.
+    const skipCheck = await panel.evaluate(
+      async ({ datasetId, columns }) => {
+        return chrome.runtime.sendMessage({
+          type: 'CHECK_SAVE_DUPLICATES',
+          payload: {
+            recordKind: 'list',
+            target: { kind: 'existing', datasetId },
+            title: 'Catalog',
+            columns,
+            rows: [
+              {
+                rowIndex: 0,
+                values: [
+                  { fieldId: 'url', value: 'https://example.com/p/001', status: 'ok', rawValue: null, warnings: [] },
+                  { fieldId: 'title', value: 'Item 1', status: 'ok', rawValue: null, warnings: [] },
+                ],
+                warnings: [],
+              },
+            ],
+            confirmedCount: 1,
+            skippedCount: 0,
+            warnings: [],
+            sanitizedUrl: 'https://example.com/catalog',
+            capturedAt: '2026-12-29T10:00:00.000Z',
+          },
+        });
+      },
+      { datasetId: dsListId, columns: listColumns },
+    );
+    expect(skipCheck.ok).toBe(true);
+    expect(skipCheck.summary.matched).toBe(1);
+
+    const allSkipped = await panel.evaluate(
+      async ({ datasetId, columns, check }) => {
+        return chrome.runtime.sendMessage({
+          type: 'SAVE_LIST_BATCH',
+          payload: {
+            operationId: 'e2e_list_op_skip',
+            target: { kind: 'existing', datasetId },
+            title: 'Catalog',
+            columns,
+            rows: [
+              {
+                rowIndex: 0,
+                values: [
+                  { fieldId: 'url', value: 'https://example.com/p/001', status: 'ok', rawValue: null, warnings: [] },
+                  { fieldId: 'title', value: 'Item 1', status: 'ok', rawValue: null, warnings: [] },
+                ],
+                warnings: [],
+              },
+            ],
+            confirmedCount: 1,
+            skippedCount: 0,
+            warnings: [],
+            sanitizedUrl: 'https://example.com/catalog',
+            capturedAt: '2026-12-29T10:00:00.000Z',
+            dedupe: {
+              policy: 'skip',
+              expectedMatches: check.items.map(
+                (i: { index: number; identityStatus: string; matches: Array<{ id: string; revision: number }> }) => ({
+                  index: i.index,
+                  identityStatus: i.identityStatus,
+                  matches: i.matches.map((m) => ({ id: m.id, revision: m.revision })),
+                }),
+              ),
+              expectedMatchFingerprint: check.matchFingerprint,
+            },
+          },
+        });
+      },
+      { datasetId: dsListId, columns: listColumns, check: skipCheck },
+    );
+    expect(allSkipped.ok).toBe(true);
+    expect(allSkipped.counts).toEqual({ created: 0, updated: 0, skipped: 1, kept: 0, ambiguous: 0 });
+    expect(allSkipped.dataset.recordCount).toBe(2);
+    expect(allSkipped.run.recordCount).toBe(0);
+
+    await context.close();
+
+    // Reopen Chromium context and confirm persistence + retry idempotency.
+    const reopened = await chromium.launchPersistentContext(userDataDir, {
+      channel: 'chromium',
+      headless: true,
+      args: [
+        `--disable-extensions-except=${EXTENSION_DIR}`,
+        `--load-extension=${EXTENSION_DIR}`,
+      ],
+    });
+    try {
+      let [sw2] = reopened.serviceWorkers();
+      if (!sw2) sw2 = await reopened.waitForEvent('serviceworker');
+      const extId2 = new URL(sw2.url()).host;
+      const panel2 = await reopened.newPage();
+      await panel2.goto(`chrome-extension://${extId2}/sidepanel.html`);
+      await expect(panel2.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
+
+      const legacyRetry = await panel2.evaluate(async () => {
+        return chrome.runtime.sendMessage({
+          type: 'SAVE_TEXT_RECORD',
+          payload: {
+            operationId: 'e2e_txt_leg_1',
+            target: { kind: 'new', name: 'E2E Dedupe Text' },
+            mode: 'page',
+            strategy: 'readability',
+            title: 'Original',
+            text: 'Original body',
+            isEdited: false,
+            warnings: [],
+            sanitizedUrl: 'https://example.com/e2e-doc',
+            capturedAt: '2026-12-29T08:00:00.000Z',
+          },
+        });
+      });
+      expect(legacyRetry.ok).toBe(true);
+      expect(legacyRetry.alreadySaved).toBe(true);
+
+      const listRecordsAfter = await panel2.evaluate(async (datasetId: string) => {
+        return chrome.runtime.sendMessage({ type: 'LIST_RECORDS', datasetId });
+      }, dsListId);
+      expect(listRecordsAfter.records).toHaveLength(2);
+    } finally {
+      await reopened.close().catch(() => undefined);
+    }
+  } finally {
+    await context.close().catch(() => undefined);
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});
+
+test('Slice 5A.2: real Chromium UI duplicate review -> potential match -> explicit Update -> Updated 1 and EN/TR labels', async () => {
+  const server = await startFixtureServer();
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-5a2-'));
+  const testExtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-5a2-ext-'));
+  fs.cpSync(EXTENSION_DIR, testExtDir, { recursive: true });
+  const testManifestPath = path.join(testExtDir, 'manifest.json');
+  const testManifest = JSON.parse(fs.readFileSync(testManifestPath, 'utf8')) as {
+    host_permissions?: string[];
+  };
+  testManifest.host_permissions = [`${server.url}/*`];
+  fs.writeFileSync(testManifestPath, JSON.stringify(testManifest));
+
+  const context = await chromium.launchPersistentContext(userDataDir, {
+    channel: 'chromium',
+    headless: true,
+    args: [
+      `--disable-extensions-except=${testExtDir}`,
+      `--load-extension=${testExtDir}`,
+    ],
+  });
+
+  try {
+    let [sw] = context.serviceWorkers();
+    if (!sw) sw = await context.waitForEvent('serviceworker');
+    const extensionId = new URL(sw.url()).host;
+
+    const fixturePage = await context.newPage();
+    await fixturePage.goto(`${server.url}/dedupe-doc`);
+
+    const panel = await context.newPage();
+    await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+    await expect(panel.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
+
+    // Seed an existing text dataset + record matching the fixture page's sanitized URL.
+    const pageUrl = `${server.url}/dedupe-doc`;
+    const seeded = await panel.evaluate(async (sanitizedUrl: string) => {
+      return chrome.runtime.sendMessage({
+        type: 'SAVE_TEXT_RECORD',
+        payload: {
+          operationId: 'e2e_5a2_seed',
+          target: { kind: 'new', name: 'UI Dedupe Notes' },
+          mode: 'page',
+          strategy: 'readability',
+          title: 'Seeded Note',
+          text: 'Initial seeded body.',
+          isEdited: false,
+          warnings: [],
+          sanitizedUrl,
+          capturedAt: '2026-12-29T08:00:00.000Z',
+        },
+      });
+    }, pageUrl);
+    expect(seeded.ok).toBe(true);
+
+    // Reload panel so Datasets dropdown contains the seeded dataset, then capture the active fixture page via UI.
+    await fixturePage.bringToFront();
+    await panel.reload();
+    await expect(panel.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Capture page text' })).toBeEnabled();
+    await panel.getByRole('button', { name: 'Capture page text' }).click();
+    await expect(panel.getByRole('button', { name: 'Check duplicates' })).toBeVisible();
+
+    // Select the seeded dataset in the real UI target dropdown.
+    const targetSelect = panel.locator('section[aria-labelledby="dh-save-heading"] select.dh-select');
+    await targetSelect.selectOption(seeded.dataset.id);
+
+    // Before Check duplicates, Save record MUST be disabled.
+    await expect(panel.getByRole('button', { name: 'Save record' })).toBeDisabled();
+
+    // Click Check duplicates -> potential URL match shown, Save STILL disabled until explicit policy!
+    await panel.getByRole('button', { name: 'Check duplicates' }).click();
+    await expect(panel.getByText(/potential matches only/i)).toBeVisible();
+    await expect(panel.getByText(/Seeded Note · rev 1/)).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Save record' })).toBeDisabled();
+
+    // Explicitly choose Update -> replacement warning shown -> Save enabled -> Updated 1!
+    await panel.getByRole('radio', { name: /Update matching existing records/i }).check();
+    await expect(panel.getByText(/including missing\/null values/i)).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Save record' })).toBeEnabled();
+    await panel.getByRole('button', { name: 'Save record' }).click();
+    await expect(panel.getByText(/Updated 1/)).toBeVisible();
+    await expect(panel.getByText(/1 total records/)).toBeVisible();
+
+    // Verify EN/TR localization of new Dedupe panel strings works cleanly.
+    await panel.getByLabel('Language').selectOption('tr');
+    await expect(panel.getByRole('button', { name: 'Sayfa metnini yakala' })).toBeVisible();
+    await panel.getByLabel('Dil').selectOption('en');
+    await expect(panel.getByRole('button', { name: 'Capture page text' })).toBeVisible();
+  } finally {
+    await context.close().catch(() => undefined);
+    await server.close();
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+    fs.rmSync(testExtDir, { recursive: true, force: true });
+  }
+});

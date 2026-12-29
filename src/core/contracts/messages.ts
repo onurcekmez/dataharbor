@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   CaptureModeSchema,
   CaptureStrategySchema,
+  CheckSaveDuplicatesInputSchema,
   SaveFieldsRecordInputSchema,
   SaveListBatchInputSchema,
   SaveTextRecordInputSchema,
@@ -98,6 +99,11 @@ export const SaveFieldsRecordRequestSchema = z.object({
 export const SaveListBatchRequestSchema = z.object({
   type: z.literal('SAVE_LIST_BATCH'),
   payload: SaveListBatchInputSchema,
+});
+
+export const CheckSaveDuplicatesRequestSchema = z.object({
+  type: z.literal('CHECK_SAVE_DUPLICATES'),
+  payload: CheckSaveDuplicatesInputSchema,
 });
 
 export const ListDatasetsRequestSchema = z.object({
@@ -305,6 +311,7 @@ export const RuntimeRequestSchema = z.discriminatedUnion('type', [
   SaveTextRecordRequestSchema,
   SaveFieldsRecordRequestSchema,
   SaveListBatchRequestSchema,
+  CheckSaveDuplicatesRequestSchema,
   ListDatasetsRequestSchema,
   ListRecordsRequestSchema,
   StartSelectionRequestSchema,

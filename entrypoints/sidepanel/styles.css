@@ -614,3 +614,66 @@
   flex-direction: column;
   gap: 2px;
 }
+
+.dh-dedupe-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--dh-border);
+  border-radius: var(--dh-radius-sm);
+  background: var(--dh-surface-muted);
+}
+
+.dh-dedupe-heading {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.dh-dedupe-keys,
+.dh-dedupe-key-list,
+.dh-dedupe-matches,
+.dh-dedupe-fieldset,
+.dh-dedupe-ambiguous {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dh-dedupe-key-list,
+.dh-dedupe-matches {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.dh-dedupe-matches {
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.dh-dedupe-match-item {
+  padding: 6px 8px;
+  border: 1px solid var(--dh-border);
+  border-radius: var(--dh-radius-sm);
+  background: var(--dh-input-bg);
+}
+
+.dh-dedupe-badge {
+  margin-left: 6px;
+}
+
+.dh-dedupe-fieldset {
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--dh-border-strong);
+  border-radius: var(--dh-radius-sm);
+  background: var(--dh-input-bg);
+}
+
+.dh-dedupe-legend {
+  padding: 0 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+}

@@ -83,6 +83,262 @@ function getButton(label: string): HTMLButtonElement {
   return btn;
 }
 
+function buildMockNoMatchCheck(msg: {
+  recordKind?: 'text' | 'fields' | 'list';
+  target?: { kind: 'new' } | { kind: 'existing'; datasetId: string };
+  rows?: Array<{ rowIndex: number }>;
+  keyFieldIds?: string[];
+}) {
+  const items =
+    msg.recordKind === 'list'
+      ? (msg.rows ?? []).map((r) => ({
+          index: r.rowIndex,
+          identityStatus: 'no-key' as const,
+          matchBasis: 'none' as const,
+          reason: 'no-list-key-configured' as const,
+          matches: [],
+        }))
+      : [
+          {
+            index: 0,
+            identityStatus: 'unique' as const,
+            matchBasis: 'potential-url' as const,
+            matches: [],
+          },
+        ];
+  const isListWithKey =
+    msg.recordKind === 'list' && Array.isArray(msg.keyFieldIds) && msg.keyFieldIds.length > 0;
+  const resolvedItems = isListWithKey
+    ? (msg.rows ?? []).map((r) => ({
+        index: r.rowIndex,
+        identityStatus: 'unique' as const,
+        matchBasis: 'list-key' as const,
+        matches: [],
+      }))
+    : items;
+  return {
+    ok: true,
+    status: 'checked',
+    ...(msg.target?.kind === 'existing' ? { datasetId: msg.target.datasetId } : {}),
+    ...(isListWithKey
+      ? { dedupeConfig: { mode: 'fields' as const, keyFieldIds: msg.keyFieldIds! } }
+      : {}),
+    requiresExplicitResolution: false,
+    matchFingerprint: `sha256:${'a'.repeat(64)}`,
+    summary: {
+      total: resolvedItems.length,
+      unique: resolvedItems.filter((i) => i.identityStatus === 'unique').length,
+      matched: 0,
+      ambiguous: 0,
+      noKey: resolvedItems.filter((i) => i.identityStatus === 'no-key').length,
+    },
+    items: resolvedItems,
+  };
+}
+
+function buildMockSavedSingle(
+  kind: 'text' | 'fields',
+  payload: {
+    operationId: string;
+    mode?: string;
+    strategy?: string;
+    title?: string;
+    text?: string;
+    isEdited?: boolean;
+    warnings?: string[];
+    sanitizedUrl?: string | null;
+    capturedAt?: string;
+    values?: unknown[];
+    template?: { templateId: string; templateRevision: number; templateName: string };
+    dedupe?: { policy: 'skip' | 'update' | 'keep' };
+  },
+  dataset: Record<string, unknown>,
+  alreadySaved = false,
+) {
+  const runId = `run_${payload.operationId}`;
+  const recId = `rec_${payload.operationId}`;
+  const hash = 'b'.repeat(64);
+  const counts = { created: 1, updated: 0, skipped: 0, kept: 0, ambiguous: 0 };
+  const recordCountAfter = Number(dataset.recordCount ?? 1);
+  return {
+    ok: true,
+    status: 'saved',
+    operationId: payload.operationId,
+    alreadySaved,
+    dataset,
+    counts,
+    run: {
+      id: runId,
+      schemaVersion: 2,
+      recordKind: kind,
+      datasetId: dataset.id,
+      operationId: payload.operationId,
+      payloadHash: hash,
+      mode: kind === 'text' ? payload.mode ?? 'page' : 'fields',
+      status: 'completed',
+      recordCount: 1,
+      createdAt: '2026-12-29T10:00:00.000Z',
+      ...(payload.template ? { template: payload.template } : {}),
+      dedupeSummary: { mode: payload.dedupe?.policy ?? 'keep', counts },
+    },
+    record:
+      kind === 'text'
+        ? {
+            id: recId,
+            schemaVersion: 2,
+            recordKind: 'text',
+            datasetId: dataset.id,
+            runId,
+            operationId: payload.operationId,
+            payloadHash: hash,
+            mode: payload.mode ?? 'page',
+            strategy: payload.strategy ?? 'readability',
+            title: payload.title ?? '',
+            text: payload.text ?? 'body',
+            isEdited: Boolean(payload.isEdited),
+            warnings: payload.warnings ?? [],
+            provenance: {
+              sanitizedUrl: payload.sanitizedUrl ?? null,
+              capturedAt: payload.capturedAt ?? '2026-12-29T10:00:00.000Z',
+              savedAt: '2026-12-29T10:00:00.000Z',
+            },
+          }
+        : {
+            id: recId,
+            schemaVersion: 2,
+            recordKind: 'fields',
+            datasetId: dataset.id,
+            runId,
+            operationId: payload.operationId,
+            payloadHash: hash,
+            mode: 'fields',
+            title: payload.title ?? '',
+            values: payload.values ?? [],
+            warnings: payload.warnings ?? [],
+            provenance: {
+              sanitizedUrl: payload.sanitizedUrl ?? null,
+              capturedAt: payload.capturedAt ?? '2026-12-29T10:00:00.000Z',
+              savedAt: '2026-12-29T10:00:00.000Z',
+            },
+            ...(payload.template ? { template: payload.template } : {}),
+          },
+    receipt: {
+      operationId: payload.operationId,
+      schemaVersion: 1,
+      recordKind: kind,
+      datasetId: dataset.id,
+      runId,
+      payloadHash: hash,
+      dedupeMode: payload.dedupe?.policy ?? 'keep',
+      counts,
+      items: [
+        {
+          index: 0,
+          outcome: 'created',
+          isAmbiguous: false,
+          recordId: recId,
+          resultRevision: 1,
+        },
+      ],
+      datasetRecordCountAfter: recordCountAfter,
+      createdAt: '2026-12-29T10:00:00.000Z',
+      ...(payload.template ? { template: payload.template } : {}),
+    },
+  };
+}
+
+function buildMockSavedList(
+  payload: {
+    operationId: string;
+    rows: Array<{ rowIndex: number; values: unknown[]; warnings?: string[] }>;
+    confirmedCount: number;
+    skippedCount: number;
+    template?: { templateId: string; templateRevision: number; templateName: string };
+    dedupe?: { policy: 'skip' | 'update' | 'keep' };
+  },
+  dataset: Record<string, unknown>,
+  runId: string,
+  hash: string,
+  alreadySaved = false,
+) {
+  const counts = {
+    created: payload.rows.length,
+    updated: 0,
+    skipped: 0,
+    kept: 0,
+    ambiguous: 0,
+  };
+  return {
+    ok: true,
+    status: 'saved',
+    operationId: payload.operationId,
+    alreadySaved,
+    savedCount: payload.rows.length,
+    skippedCount: payload.skippedCount,
+    dataset,
+    counts,
+    run: {
+      id: runId,
+      schemaVersion: 1,
+      recordKind: 'list',
+      datasetId: dataset.id,
+      operationId: payload.operationId,
+      payloadHash: hash,
+      mode: 'list',
+      status: 'completed',
+      recordCount: payload.rows.length,
+      createdAt: '2026-12-28T16:00:00.000Z',
+      ...(payload.template ? { template: payload.template } : {}),
+      dedupeSummary: { mode: payload.dedupe?.policy ?? 'keep', counts },
+    },
+    records: payload.rows.map((row, idx) => ({
+      id: `rec_${runId}_${idx}`,
+      schemaVersion: 1,
+      recordKind: 'list',
+      datasetId: dataset.id,
+      runId,
+      operationId: `lrow:${payload.operationId}:${row.rowIndex}`,
+      batchOperationId: payload.operationId,
+      rowIndex: row.rowIndex,
+      payloadHash: hash,
+      mode: 'list',
+      title: 'Jobs',
+      values: row.values,
+      warnings: row.warnings ?? [],
+      provenance: {
+        sanitizedUrl: 'https://example.com/jobs',
+        capturedAt: '2026-12-28T16:00:00.000Z',
+        savedAt: '2026-12-28T16:00:00.000Z',
+      },
+      ...(payload.template ? { template: payload.template } : {}),
+    })),
+    receipt: {
+      operationId: payload.operationId,
+      schemaVersion: 1,
+      recordKind: 'list',
+      datasetId: dataset.id,
+      runId,
+      payloadHash: hash,
+      dedupeMode: payload.dedupe?.policy ?? 'keep',
+      counts,
+      items: payload.rows.map((row, idx) => ({
+        index: row.rowIndex,
+        rowIndex: row.rowIndex,
+        rowOperationId: `lrow:${payload.operationId}:${row.rowIndex}`,
+        outcome: 'created',
+        isAmbiguous: false,
+        recordId: `rec_${runId}_${idx}`,
+        resultRevision: 1,
+      })),
+      datasetRecordCountAfter: Number(dataset.recordCount ?? payload.rows.length),
+      createdAt: '2026-12-28T16:00:00.000Z',
+      ...(payload.template ? { template: payload.template } : {}),
+      confirmedCount: payload.confirmedCount,
+      skippedEmptyCount: payload.skippedCount,
+    },
+  };
+}
+
 describe('Quick Capture side panel UI', () => {
   it('captures page text, renders untrusted HTML safely, supports edit and reset, and hides non-working buttons', async () => {
     mockChrome.runtime.sendMessage.mockImplementation(
@@ -477,22 +733,26 @@ describe('Quick Capture side panel UI', () => {
               message: 'temp-error',
             });
           }
-          return Promise.resolve({
-            ok: true,
-            status: 'saved',
-            operationId: msg.payload.operationId,
-            alreadySaved: false,
-            dataset: {
-              id: 'ds_1',
-              schemaVersion: 1,
-              name: 'My Notes',
-              normalizedKey: 'text:my notes',
-              kind: 'text',
-              recordCount: 1,
-              createdAt: '2026-12-26T15:00:00.000Z',
-              updatedAt: '2026-12-26T15:00:00.000Z',
-            },
-          });
+          return Promise.resolve(
+            buildMockSavedSingle(
+              'text',
+              msg.payload,
+              {
+                id: 'ds_1',
+                schemaVersion: 1,
+                name: 'My Notes',
+                normalizedKey: 'text:my notes',
+                kind: 'text',
+                recordCount: 1,
+                createdAt: '2026-12-26T15:00:00.000Z',
+                updatedAt: '2026-12-26T15:00:00.000Z',
+              },
+              false,
+            ),
+          );
+        }
+        if (msg.type === 'CHECK_SAVE_DUPLICATES') {
+          return Promise.resolve(buildMockNoMatchCheck(msg.payload as never));
         }
         return Promise.resolve({ ok: false, status: 'error' });
       },
@@ -534,11 +794,15 @@ describe('Quick Capture side panel UI', () => {
     const saveBtn = getButton('Save record');
     expect(saveBtn.disabled).toBe(true);
 
-    // Explicit stale confirmation unlocks Save.
+    // Explicit stale confirmation + duplicate check unlocks Save.
     const confirmCheckbox = container.querySelector('input[type="checkbox"]') as HTMLInputElement;
     act(() => {
       confirmCheckbox.click();
     });
+    await act(async () => {
+      getButton('Check duplicates').click();
+    });
+    await flushPromises();
     expect(saveBtn.disabled).toBe(false);
 
     // First save fails ambiguously: preview is locked and retry reuses the exact same operationId.
@@ -557,7 +821,7 @@ describe('Quick Capture side panel UI', () => {
     expect(saveOpIds).toHaveLength(2);
     expect(saveOpIds[0]).toBe(saveOpIds[1]);
     expect(container.textContent).toContain('Saved to "My Notes"');
-    expect(container.textContent).toContain('1 record');
+    expect(container.textContent).toContain('1 total records');
     expect(getButton('Saved').disabled).toBe(true);
   });
 
@@ -620,22 +884,26 @@ describe('Quick Capture side panel UI', () => {
               operationId: 'op_mismatched',
             });
           }
-          return Promise.resolve({
-            ok: true,
-            status: 'saved',
-            operationId: msg.payload.operationId,
-            alreadySaved: true,
-            dataset: {
-              id: 'ds_lost',
-              schemaVersion: 1,
-              name: 'Retry Notes',
-              normalizedKey: 'text:retry notes',
-              kind: 'text',
-              recordCount: 1,
-              createdAt: '2026-12-26T15:00:00.000Z',
-              updatedAt: '2026-12-26T15:00:00.000Z',
-            },
-          });
+          return Promise.resolve(
+            buildMockSavedSingle(
+              'text',
+              msg.payload,
+              {
+                id: 'ds_lost',
+                schemaVersion: 1,
+                name: 'Retry Notes',
+                normalizedKey: 'text:retry notes',
+                kind: 'text',
+                recordCount: 1,
+                createdAt: '2026-12-26T15:00:00.000Z',
+                updatedAt: '2026-12-26T15:00:00.000Z',
+              },
+              true,
+            ),
+          );
+        }
+        if (msg.type === 'CHECK_SAVE_DUPLICATES') {
+          return Promise.resolve(buildMockNoMatchCheck(msg.payload as never));
         }
         return Promise.resolve({ ok: false, status: 'error' });
       },
@@ -658,6 +926,10 @@ describe('Quick Capture side panel UI', () => {
       nameInput.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
+    await act(async () => {
+      getButton('Check duplicates').click();
+    });
+    await flushPromises();
     await act(async () => {
       getButton('Save record').click();
     });
@@ -734,22 +1006,26 @@ describe('Quick Capture side panel UI', () => {
           if (attempt === 1) {
             return Promise.reject(new Error('network-lost'));
           }
-          return Promise.resolve({
-            ok: true,
-            status: 'saved',
-            operationId: msg.payload.operationId,
-            alreadySaved: true,
-            dataset: {
-              id: 'ds_stale_retry',
-              schemaVersion: 1,
-              name: 'Stale Retry Notes',
-              normalizedKey: 'text:stale retry notes',
-              kind: 'text',
-              recordCount: 1,
-              createdAt: '2026-12-26T15:00:00.000Z',
-              updatedAt: '2026-12-26T15:00:00.000Z',
-            },
-          });
+          return Promise.resolve(
+            buildMockSavedSingle(
+              'text',
+              msg.payload,
+              {
+                id: 'ds_stale_retry',
+                schemaVersion: 1,
+                name: 'Stale Retry Notes',
+                normalizedKey: 'text:stale retry notes',
+                kind: 'text',
+                recordCount: 1,
+                createdAt: '2026-12-26T15:00:00.000Z',
+                updatedAt: '2026-12-26T15:00:00.000Z',
+              },
+              true,
+            ),
+          );
+        }
+        if (msg.type === 'CHECK_SAVE_DUPLICATES') {
+          return Promise.resolve(buildMockNoMatchCheck(msg.payload as never));
         }
         return Promise.resolve({ ok: false, status: 'error' });
       },
@@ -773,6 +1049,10 @@ describe('Quick Capture side panel UI', () => {
     });
 
     // Save becomes ambiguous.
+    await act(async () => {
+      getButton('Check duplicates').click();
+    });
+    await flushPromises();
     await act(async () => {
       getButton('Save record').click();
     });
@@ -843,6 +1123,9 @@ describe('Quick Capture side panel UI', () => {
             resolveSecondCapture = resolve;
           });
         }
+        if (msg.type === 'CHECK_SAVE_DUPLICATES') {
+          return Promise.resolve(buildMockNoMatchCheck((msg as { payload?: never }).payload ?? {}));
+        }
         return Promise.resolve({ ok: false, status: 'error' });
       },
     );
@@ -854,6 +1137,16 @@ describe('Quick Capture side panel UI', () => {
 
     await act(async () => {
       getButton('Capture page text').click();
+    });
+    await flushPromises();
+    const dsIn = container.querySelector('input[placeholder="e.g. Reading notes"]') as HTMLInputElement;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(dsIn, 'In Flight Notes');
+      dsIn.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      getButton('Check duplicates').click();
     });
     await flushPromises();
     expect(getButton('Save record').disabled).toBe(false);
@@ -1939,26 +2232,22 @@ describe('Quick Capture side panel UI', () => {
             // Simulate lost/ambiguous response on first attempt.
             return Promise.reject(new Error('port-closed'));
           }
-          return Promise.resolve({
-            ok: true,
-            status: 'saved',
-            operationId: msg.payload!.operationId,
-            alreadySaved: false,
-            dataset: {
+          return Promise.resolve(
+            buildMockSavedSingle('fields', msg.payload!, {
               id: 'ds_fields_saved',
               schemaVersion: 2,
               name: 'Products',
               normalizedKey: 'fields:products',
               kind: 'fields',
-              columns: [
-                { id: 'c1', name: 'Field 1', extractionType: 'visible-text', dataType: 'text' },
-                { id: 'c2', name: 'Field 2', extractionType: 'visible-text', dataType: 'text' },
-              ],
+              columns: (msg.payload as unknown as { columns: unknown[] }).columns,
               recordCount: 1,
               createdAt: '2026-12-27T14:31:00.000Z',
               updatedAt: '2026-12-27T14:31:00.000Z',
-            },
-          });
+            }),
+          );
+        }
+        if (msg.type === 'CHECK_SAVE_DUPLICATES') {
+          return Promise.resolve(buildMockNoMatchCheck(msg.payload as never));
         }
         return Promise.resolve({ ok: false, status: 'error' });
       },
@@ -2033,11 +2322,15 @@ describe('Quick Capture side panel UI', () => {
     });
     expect(getButton('Save structured record').disabled).toBe(true);
 
-    // Check partial confirmation -> save enabled.
+    // Check partial confirmation + duplicate review -> save enabled.
     const partialBox = Array.from(container.querySelectorAll('input[type="checkbox"]'))[0] as HTMLInputElement;
     act(() => {
       partialBox.click();
     });
+    await act(async () => {
+      getButton('Check duplicates').click();
+    });
+    await flushPromises();
     expect(getButton('Save structured record').disabled).toBe(false);
 
     // First rename a field -> fieldsChanged blocks save!
@@ -2123,6 +2416,10 @@ describe('Quick Capture side panel UI', () => {
     act(() => {
       staleBoxes[staleBoxes.length - 1]!.click();
     });
+    await act(async () => {
+      getButton('Check duplicates').click();
+    });
+    await flushPromises();
     expect(getButton('Save structured record').disabled).toBe(false);
 
     await act(async () => {
@@ -2137,7 +2434,7 @@ describe('Quick Capture side panel UI', () => {
     await flushPromises();
     expect(savedOps).toHaveLength(2);
     expect(savedOps[0]).toBe(savedOps[1]);
-    expect(container.textContent).toContain('Saved to "Products" (1 record).');
+    expect(container.textContent).toContain('Saved to "Products" (1 total records).');
   });
 
   it('suggests matching templates without auto-extraction, preserves manual draft, and locks snapshot provenance', async () => {
@@ -2214,12 +2511,8 @@ describe('Quick Capture side panel UI', () => {
         }
         if (msg.type === 'SAVE_FIELDS_RECORD') {
           captured.payload = msg.payload ?? null;
-          return Promise.resolve({
-            ok: true,
-            status: 'saved',
-            operationId: msg.payload!.operationId,
-            alreadySaved: false,
-            dataset: {
+          return Promise.resolve(
+            buildMockSavedSingle('fields', msg.payload!, {
               id: 'ds_tpl_saved',
               schemaVersion: 2,
               name: 'Saved',
@@ -2229,8 +2522,11 @@ describe('Quick Capture side panel UI', () => {
               recordCount: 1,
               createdAt: '2026-12-27T15:01:00.000Z',
               updatedAt: '2026-12-27T15:01:00.000Z',
-            },
-          });
+            }),
+          );
+        }
+        if (msg.type === 'CHECK_SAVE_DUPLICATES') {
+          return Promise.resolve(buildMockNoMatchCheck(msg.payload as never));
         }
         return Promise.resolve({ ok: false, status: 'error' });
       },
@@ -2277,6 +2573,10 @@ describe('Quick Capture side panel UI', () => {
       setter?.call(dsInput, 'Saved');
       dsInput.dispatchEvent(new Event('input', { bubbles: true }));
     });
+    await act(async () => {
+      getButton('Check duplicates').click();
+    });
+    await flushPromises();
     await act(async () => {
       getButton('Save structured record').click();
     });
@@ -2518,23 +2818,27 @@ describe('Quick Capture side panel UI', () => {
           if (saveAttempt === 1) {
             return Promise.reject(new Error('response-lost'));
           }
-          return Promise.resolve({
-            ok: true,
-            status: 'saved',
-            operationId: msg.payload!.operationId,
-            alreadySaved: true,
-            dataset: {
-              id: 'ds_retry_ok',
-              schemaVersion: 2,
-              name: 'Retry Set',
-              normalizedKey: 'fields:retry set',
-              kind: 'fields',
-              columns: [{ id: 'fld_stable_1', name: 'Title', extractionType: 'visible-text', dataType: 'text' }],
-              recordCount: 1,
-              createdAt: '2026-12-27T16:41:00.000Z',
-              updatedAt: '2026-12-27T16:41:00.000Z',
-            },
-          });
+          return Promise.resolve(
+            buildMockSavedSingle(
+              'fields',
+              msg.payload! as never,
+              {
+                id: 'ds_retry_ok',
+                schemaVersion: 2,
+                name: 'Retry Set',
+                normalizedKey: 'fields:retry set',
+                kind: 'fields',
+                columns: [{ id: 'fld_stable_1', name: 'Title', extractionType: 'visible-text', dataType: 'text' }],
+                recordCount: 1,
+                createdAt: '2026-12-27T16:41:00.000Z',
+                updatedAt: '2026-12-27T16:41:00.000Z',
+              },
+              true,
+            ),
+          );
+        }
+        if (msg.type === 'CHECK_SAVE_DUPLICATES') {
+          return Promise.resolve(buildMockNoMatchCheck(msg.payload as never));
         }
         return Promise.resolve({ ok: false, status: 'error' });
       },
@@ -2736,6 +3040,10 @@ describe('Quick Capture side panel UI', () => {
       setter?.call(dsInput, 'Retry Set');
       dsInput.dispatchEvent(new Event('input', { bubbles: true }));
     });
+    await act(async () => {
+      getButton('Check duplicates').click();
+    });
+    await flushPromises();
     await act(async () => {
       getButton('Save structured record').click();
     });
@@ -4090,47 +4398,18 @@ describe('Quick Capture side panel UI', () => {
           if (existingIdx === -1) savedDatasets.push(dsObj);
           const runId = `run_${saveAttempt}`;
           const hash = `hash_${saveAttempt}`;
-          return Promise.resolve({
-            ok: true,
-            status: 'saved',
-            operationId: msg.payload.operationId,
-            alreadySaved: false,
-            savedCount: msg.payload.rows.length,
-            skippedCount: msg.payload.skippedCount,
-            dataset: dsObj,
-            run: {
-              id: runId,
-              schemaVersion: 1,
-              recordKind: 'list',
-              datasetId: dsId,
-              operationId: msg.payload.operationId,
-              payloadHash: hash,
-              mode: 'list',
-              status: 'completed',
-              recordCount: msg.payload.rows.length,
-              createdAt: '2026-12-28T16:00:00.000Z',
-            },
-            records: msg.payload.rows.map((row, idx) => ({
-              id: `rec_${saveAttempt}_${idx}`,
-              schemaVersion: 1,
-              recordKind: 'list',
-              datasetId: dsId,
+          return Promise.resolve(
+            buildMockSavedList(
+              { ...msg.payload, confirmedCount: msg.payload.rows.length + msg.payload.skippedCount },
+              dsObj,
               runId,
-              operationId: `lrow:${msg.payload!.operationId}:${row.rowIndex}`,
-              batchOperationId: msg.payload!.operationId,
-              rowIndex: row.rowIndex,
-              payloadHash: hash,
-              mode: 'list',
-              title: 'Jobs',
-              values: row.values,
-              warnings: row.warnings,
-              provenance: {
-                sanitizedUrl: 'https://example.com/jobs',
-                capturedAt: '2026-12-28T16:00:00.000Z',
-                savedAt: '2026-12-28T16:00:00.000Z',
-              },
-            })),
-          });
+              hash,
+              false,
+            ),
+          );
+        }
+        if (msg.type === 'CHECK_SAVE_DUPLICATES') {
+          return Promise.resolve(buildMockNoMatchCheck(msg.payload as never));
         }
         return Promise.resolve({ ok: false, status: 'error' });
       },
@@ -4240,7 +4519,9 @@ describe('Quick Capture side panel UI', () => {
     // Cross-kind Text dataset must NOT appear in List save target dropdown.
     expect(container.textContent).not.toContain('Wrong Text DS');
     // Saveable = 2 (row 0 ok + row 2 invalid-number with $99), skipped = 1 (row 1 removed).
-    expect(container.textContent).toContain('Will save 2 rows · Skip 1 rows (out of 3 confirmed)');
+    expect(container.textContent).toContain(
+      'Submitted rows: 2 · Empty/unavailable skipped: 1 (of 3 confirmed).',
+    );
 
     // Enter new dataset name and confirm partial batch.
     const targetInput = Array.from(container.querySelectorAll('input[type="text"]')).pop() as HTMLInputElement;
@@ -4256,6 +4537,10 @@ describe('Quick Capture side panel UI', () => {
     act(() => {
       partialCb.click();
     });
+    await act(async () => {
+      getButton('Check duplicates').click();
+    });
+    await flushPromises();
     expect(getButton('Save list batch (2)').disabled).toBe(false);
 
     // First save fails ambiguously -> pendingSave MUST remain and preserve original rowIndex [0, 2].
@@ -4297,7 +4582,7 @@ describe('Quick Capture side panel UI', () => {
     await flushPromises();
     expect(savePayloads.length).toBe(3);
     expect(savePayloads[2]!.operationId).toBe(savePayloads[0]!.operationId);
-    expect(container.textContent).toContain('Saved 2 rows to "My Jobs".');
+    expect(container.textContent).toContain('Saved to "My Jobs" (2 total records).');
     const savedBtn = getButton('Saved');
     expect(savedBtn.disabled).toBe(true);
     // Attempting to click Saved sends zero additional SAVE_LIST_BATCH requests.
@@ -4614,48 +4899,12 @@ describe('Quick Capture side panel UI', () => {
             createdAt: '2026-12-28T17:11:00.000Z',
             updatedAt: '2026-12-28T17:11:00.000Z',
           };
-          const run = {
-            id: 'run_fresh_list',
-            schemaVersion: 2,
-            operationId: msg.payload.operationId,
-            datasetId: ds.id,
-            mode: 'list',
-            payloadHash: '0'.repeat(64),
-            recordCount: 1,
-            createdAt: '2026-12-28T17:11:00.000Z',
-            template: msg.payload.template,
-          };
-          const rec = {
-            id: 'rec_fresh_1',
-            schemaVersion: 1,
-            recordKind: 'list',
-            datasetId: ds.id,
-            runId: run.id,
-            batchOperationId: msg.payload.operationId,
-            operationId: `lrow:${msg.payload.operationId}:0`,
-            payloadHash: '0'.repeat(64),
-            rowIndex: 0,
-            title: 'Jobs Page',
-            values: msg.payload.rows![0]!.values,
-            warnings: [],
-            provenance: {
-              sanitizedUrl: 'https://example.com/jobs/list',
-              capturedAt: '2026-12-28T17:10:00.000Z',
-              savedAt: '2026-12-28T17:11:00.000Z',
-            },
-            template: msg.payload.template,
-          };
-          return Promise.resolve({
-            ok: true,
-            status: 'saved',
-            operationId: msg.payload.operationId,
-            alreadySaved: false,
-            dataset: ds,
-            run,
-            records: [rec],
-            savedCount: 1,
-            skippedCount: 0,
-          });
+          return Promise.resolve(
+            buildMockSavedList(msg.payload as never, ds, 'run_fresh_list', '0'.repeat(64), false),
+          );
+        }
+        if (msg.type === 'CHECK_SAVE_DUPLICATES') {
+          return Promise.resolve(buildMockNoMatchCheck(msg.payload as never));
         }
         return Promise.resolve({ ok: false, status: 'error' });
       },
@@ -4699,6 +4948,10 @@ describe('Quick Capture side panel UI', () => {
       nameInput.dispatchEvent(new Event('input', { bubbles: true }));
       nameInput.dispatchEvent(new Event('change', { bubbles: true }));
     });
+    await act(async () => {
+      getButton('Check duplicates').click();
+    });
+    await flushPromises();
     await act(async () => {
       getButton('Save list batch (1)').click();
     });

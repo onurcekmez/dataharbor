@@ -2,13 +2,14 @@ import Dexie, { type EntityTable } from 'dexie';
 import {
   STORAGE_SCHEMA_VERSION,
   type Dataset,
+  type OperationReceipt,
   type Run,
   type StoredRecord,
 } from '../core/contracts/storage';
 import type { Template } from '../core/contracts/templates';
 
 /** IndexedDB migration version — kept separate from persisted entity and export schema versions. */
-export const DB_SCHEMA_VERSION = 3;
+export const DB_SCHEMA_VERSION = 4;
 export const DEFAULT_DB_NAME = 'dataharbor';
 
 export class DataHarborDB extends Dexie {
@@ -16,6 +17,7 @@ export class DataHarborDB extends Dexie {
   runs!: EntityTable<Run, 'id'>;
   records!: EntityTable<StoredRecord, 'id'>;
   templates!: EntityTable<Template, 'id'>;
+  operationReceipts!: EntityTable<OperationReceipt, 'operationId'>;
 
   constructor(name = DEFAULT_DB_NAME) {
     super(name);
@@ -62,11 +64,23 @@ export class DataHarborDB extends Dexie {
       });
 
     // v3 adds the `templates` store without rewriting existing datasets, runs, or records.
-    this.version(DB_SCHEMA_VERSION).stores({
+    this.version(3).stores({
       datasets: 'id, &normalizedKey, name, updatedAt',
       runs: 'id, datasetId, &operationId, createdAt',
       records: 'id, datasetId, runId, &operationId, [datasetId+savedAt]',
       templates: 'id, &normalizedKey, siteRule.origin, name, updatedAt',
+    });
+
+    // v4 adds the sparse `[datasetId+dedupeKey]` index on `records` and the immutable
+    // `operationReceipts` store without rewriting any historical v1/v2/v3 rows.
+    // Records without `dedupeKey` are omitted from the sparse index and remain matched
+    // via synchronous canonical raw-key checks inside repository transactions.
+    this.version(DB_SCHEMA_VERSION).stores({
+      datasets: 'id, &normalizedKey, name, updatedAt',
+      runs: 'id, datasetId, &operationId, createdAt',
+      records: 'id, datasetId, runId, &operationId, [datasetId+savedAt], [datasetId+dedupeKey]',
+      templates: 'id, &normalizedKey, siteRule.origin, name, updatedAt',
+      operationReceipts: 'operationId, datasetId, createdAt',
     });
   }
 }

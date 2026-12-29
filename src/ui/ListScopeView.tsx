@@ -25,6 +25,12 @@ import {
   type SaveListBatchInput,
   type SaveListBatchRowInput,
 } from '../core/contracts/storage';
+import type { DedupeAmbiguousAction, DedupePolicy } from '../core/contracts/dedupe';
+import {
+  DedupeReviewPanel,
+  isDedupeReviewReadyToSave,
+  type DedupeReviewState,
+} from './DedupeReviewPanel';
 import {
   MAX_PATH_PREFIX_CHARS,
   MAX_TEMPLATE_NAME_CHARS,
@@ -214,6 +220,13 @@ interface ListScopeViewProps {
   onChangeListTplPathPrefix: (prefix: string) => void;
   onToggleListTplScopeConfirm: (checked: boolean) => void;
   onSaveListTemplate: () => void;
+  listDedupeReview: DedupeReviewState;
+  listDedupeSnapshotKey: string | null;
+  listDedupeKeyFieldIds: string[];
+  onChangeListDedupeKeyFieldIds: (ids: string[]) => void;
+  onCheckListDuplicates: () => void;
+  onSelectListDedupePolicy: (policy: DedupePolicy) => void;
+  onSelectListAmbiguousAction: (action: DedupeAmbiguousAction) => void;
 }
 
 function getListFieldNameIssue(
@@ -283,6 +296,13 @@ export function ListScopeView({
   onChangeListTplPathPrefix,
   onToggleListTplScopeConfirm,
   onSaveListTemplate,
+  listDedupeReview,
+  listDedupeSnapshotKey,
+  listDedupeKeyFieldIds,
+  onChangeListDedupeKeyFieldIds,
+  onCheckListDuplicates,
+  onSelectListDedupePolicy,
+  onSelectListAmbiguousAction,
 }: ListScopeViewProps) {
   const { t } = useTranslation();
 
@@ -304,6 +324,24 @@ export function ListScopeView({
       selectedListTarget !== NEW_LIST_DATASET_VALUE &&
       rowPreviewState.savedDatasetIds.includes(selectedListTarget),
   );
+  const canCheckListDuplicates =
+    Boolean(rowPreviewState) &&
+    Boolean(batchSummary) &&
+    !savingList &&
+    !hasPendingSave &&
+    !extractingRows &&
+    !rowPreviewState!.fieldsChanged &&
+    listTemplateOutdatedReason === null &&
+    batchSummary!.saveableRows.length > 0 &&
+    (selectedListTarget === NEW_LIST_DATASET_VALUE
+      ? newListDatasetName.trim().length > 0 &&
+        newListDatasetName.trim().length <= MAX_DATASET_NAME_CHARS
+      : Boolean(selectedExistingDataset) && targetSchemaCompatible) &&
+    !isAlreadySaved;
+  const listDedupeReady = isDedupeReviewReadyToSave(
+    listDedupeReview,
+    listDedupeSnapshotKey,
+  );
   const canSaveBatch =
     Boolean(rowPreviewState) &&
     Boolean(batchSummary) &&
@@ -313,6 +351,7 @@ export function ListScopeView({
         !rowPreviewState!.fieldsChanged &&
         listTemplateOutdatedReason === null &&
         batchSummary!.saveableRows.length > 0 &&
+        listDedupeReady &&
         (!batchSummary!.isPartial || rowPreviewState!.partialConfirmed) &&
         (!rowPreviewState!.pageChanged || rowPreviewState!.staleConfirmed) &&
         (selectedListTarget === NEW_LIST_DATASET_VALUE
@@ -1354,6 +1393,28 @@ export function ListScopeView({
               </span>
             </label>
           )}
+
+          {!hasPendingSave &&
+            !rowPreviewState.fieldsChanged &&
+            listTemplateOutdatedReason === null &&
+            batchSummary.saveableRows.length > 0 &&
+            targetSchemaCompatible && (
+              <DedupeReviewPanel
+                mode="list"
+                listColumns={rowPreviewState.columns}
+                existingListDedupeConfig={selectedExistingDataset?.dedupeConfig}
+                selectedKeyFieldIds={listDedupeKeyFieldIds}
+                onChangeKeyFieldIds={onChangeListDedupeKeyFieldIds}
+                reviewState={listDedupeReview}
+                currentSnapshotKey={listDedupeSnapshotKey}
+                onCheckDuplicates={onCheckListDuplicates}
+                onSelectPolicy={onSelectListDedupePolicy}
+                onSelectAmbiguousAction={onSelectListAmbiguousAction}
+                disabled={saveLocked}
+                canCheck={canCheckListDuplicates}
+                hasPendingSave={hasPendingSave}
+              />
+            )}
 
           <div className="dh-actions">
             <button
