@@ -3,14 +3,25 @@ import { MAX_FIELDS, MAX_FIELD_NAME_CHARS } from '../core/contracts/fields';
 import {
   MAX_PATH_PREFIX_CHARS,
   MAX_TEMPLATE_NAME_CHARS,
+  hasListTemplateColumnsChanged,
+  hasListTemplateContentChanged,
   hasTemplateContentChanged,
   matchesSiteRule,
   normalizePathPrefix,
   normalizeTemplateFieldName,
   normalizeTemplateName,
+  type ListContainerRule,
+  type ListTemplateFieldDefinition,
   type Template,
   type TemplateFieldDefinition,
 } from '../core/contracts/templates';
+import {
+  SELF_RELATIVE_SELECTOR,
+  isSafeRelativeSelector,
+  selectorRequiresStructuralGuard,
+} from '../core/extraction/listExtraction';
+import type { ListFieldValidationItem, ListScopeSnapshot } from '../core/contracts/list';
+import type { PageContextToken } from '../core/contracts/messages';
 import { isValidPersistedSelector } from '../core/extraction/selectorEngine';
 import type { FieldDataType, FieldExtractionType, NumberLocale } from '../core/extraction/fieldExtraction';
 
@@ -25,6 +36,30 @@ export interface TemplateEditDraft {
   confirmDiscard: boolean;
 }
 
+export interface ListTemplateRepairScope {
+  snapshot: ListScopeSnapshot;
+  sourceContext: PageContextToken;
+  isStale: boolean;
+  isConfirmed: boolean;
+  partialScopeConfirmed: boolean;
+  staleCandidateIds: string[];
+}
+
+export interface ListTemplateEditDraft {
+  templateId: string;
+  expectedRevision: number;
+  origin: string;
+  name: string;
+  pathPrefix: string;
+  listContainer: ListContainerRule;
+  fields: ListTemplateFieldDefinition[];
+  pathScopeConfirmed: boolean;
+  confirmDiscard: boolean;
+  containerRepaired: boolean;
+  fieldValidations: Record<string, ListFieldValidationItem>;
+  validationsOutdated: boolean;
+}
+
 export interface TemplatesViewProps {
   templates: Template[];
   loading: boolean;
@@ -33,6 +68,12 @@ export interface TemplatesViewProps {
   currentPageUrl: string | null;
   canInteract: boolean;
   editingDraft: TemplateEditDraft | null;
+  editingListDraft: ListTemplateEditDraft | null;
+  listRepairScope: ListTemplateRepairScope | null;
+  listRepairBusy: boolean;
+  listRepairPickingContainer: boolean;
+  listRepairPickingFieldId: string | null;
+  listRepairClearFailed: boolean;
   repairingFieldId: string | null;
   deletingTemplateId: string | null;
   feedback: { kind: 'success' | 'error'; message: string; showRefresh?: boolean } | null;
@@ -59,11 +100,21 @@ export interface TemplatesViewProps {
   onRequestCancelEdit: () => void;
   onConfirmDiscardEdit: () => void;
   onKeepEditing: () => void;
+  onStartRepairListContainer: () => void;
+  onCancelRepairListContainer: () => void;
+  onDetectCurrentListContainer: () => void;
+  onStepListRepairScope: (direction: 'up' | 'down') => void;
+  onToggleListRepairPartialConfirm: (checked: boolean) => void;
+  onConfirmListRepairContainer: () => void;
+  onClearListRepairScope: () => void;
+  onVerifyListDraftFields: () => void;
+  onStartRepairListField: (fieldId: string) => void;
+  onCancelRepairListField: () => void;
 }
 
 function getDraftFieldNameIssue(
-  fields: TemplateFieldDefinition[],
-  field: TemplateFieldDefinition,
+  fields: ReadonlyArray<{ id: string; name: string }>,
+  field: { id: string; name: string },
 ): 'empty' | 'duplicate' | null {
   const norm = normalizeTemplateFieldName(field.name);
   if (!norm) {
@@ -90,6 +141,12 @@ export function TemplatesView({
   currentPageUrl,
   canInteract,
   editingDraft,
+  editingListDraft,
+  listRepairScope,
+  listRepairBusy,
+  listRepairPickingContainer,
+  listRepairPickingFieldId,
+  listRepairClearFailed,
   repairingFieldId,
   deletingTemplateId,
   feedback,
@@ -113,8 +170,698 @@ export function TemplatesView({
   onRequestCancelEdit,
   onConfirmDiscardEdit,
   onKeepEditing,
+  onStartRepairListContainer,
+  onCancelRepairListContainer,
+  onDetectCurrentListContainer,
+  onStepListRepairScope,
+  onToggleListRepairPartialConfirm,
+  onConfirmListRepairContainer,
+  onClearListRepairScope,
+  onVerifyListDraftFields,
+  onStartRepairListField,
+  onCancelRepairListField,
 }: TemplatesViewProps) {
   const { t } = useTranslation();
+
+  if (editingListDraft) {
+    const found = templates.find((tpl) => tpl.id === editingListDraft.templateId);
+    const original = found && found.mode === 'list' ? found : null;
+    const prefixCheck = normalizePathPrefix(editingListDraft.pathPrefix || undefined);
+    const nextSiteRule = {
+      origin: editingListDraft.origin,
+      ...(prefixCheck.ok && prefixCheck.value ? { pathPrefix: prefixCheck.value } : {}),
+    };
+    const pathChanged =
+      original !== null &&
+      prefixCheck.ok &&
+      (original.siteRule.pathPrefix ?? '') !== (prefixCheck.value ?? '');
+    const columnsChanged =
+      original !== null &&
+      hasListTemplateColumnsChanged(original.fields, editingListDraft.fields);
+    const isDirty =
+      original === null ||
+      !prefixCheck.ok ||
+      hasListTemplateContentChanged(original, {
+        name: normalizeTemplateName(editingListDraft.name),
+        siteRule: nextSiteRule,
+        listContainer: editingListDraft.listContainer,
+        fields: editingListDraft.fields,
+      });
+
+    const isPickingAny = listRepairPickingContainer || listRepairPickingFieldId !== null;
+    const anyBusy = busy || listRepairBusy;
+    const compatiblePage =
+      canInteract &&
+      prefixCheck.ok &&
+      Boolean(currentPageUrl) &&
+      matchesSiteRule(nextSiteRule, currentPageUrl);
+    const repairScopeReady = Boolean(
+      listRepairScope && listRepairScope.isConfirmed && !listRepairScope.isStale,
+    );
+    const repairSnap = listRepairScope?.snapshot ?? null;
+    const canConfirmContainer = Boolean(
+      compatiblePage &&
+        listRepairScope &&
+        !listRepairScope.isConfirmed &&
+        !listRepairScope.isStale &&
+        repairSnap &&
+        repairSnap.includedCount > 0 &&
+        listRepairScope.staleCandidateIds.length === 0 &&
+        (!repairSnap.truncated || listRepairScope.partialScopeConfirmed) &&
+        !anyBusy &&
+        !isPickingAny,
+    );
+    const hasNameIssues = editingListDraft.fields.some(
+      (field) => getDraftFieldNameIssue(editingListDraft.fields, field) !== null,
+    );
+    const hasInvalidSelectors = editingListDraft.fields.some((field) => {
+      if (!field.selector.trim() || !isSafeRelativeSelector(field.selector)) {
+        return true;
+      }
+      if (
+        selectorRequiresStructuralGuard(field.selector, field.strategy) &&
+        field.positionalChecks.length === 0
+      ) {
+        return true;
+      }
+      return false;
+    });
+    const allFieldsSampleValid =
+      editingListDraft.fields.length > 0 &&
+      editingListDraft.fields.every(
+        (field) => editingListDraft.fieldValidations[field.id]?.status === 'ok',
+      );
+    const hasFailingValidatedField = editingListDraft.fields.some((field) => {
+      const v = editingListDraft.fieldValidations[field.id];
+      return v !== undefined && v.status !== 'ok';
+    });
+    const blockedByContainerRepair =
+      editingListDraft.containerRepaired &&
+      (!repairScopeReady || editingListDraft.validationsOutdated || !allFieldsSampleValid);
+    const canSave =
+      !anyBusy &&
+      !saveLocked &&
+      !isPickingAny &&
+      isDirty &&
+      prefixCheck.ok &&
+      normalizeTemplateName(editingListDraft.name).length >= 1 &&
+      editingListDraft.fields.length >= 1 &&
+      !hasNameIssues &&
+      !hasInvalidSelectors &&
+      !hasFailingValidatedField &&
+      !blockedByContainerRepair &&
+      (!pathChanged || editingListDraft.pathScopeConfirmed);
+
+    const validationLabel = (item: ListFieldValidationItem): { text: string; tone: 'ready' | 'warning' | 'error' } => {
+      if (item.status === 'ok') {
+        return { text: t('listTemplates.fieldValidOnSample'), tone: 'ready' };
+      }
+      if (item.status === 'missing') {
+        return { text: t('listTemplates.fieldMissingOnSample'), tone: 'error' };
+      }
+      if (item.status === 'ambiguous') {
+        return {
+          text: t('listTemplates.fieldAmbiguousOnSample', { count: item.matchCount }),
+          tone: 'error',
+        };
+      }
+      if (item.status === 'positional-mismatch') {
+        return { text: t('listTemplates.fieldPositionalMismatch'), tone: 'error' };
+      }
+      if (item.status === 'excluded-target') {
+        return { text: t('listTemplates.fieldExcludedOnSample'), tone: 'error' };
+      }
+      return { text: t('listTemplates.fieldInvalidOnSample'), tone: 'error' };
+    };
+
+    return (
+      <section className="dh-card" aria-labelledby="dh-list-template-edit-heading">
+        <div className="dh-card-header">
+          <div className="dh-badge-group">
+            <h2 id="dh-list-template-edit-heading" className="dh-card-title">
+              {t('listTemplates.editHeading')}
+            </h2>
+            <span className="dh-status dh-status-ready">{t('datasets.kindList')}</span>
+            <span className="dh-status dh-status-neutral">
+              {t('templates.revisionLabel', { rev: editingListDraft.expectedRevision })}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="dh-btn dh-btn-small"
+            disabled={anyBusy || isPickingAny}
+            onClick={onRequestCancelEdit}
+          >
+            {t('templates.saveCancelButton')}
+          </button>
+        </div>
+
+        {editingListDraft.confirmDiscard && (
+          <div className="dh-alert dh-alert-warning" role="alert">
+            <p className="dh-text-muted">{t('templates.unsavedWarning')}</p>
+            <div className="dh-actions">
+              <button
+                type="button"
+                className="dh-btn dh-btn-small"
+                onClick={onConfirmDiscardEdit}
+              >
+                {t('templates.discardButton')}
+              </button>
+              <button
+                type="button"
+                className="dh-btn dh-btn-primary dh-btn-small"
+                onClick={onKeepEditing}
+              >
+                {t('templates.keepEditingButton')}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {listRepairClearFailed && (
+          <div className="dh-alert dh-alert-error" role="alert">
+            <p className="dh-text-muted">{t('listTemplates.repairClearFailed')}</p>
+            <div className="dh-actions">
+              <button
+                type="button"
+                className="dh-btn dh-btn-small"
+                disabled={anyBusy}
+                onClick={onClearListRepairScope}
+              >
+                {t('listTemplates.clearRepairScopeButton')}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {feedback && (
+          <p
+            className={`dh-alert ${feedback.kind === 'error' ? 'dh-alert-error' : 'dh-alert-success'}`}
+            role={feedback.kind === 'error' ? 'alert' : 'status'}
+          >
+            {feedback.message}
+          </p>
+        )}
+        {feedback?.showRefresh && (
+          <div className="dh-actions">
+            <button type="button" className="dh-btn dh-btn-small" onClick={onRefresh}>
+              {t('datasets.refresh')}
+            </button>
+          </div>
+        )}
+
+        <label className="dh-field">
+          <span>{t('templates.nameLabel')}</span>
+          <input
+            type="text"
+            className="dh-input"
+            maxLength={MAX_TEMPLATE_NAME_CHARS}
+            value={editingListDraft.name}
+            disabled={anyBusy || isPickingAny}
+            onChange={(event) => onUpdateDraftName(event.target.value)}
+          />
+        </label>
+
+        <dl className="dh-meta">
+          <dt>{t('templates.originLabel')}</dt>
+          <dd>{editingListDraft.origin}</dd>
+        </dl>
+
+        <label className="dh-field">
+          <span>{t('templates.pathPrefixLabel')}</span>
+          <input
+            type="text"
+            className="dh-input"
+            maxLength={MAX_PATH_PREFIX_CHARS}
+            placeholder={t('templates.pathPrefixPlaceholder')}
+            value={editingListDraft.pathPrefix}
+            disabled={anyBusy || isPickingAny}
+            onChange={(event) => onUpdateDraftPathPrefix(event.target.value)}
+          />
+        </label>
+        <p className="dh-text-muted">{t('templates.pathPrefixHint')}</p>
+
+        {!prefixCheck.ok && (
+          <p className="dh-alert dh-alert-error" role="alert">
+            {t('templates.errorInvalidScope')}
+          </p>
+        )}
+
+        {pathChanged && (
+          <label className="dh-checkbox-row">
+            <input
+              type="checkbox"
+              checked={editingListDraft.pathScopeConfirmed}
+              disabled={anyBusy || isPickingAny}
+              onChange={(event) => onTogglePathScopeConfirm(event.target.checked)}
+            />
+            <span>
+              {t('templates.scopeConfirm', {
+                scope: `${nextSiteRule.origin}${nextSiteRule.pathPrefix ?? ''}`,
+              })}
+            </span>
+          </label>
+        )}
+
+        <div className="dh-field-card">
+          <div className="dh-card-header">
+            <strong className="dh-list-item-title">{t('listTemplates.containerLabel')}</strong>
+            {editingListDraft.containerRepaired && (
+              <span className="dh-status dh-status-warning">
+                {t('listTemplates.containerRepairedBadge')}
+              </span>
+            )}
+          </div>
+          <dl className="dh-meta">
+            <dt>{t('fields.selectorLabel')}</dt>
+            <dd className="dh-code-block">{editingListDraft.listContainer.selector}</dd>
+            <dt>{t('list.itemTagLabel')}</dt>
+            <dd className="dh-meta-plain">&lt;{editingListDraft.listContainer.itemTag}&gt;</dd>
+          </dl>
+          {editingListDraft.listContainer.warnings.includes('fragile-selector') && (
+            <span className="dh-status dh-status-warning">{t('fields.fragileBadge')}</span>
+          )}
+
+          {!compatiblePage && (
+            <p className="dh-text-muted">{t('templates.repairNeedsCompatiblePage')}</p>
+          )}
+
+          <div className="dh-actions">
+            {listRepairPickingContainer ? (
+              <button
+                type="button"
+                className="dh-btn dh-btn-small"
+                disabled={anyBusy}
+                onClick={onCancelRepairListContainer}
+              >
+                {t('fields.cancelButton')}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="dh-btn dh-btn-small"
+                  disabled={!compatiblePage || anyBusy || isPickingAny || saveLocked}
+                  onClick={onStartRepairListContainer}
+                >
+                  {t('listTemplates.repairContainerButton')}
+                </button>
+                <button
+                  type="button"
+                  className="dh-btn dh-btn-small"
+                  disabled={!compatiblePage || anyBusy || isPickingAny || saveLocked}
+                  onClick={onDetectCurrentListContainer}
+                >
+                  {t('listTemplates.detectCurrentContainerButton')}
+                </button>
+              </>
+            )}
+            {listRepairScope && (
+              <button
+                type="button"
+                className="dh-btn dh-btn-small"
+                disabled={anyBusy || isPickingAny}
+                onClick={onClearListRepairScope}
+              >
+                {t('listTemplates.clearRepairScopeButton')}
+              </button>
+            )}
+          </div>
+
+          {listRepairPickingContainer && (
+            <p className="dh-alert dh-alert-warning" role="status">
+              {t('listTemplates.repairPickContainerHint')}
+            </p>
+          )}
+
+          {listRepairScope?.isStale && (
+            <p className="dh-alert dh-alert-warning" role="alert">
+              {t('listTemplates.repairScopeStaleWarning')}
+            </p>
+          )}
+
+          {listRepairScope && repairSnap && !listRepairScope.isConfirmed && !listRepairScope.isStale && (
+            <>
+              <div className="dh-list-counts" role="status">
+                <div className="dh-list-count-item">
+                  <span className="dh-list-count-value">
+                    {repairSnap.truncated ? `${repairSnap.candidateCount}+` : repairSnap.candidateCount}
+                  </span>
+                  <span className="dh-list-count-label">{t('list.candidateCountLabel')}</span>
+                </div>
+                <div className="dh-list-count-item">
+                  <span className="dh-list-count-value">{repairSnap.includedCount}</span>
+                  <span className="dh-list-count-label">{t('list.includedCountLabel')}</span>
+                </div>
+                <div className="dh-list-count-item">
+                  <span className="dh-list-count-value">{repairSnap.ambiguousCount}</span>
+                  <span className="dh-list-count-label">{t('list.ambiguousCountLabel')}</span>
+                </div>
+              </div>
+              {repairSnap.truncated && (
+                <>
+                  <p className="dh-alert dh-alert-warning" role="alert">
+                    {repairSnap.scanLimitReason === 'siblings'
+                      ? t('list.limitSiblingsWarning', {
+                          maxSiblings: repairSnap.maxSiblingsScanned,
+                          count: repairSnap.candidateCount,
+                        })
+                      : t('list.limitCandidatesWarning', {
+                          maxCandidates: repairSnap.maxCandidates,
+                        })}
+                  </p>
+                  <label className="dh-checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={listRepairScope.partialScopeConfirmed}
+                      disabled={anyBusy}
+                      onChange={(event) => onToggleListRepairPartialConfirm(event.target.checked)}
+                    />
+                    <span>{t('list.partialScopeConfirm')}</span>
+                  </label>
+                </>
+              )}
+              <div className="dh-actions">
+                <button
+                  type="button"
+                  className="dh-btn dh-btn-small"
+                  disabled={!compatiblePage || anyBusy || !repairSnap.canStepUp}
+                  onClick={() => onStepListRepairScope('up')}
+                >
+                  {t('list.stepUpButton')}
+                </button>
+                <button
+                  type="button"
+                  className="dh-btn dh-btn-small"
+                  disabled={!compatiblePage || anyBusy || !repairSnap.canStepDown}
+                  onClick={() => onStepListRepairScope('down')}
+                >
+                  {t('list.stepDownButton')}
+                </button>
+                <button
+                  type="button"
+                  className="dh-btn dh-btn-primary dh-btn-small"
+                  disabled={!canConfirmContainer}
+                  onClick={onConfirmListRepairContainer}
+                >
+                  {t('listTemplates.confirmContainerButton', { count: repairSnap.includedCount })}
+                </button>
+              </div>
+            </>
+          )}
+
+          {repairScopeReady && (
+            <div className="dh-alert dh-alert-success" role="status">
+              <p>{t('listTemplates.repairScopeConfirmedHint')}</p>
+              <div className="dh-actions">
+                <button
+                  type="button"
+                  className="dh-btn dh-btn-small"
+                  disabled={anyBusy || isPickingAny || editingListDraft.fields.length === 0}
+                  onClick={onVerifyListDraftFields}
+                >
+                  {t('listTemplates.verifyFieldsButton')}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!repairScopeReady && !listRepairScope && (
+            <p className="dh-text-muted">{t('listTemplates.repairScopeNeedsConfirmHint')}</p>
+          )}
+        </div>
+
+        {columnsChanged && (
+          <p className="dh-alert dh-alert-warning" role="alert">
+            {t('listTemplates.columnsChangedWarning')}
+          </p>
+        )}
+
+        {editingListDraft.containerRepaired && blockedByContainerRepair && (
+          <p className="dh-alert dh-alert-warning" role="alert">
+            {t('listTemplates.containerRepairRequiredHint')}
+          </p>
+        )}
+
+        {listRepairPickingFieldId && (
+          <div className="dh-alert dh-alert-warning dh-picker-active-banner" role="status">
+            <span>
+              {t('listTemplates.repairPickFieldHint', {
+                name:
+                  editingListDraft.fields.find((f) => f.id === listRepairPickingFieldId)?.name ||
+                  t('fields.untitledField'),
+              })}
+            </span>
+            <button
+              type="button"
+              className="dh-btn dh-btn-small"
+              disabled={anyBusy}
+              onClick={onCancelRepairListField}
+            >
+              {t('fields.cancelButton')}
+            </button>
+          </div>
+        )}
+
+        <div className="dh-card-header">
+          <span className="dh-card-title">{t('templates.rulesLabel')}</span>
+          <button
+            type="button"
+            className="dh-btn dh-btn-small"
+            disabled={anyBusy || isPickingAny || editingListDraft.fields.length >= MAX_FIELDS}
+            onClick={onAddDraftField}
+          >
+            {t('fields.addButton')}
+          </button>
+        </div>
+
+        {editingListDraft.fields.length === 0 && (
+          <p className="dh-alert dh-alert-error" role="alert">
+            {t('templates.errorNoFields')}
+          </p>
+        )}
+
+        <ul className="dh-field-list">
+          {editingListDraft.fields.map((field, index) => {
+            const nameIssue = getDraftFieldNameIssue(editingListDraft.fields, field);
+            const selectorMissing = !field.selector.trim();
+            const selectorInvalid =
+              !selectorMissing &&
+              (!isSafeRelativeSelector(field.selector) ||
+                (selectorRequiresStructuralGuard(field.selector, field.strategy) &&
+                  field.positionalChecks.length === 0));
+            const val = editingListDraft.fieldValidations[field.id];
+            const valMeta = val ? validationLabel(val) : null;
+            const isThisPicking = listRepairPickingFieldId === field.id;
+            return (
+              <li key={field.id} className="dh-field-card" data-list-template-field-id={field.id}>
+                <div className="dh-field-card-top">
+                  <label className="dh-field dh-field-name-input">
+                    <span className="dh-sr-only">{t('fields.nameLabel')}</span>
+                    <input
+                      type="text"
+                      className="dh-input"
+                      maxLength={MAX_FIELD_NAME_CHARS}
+                      aria-label={t('fields.nameLabel')}
+                      aria-invalid={nameIssue !== null}
+                      value={field.name}
+                      disabled={anyBusy || isPickingAny}
+                      onChange={(event) => onRenameDraftField(field.id, event.target.value)}
+                    />
+                  </label>
+                  <div className="dh-field-order-controls">
+                    <button
+                      type="button"
+                      className="dh-btn dh-btn-small"
+                      aria-label={t('fields.moveUpAria', { name: field.name || t('fields.untitledField') })}
+                      title={t('fields.moveUp')}
+                      disabled={index === 0 || anyBusy || isPickingAny}
+                      onClick={() => onMoveDraftField(field.id, 'up')}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      className="dh-btn dh-btn-small"
+                      aria-label={t('fields.moveDownAria', { name: field.name || t('fields.untitledField') })}
+                      title={t('fields.moveDown')}
+                      disabled={index === editingListDraft.fields.length - 1 || anyBusy || isPickingAny}
+                      onClick={() => onMoveDraftField(field.id, 'down')}
+                    >
+                      ↓
+                    </button>
+                    <button
+                      type="button"
+                      className="dh-btn dh-btn-small"
+                      aria-label={t('fields.removeAria', { name: field.name || t('fields.untitledField') })}
+                      title={t('fields.removeButton')}
+                      disabled={anyBusy || isPickingAny}
+                      onClick={() => onRemoveDraftField(field.id)}
+                    >
+                      {t('fields.removeButton')}
+                    </button>
+                  </div>
+                </div>
+
+                {nameIssue === 'empty' && (
+                  <p className="dh-field-inline-error" role="alert">
+                    {t('fields.errorEmptyName')}
+                  </p>
+                )}
+                {nameIssue === 'duplicate' && (
+                  <p className="dh-field-inline-error" role="alert">
+                    {t('fields.errorDuplicateName')}
+                  </p>
+                )}
+
+                <div className="dh-field-type-grid">
+                  <label className="dh-field">
+                    <span>{t('fields.extractionTypeLabel')}</span>
+                    <select
+                      className="dh-select"
+                      value={field.extractionType}
+                      disabled={anyBusy || isPickingAny}
+                      onChange={(event) =>
+                        onUpdateDraftFieldType(field.id, {
+                          extractionType: event.target.value as FieldExtractionType,
+                        })
+                      }
+                    >
+                      <option value="visible-text">{t('fields.extVisibleText')}</option>
+                      <option value="link-url">{t('fields.extLinkUrl')}</option>
+                      <option value="image-url">{t('fields.extImageUrl')}</option>
+                    </select>
+                  </label>
+                  <label className="dh-field">
+                    <span>{t('fields.dataTypeLabel')}</span>
+                    <select
+                      className="dh-select"
+                      value={field.dataType}
+                      disabled={anyBusy || isPickingAny}
+                      onChange={(event) =>
+                        onUpdateDraftFieldType(field.id, {
+                          dataType: event.target.value as FieldDataType,
+                        })
+                      }
+                    >
+                      <option value="text">{t('fields.typeText')}</option>
+                      <option value="number">{t('fields.typeNumber')}</option>
+                      <option value="url">{t('fields.typeUrl')}</option>
+                    </select>
+                  </label>
+                </div>
+
+                {field.dataType === 'number' && (
+                  <label className="dh-field">
+                    <span>{t('fields.numberLocaleLabel')}</span>
+                    <select
+                      className="dh-select"
+                      value={field.numberLocale ?? 'en'}
+                      disabled={anyBusy || isPickingAny}
+                      onChange={(event) =>
+                        onUpdateDraftFieldType(field.id, {
+                          numberLocale: event.target.value as NumberLocale,
+                        })
+                      }
+                    >
+                      <option value="en">{t('fields.numberLocaleEn')}</option>
+                      <option value="tr">{t('fields.numberLocaleTr')}</option>
+                    </select>
+                  </label>
+                )}
+
+                <dl className="dh-meta">
+                  <dt>{t('fields.selectorLabel')}</dt>
+                  <dd className="dh-code-block">
+                    {field.selector === SELF_RELATIVE_SELECTOR
+                      ? t('list.selfSelectorLabel')
+                      : field.selector || '—'}
+                  </dd>
+                  {val && val.status === 'ok' && (
+                    <>
+                      <dt>{t('fields.shortPreviewLabel')}</dt>
+                      <dd className="dh-meta-plain">
+                        {field.extractionType === 'link-url'
+                          ? val.linkUrl || '—'
+                          : field.extractionType === 'image-url'
+                            ? val.imageUrl || '—'
+                            : val.textPreview || '—'}
+                      </dd>
+                    </>
+                  )}
+                </dl>
+
+                {selectorMissing && (
+                  <p className="dh-field-inline-error" role="alert">
+                    {t('listTemplates.fieldUnselected')}
+                  </p>
+                )}
+                {selectorInvalid && (
+                  <p className="dh-field-inline-error" role="alert">
+                    {t('listTemplates.fieldInvalidOnSample')}
+                  </p>
+                )}
+                {valMeta && (
+                  <p
+                    className={`dh-alert ${valMeta.tone === 'ready' ? 'dh-alert-success' : 'dh-alert-error'}`}
+                    role={valMeta.tone === 'ready' ? 'status' : 'alert'}
+                  >
+                    {valMeta.text}
+                  </p>
+                )}
+
+                <div className="dh-field-match-row">
+                  {field.strategy === 'self' && (
+                    <span className="dh-status dh-status-neutral">{t('list.selfBadge')}</span>
+                  )}
+                  {field.warnings.includes('fragile-selector') && (
+                    <span className="dh-status dh-status-warning">{t('fields.fragileBadge')}</span>
+                  )}
+                </div>
+
+                <div className="dh-actions">
+                  {isThisPicking ? (
+                    <button
+                      type="button"
+                      className="dh-btn dh-btn-small"
+                      disabled={anyBusy}
+                      onClick={onCancelRepairListField}
+                    >
+                      {t('fields.cancelButton')}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="dh-btn dh-btn-small"
+                      disabled={!repairScopeReady || anyBusy || isPickingAny || saveLocked}
+                      onClick={() => onStartRepairListField(field.id)}
+                    >
+                      {t('templates.repairButton')}
+                    </button>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+
+        {(blockedByContainerRepair || hasFailingValidatedField) && (
+          <p className="dh-text-muted">{t('listTemplates.fieldValidationRequired')}</p>
+        )}
+
+        <div className="dh-actions">
+          <button
+            type="button"
+            className="dh-btn dh-btn-primary"
+            disabled={!canSave}
+            onClick={onSaveDraft}
+          >
+            {busy ? t('templates.saving') : t('templates.saveChangesButton')}
+          </button>
+        </div>
+      </section>
+    );
+  }
 
   if (editingDraft) {
     const found = templates.find((tpl) => tpl.id === editingDraft.templateId);
@@ -542,7 +1289,6 @@ export function TemplatesView({
                     : t('templates.fieldCount', { count: tpl.fields.length })}
                   {tpl.mode === 'list' ? ` · ${tpl.listContainer.selector}` : ''}
                 </span>
-                {tpl.mode === 'fields' && (
                 <div className="dh-actions">
                   <button
                     type="button"
@@ -569,9 +1315,8 @@ export function TemplatesView({
                     {t('templates.deleteButton')}
                   </button>
                 </div>
-                )}
 
-                {tpl.mode === 'fields' && isDeleting && (
+                {isDeleting && (
                   <div className="dh-alert dh-alert-warning" role="alert">
                     <p className="dh-text-muted">{t('templates.deleteConfirmHint')}</p>
                     <div className="dh-actions">

@@ -16,7 +16,9 @@ import { isNodeExcludedInLiveDom } from '../core/extraction/visibility';
 import {
   extractListRows,
   resolveRelativeFieldSelector,
+  revalidateListFieldRules,
   type ListFieldRule,
+  type ListFieldValidationItem,
   type ListRowTarget,
   type ListRowsExtractionResult,
   type ResolveListFieldResult,
@@ -33,6 +35,8 @@ export type ListOverlayCancelReason =
   | 'navigation'
   | 'panel-closed'
   | 'lease-expired';
+
+export type ListScopePurpose = 'manual' | 'template' | 'repair';
 
 export type ListCandidateIssue = 'removed' | 'hidden' | 'moved';
 
@@ -73,6 +77,7 @@ export interface ListScopeSnapshotDTO {
   canStepUp: boolean;
   canStepDown: boolean;
   warnings: string[];
+  purpose?: ListScopePurpose;
   templateId?: string;
   templateRevision?: number;
 }
@@ -124,6 +129,7 @@ export interface ListScopeOverlayController {
     sampleElement: Element,
     token: PageContextToken,
     messages?: ListOverlayMessages,
+    purpose?: 'manual' | 'repair',
   ) => ListScopeActionResult;
   step: (
     direction: 'up' | 'down',
@@ -160,11 +166,20 @@ export interface ListScopeOverlayController {
   ) => ListRowsExtractionResult | { ok: false; status: 'not-confirmed' | 'template-scope-mismatch' | 'stale-context' | 'error'; message: string };
   detectByRule: (
     rule: DurableListContainerRule,
-    templateBinding: { templateId: string; templateRevision: number },
+    templateBinding: { templateId: string; templateRevision: number } | null,
     token: PageContextToken,
     messages?: ListOverlayMessages,
   ) => ListScopeActionResult;
-  buildContainerRule: (expectedScopeSessionId: string) => BuildContainerRuleResult | { ok: false; status: 'not-confirmed' };
+  revalidateFields: (
+    expectedScopeSessionId: string,
+    fields: ListFieldRule[],
+    baseUrl: string,
+  ) =>
+    | { ok: true; status: 'validated'; scopeSessionId: string; results: ListFieldValidationItem[] }
+    | { ok: false; status: 'not-confirmed' | 'repair-scope-mismatch'; message: string };
+  buildContainerRule: (
+    expectedScopeSessionId: string,
+  ) => BuildContainerRuleResult | { ok: false; status: 'not-confirmed' | 'template-scope-mismatch' };
   extractRowsForTemplate: (
     expectedScopeSessionId: string,
     confirmedCandidateIds: string[],
@@ -226,6 +241,7 @@ export function createListScopeOverlayController(
   let isConfirmed = false;
   let confirmedCandidateIds = new Set<string>();
   let scopeTemplateBinding: { templateId: string; templateRevision: number } | null = null;
+  let scopePurpose: ListScopePurpose | null = null;
 
   // Separate WeakRef registry isolated from elementPicker's 32-item Fields registry.
   const trackedCandidates = new Map<string, TrackedCandidate>();
@@ -382,6 +398,7 @@ export function createListScopeOverlayController(
     isConfirmed = false;
     confirmedCandidateIds = new Set<string>();
     scopeTemplateBinding = null;
+    scopePurpose = null;
     activeToken = null;
   };
 
@@ -443,6 +460,7 @@ export function createListScopeOverlayController(
       canStepUp,
       canStepDown: ancestorTrail.length > 0,
       warnings: [...warnings],
+      ...(scopePurpose ? { purpose: scopePurpose } : {}),
       ...(scopeTemplateBinding
         ? {
             templateId: scopeTemplateBinding.templateId,
@@ -655,6 +673,7 @@ export function createListScopeOverlayController(
     token: PageContextToken,
     messages: ListOverlayMessages | undefined,
     preserveTrail: boolean,
+    nextPurpose?: 'manual' | 'repair',
   ): ListScopeActionResult => {
     const detected = detectRepeatedCandidates(sampleElement, document);
     if (!detected || detected.candidates.length === 0) {
@@ -686,6 +705,9 @@ export function createListScopeOverlayController(
     }
 
     const existingTrail = preserveTrail ? ancestorTrail : [];
+    const resolvedPurpose: ListScopePurpose = preserveTrail
+      ? (scopePurpose ?? 'manual')
+      : (nextPurpose ?? 'manual');
     unmountOverlayOnly();
     trackedCandidates.clear();
 
@@ -706,6 +728,7 @@ export function createListScopeOverlayController(
     isConfirmed = false;
     confirmedCandidateIds = new Set<string>();
     scopeTemplateBinding = null;
+    scopePurpose = resolvedPurpose;
 
     for (const [cid, entry] of nextCandidates.entries()) {
       trackedCandidates.set(cid, entry);
@@ -720,14 +743,14 @@ export function createListScopeOverlayController(
   };
 
   return {
-    detect(sampleElement, token, messages) {
+    detect(sampleElement, token, messages, purpose = 'manual') {
       if (!sampleElement.isConnected) {
         return { ok: false, status: 'target-removed', message: 'target-removed' };
       }
       if (isNodeExcludedInLiveDom(sampleElement, document.defaultView)) {
         return { ok: false, status: 'target-hidden', message: 'target-hidden' };
       }
-      return applyDetectionResult(sampleElement, token, messages, false);
+      return applyDetectionResult(sampleElement, token, messages, false, purpose);
     },
     step(direction, expectedScopeSessionId, token, messages) {
       if (!scopeSessionId || scopeSessionId !== expectedScopeSessionId) {
@@ -883,8 +906,8 @@ export function createListScopeOverlayController(
       if (!scopeSessionId || scopeSessionId !== expectedScopeSessionId || !isConfirmed) {
         return { ok: false, status: 'not-confirmed', message: 'scope-not-confirmed' };
       }
-      // Strict trust boundary: manual extraction must never run against a template-detected scope.
-      if (scopeTemplateBinding !== null) {
+      // Strict trust boundary: manual extraction must run strictly on manual scopes.
+      if (scopePurpose !== 'manual' || scopeTemplateBinding !== null) {
         return { ok: false, status: 'template-scope-mismatch', message: 'expected-manual-scope' };
       }
       const seenRequested = new Set<string>();
@@ -973,10 +996,13 @@ export function createListScopeOverlayController(
       sampleCandidateId = nextSampleCandidateId;
       isConfirmed = false;
       confirmedCandidateIds = new Set<string>();
-      scopeTemplateBinding = {
-        templateId: templateBinding.templateId,
-        templateRevision: templateBinding.templateRevision,
-      };
+      scopeTemplateBinding = templateBinding
+        ? {
+            templateId: templateBinding.templateId,
+            templateRevision: templateBinding.templateRevision,
+          }
+        : null;
+      scopePurpose = templateBinding ? 'template' : 'repair';
 
       for (const [cid, entry] of nextCandidates.entries()) {
         trackedCandidates.set(cid, entry);
@@ -989,9 +1015,42 @@ export function createListScopeOverlayController(
         snapshot: buildSnapshot(),
       };
     },
+    revalidateFields(expectedScopeSessionId, fields, baseUrl) {
+      if (!scopeSessionId || scopeSessionId !== expectedScopeSessionId || !isConfirmed) {
+        return { ok: false, status: 'not-confirmed', message: 'scope-not-confirmed' };
+      }
+      // Strict trust boundary: template field revalidation runs strictly on repair scopes.
+      if (scopePurpose !== 'repair') {
+        return { ok: false, status: 'repair-scope-mismatch', message: 'expected-repair-scope' };
+      }
+      const parent = parentRef?.deref() ?? null;
+      const sampleRoot = sampleRef?.deref() ?? null;
+      if (
+        !parent ||
+        !parent.isConnected ||
+        isNodeExcludedInLiveDom(parent, document.defaultView) ||
+        !sampleRoot ||
+        !sampleRoot.isConnected ||
+        sampleRoot.parentElement !== parent ||
+        isNodeExcludedInLiveDom(sampleRoot, document.defaultView) ||
+        !sampleCandidateId ||
+        !confirmedCandidateIds.has(sampleCandidateId)
+      ) {
+        return { ok: false, status: 'not-confirmed', message: 'sample-invalid-or-unconfirmed' };
+      }
+      return {
+        ok: true,
+        status: 'validated',
+        scopeSessionId,
+        results: revalidateListFieldRules(sampleRoot, fields, baseUrl),
+      };
+    },
     buildContainerRule(expectedScopeSessionId) {
       if (!scopeSessionId || scopeSessionId !== expectedScopeSessionId || !isConfirmed) {
         return { ok: false, status: 'not-confirmed' };
+      }
+      if (scopePurpose === 'template') {
+        return { ok: false, status: 'template-scope-mismatch' };
       }
       const parent = parentRef?.deref() ?? null;
       const sample = sampleRef?.deref() ?? null;
@@ -1012,6 +1071,7 @@ export function createListScopeOverlayController(
         return { ok: false, status: 'not-confirmed', message: 'scope-not-confirmed' };
       }
       if (
+        scopePurpose !== 'template' ||
         !scopeTemplateBinding ||
         scopeTemplateBinding.templateId !== templateBinding.templateId ||
         scopeTemplateBinding.templateRevision !== templateBinding.templateRevision

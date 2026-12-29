@@ -530,7 +530,7 @@ export const ListTemplatesResponseSchema = z.object({
 export type ListTemplatesResponse = z.infer<typeof ListTemplatesResponseSchema>;
 
 function validateUniqueTemplateFields(
-  fields: ReadonlyArray<TemplateFieldDefinition>,
+  fields: ReadonlyArray<{ id: string; name: string }>,
   ctx: z.RefinementCtx,
 ): void {
   const seenIds = new Set<string>();
@@ -550,6 +550,31 @@ function validateUniqueTemplateFields(
     seenNames.add(key);
   }
 }
+
+export const UpdateListTemplateInputSchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    expectedRevision: z.number().int().positive(),
+    name: z
+      .string()
+      .transform(normalizeTemplateName)
+      .refine((v) => v.length >= 1 && v.length <= MAX_TEMPLATE_NAME_CHARS, {
+        message: 'invalid-template-name',
+      }),
+    pathPrefix: z.string().max(MAX_PATH_PREFIX_CHARS).optional(),
+    listContainer: ListContainerRuleSchema,
+    fields: z.array(ListTemplateFieldDefinitionSchema).min(1).max(MAX_FIELDS),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    const prefixCheck = normalizePathPrefix(data.pathPrefix);
+    if (!prefixCheck.ok) {
+      ctx.addIssue({ code: 'custom', message: 'invalid-path-prefix', path: ['pathPrefix'] });
+      return;
+    }
+    validateUniqueTemplateFields(data.fields, ctx);
+  });
+export type UpdateListTemplateInput = z.infer<typeof UpdateListTemplateInputSchema>;
 
 export const UpdateTemplateInputSchema = z
   .object({
@@ -656,6 +681,81 @@ export function hasTemplateContentChanged(
       a.dataType !== b.dataType ||
       locA !== locB ||
       a.warnings.join(',') !== b.warnings.join(',')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasListContainerChanged(a: ListContainerRule, b: ListContainerRule): boolean {
+  return JSON.stringify(a) !== JSON.stringify(b);
+}
+
+export function hasListTemplateColumnsChanged(
+  existing: ReadonlyArray<ListTemplateFieldDefinition>,
+  next: ReadonlyArray<ListTemplateFieldDefinition>,
+): boolean {
+  if (existing.length !== next.length) {
+    return true;
+  }
+  for (let i = 0; i < existing.length; i += 1) {
+    const a = existing[i]!;
+    const b = next[i]!;
+    const locA = a.dataType === 'number' ? a.numberLocale ?? 'en' : undefined;
+    const locB = b.dataType === 'number' ? b.numberLocale ?? 'en' : undefined;
+    if (
+      a.id !== b.id ||
+      normalizeTemplateFieldName(a.name) !== normalizeTemplateFieldName(b.name) ||
+      a.extractionType !== b.extractionType ||
+      a.dataType !== b.dataType ||
+      locA !== locB
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasListTemplateContentChanged(
+  existing: ListTemplate,
+  next: {
+    name: string;
+    siteRule: SiteRule;
+    listContainer: ListContainerRule;
+    fields: ListTemplateFieldDefinition[];
+  },
+): boolean {
+  if (existing.name !== next.name) {
+    return true;
+  }
+  if (
+    existing.siteRule.origin !== next.siteRule.origin ||
+    (existing.siteRule.pathPrefix ?? '') !== (next.siteRule.pathPrefix ?? '')
+  ) {
+    return true;
+  }
+  if (hasListContainerChanged(existing.listContainer, next.listContainer)) {
+    return true;
+  }
+  if (existing.fields.length !== next.fields.length) {
+    return true;
+  }
+  for (let i = 0; i < existing.fields.length; i += 1) {
+    const a = existing.fields[i]!;
+    const b = next.fields[i]!;
+    const locA = a.dataType === 'number' ? a.numberLocale ?? 'en' : undefined;
+    const locB = b.dataType === 'number' ? b.numberLocale ?? 'en' : undefined;
+    if (
+      a.id !== b.id ||
+      a.name !== b.name ||
+      a.selector !== b.selector ||
+      a.strategy !== b.strategy ||
+      a.extractionType !== b.extractionType ||
+      a.dataType !== b.dataType ||
+      locA !== locB ||
+      a.warnings.join(',') !== b.warnings.join(',') ||
+      JSON.stringify(a.positionalChecks) !== JSON.stringify(b.positionalChecks)
     ) {
       return true;
     }

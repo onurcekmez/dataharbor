@@ -56,6 +56,7 @@ export const ListScopeSnapshotSchema = z.object({
   canStepUp: z.boolean(),
   canStepDown: z.boolean(),
   warnings: z.array(z.string()).max(20),
+  purpose: z.enum(['manual', 'template', 'repair']).optional(),
   templateId: z.string().min(1).max(128).optional(),
   templateRevision: z.number().int().positive().optional(),
 });
@@ -348,3 +349,43 @@ export function validateListRowsPreviewSnapshot(
 
   return { ok: true };
 }
+
+export const ListFieldValidationStatusSchema = z.enum([
+  'ok',
+  'missing',
+  'ambiguous',
+  'invalid-selector',
+  'positional-mismatch',
+  'excluded-target',
+]);
+export type ListFieldValidationStatus = z.infer<typeof ListFieldValidationStatusSchema>;
+
+export const ListFieldValidationItemSchema = z.object({
+  fieldId: z.string().min(1).max(128),
+  status: ListFieldValidationStatusSchema,
+  matchCount: z.number().int().nonnegative(),
+  textPreview: z.string().max(MAX_LIST_PREVIEW_CHARS + 16),
+  linkUrl: z.string().nullable(),
+  imageUrl: z.string().nullable(),
+  warnings: z.array(z.string()).max(10),
+});
+export type ListFieldValidationItem = z.infer<typeof ListFieldValidationItemSchema>;
+
+export const RevalidateListTemplateFieldsResponseSchema = z.object({
+  ok: z.boolean(),
+  status: z.enum([
+    'validated',
+    'not-confirmed',
+    'repair-scope-mismatch',
+    'stale-context',
+    'permission-denied',
+    'unsupported-page',
+    'error',
+  ]),
+  scopeSessionId: z.string().min(1).max(128).optional(),
+  results: z.array(ListFieldValidationItemSchema).max(MAX_FIELDS).optional(),
+  message: z.string().optional(),
+});
+export type RevalidateListTemplateFieldsResponse = z.infer<
+  typeof RevalidateListTemplateFieldsResponseSchema
+>;

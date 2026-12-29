@@ -18,8 +18,10 @@ import {
 import {
   DeleteTemplateInputSchema,
   DuplicateTemplateInputSchema,
+  ListContainerRuleSchema,
   SaveListTemplateInputSchema,
   SaveTemplateInputSchema,
+  UpdateListTemplateInputSchema,
   UpdateTemplateInputSchema,
 } from './templates';
 import {
@@ -192,6 +194,7 @@ export const DetectListScopeRequestSchema = z.object({
   selectionRefId: z.string().min(1).max(128),
   context: PageContextTokenSchema,
   messages: ListOverlayMessagesSchema.optional(),
+  purpose: z.enum(['manual', 'repair']).optional(),
 });
 
 export const StepListScopeRequestSchema = z.object({
@@ -269,6 +272,25 @@ export const ExtractListWithTemplateRequestSchema = z.object({
   context: PageContextTokenSchema,
 });
 
+export const UpdateListTemplateRequestSchema = z.object({
+  type: z.literal('UPDATE_LIST_TEMPLATE'),
+  payload: UpdateListTemplateInputSchema,
+});
+
+export const DetectListForRepairRequestSchema = z.object({
+  type: z.literal('DETECT_LIST_FOR_REPAIR'),
+  rule: ListContainerRuleSchema,
+  context: PageContextTokenSchema,
+  messages: ListOverlayMessagesSchema.optional(),
+});
+
+export const RevalidateListTemplateFieldsRequestSchema = z.object({
+  type: z.literal('REVALIDATE_LIST_TEMPLATE_FIELDS'),
+  scopeSessionId: z.string().min(1).max(128),
+  fields: z.array(ListFieldRuleRequestSchema).min(1).max(MAX_FIELDS),
+  context: PageContextTokenSchema,
+});
+
 export const ExtractListRowsRequestSchema = z.object({
   type: z.literal('EXTRACT_LIST_ROWS'),
   scopeSessionId: z.string().min(1).max(128),
@@ -296,8 +318,11 @@ export const RuntimeRequestSchema = z.discriminatedUnion('type', [
   ExtractListWithTemplateRequestSchema,
   ListTemplatesRequestSchema,
   UpdateTemplateRequestSchema,
+  UpdateListTemplateRequestSchema,
   DuplicateTemplateRequestSchema,
   DeleteTemplateRequestSchema,
+  DetectListForRepairRequestSchema,
+  RevalidateListTemplateFieldsRequestSchema,
   ExtractWithTemplateRequestSchema,
   ReleaseSelectionRefRequestSchema,
   CheckSelectionLeaseRequestSchema,

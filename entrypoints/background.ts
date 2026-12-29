@@ -24,6 +24,7 @@ import {
   ExtractListRowsResponseSchema,
   ListScopeResponseSchema,
   ResolveListFieldResponseSchema,
+  RevalidateListTemplateFieldsResponseSchema,
   hasDuplicateIds,
   validateListRowsPreviewSnapshot,
   type ExtractListRowsResponse,
@@ -31,6 +32,7 @@ import {
   type ListOverlayMessages,
   type ListScopeResponse,
   type ResolveListFieldResponse,
+  type RevalidateListTemplateFieldsResponse,
 } from '../src/core/contracts/list';
 import {
   SelectionActionResponseSchema,
@@ -51,6 +53,7 @@ import {
   saveListTemplate,
   saveTemplate,
   saveTextRecord,
+  updateListTemplate,
   updateTemplate,
 } from '../src/storage/repository';
 import {
@@ -60,6 +63,7 @@ import {
   SaveTemplateResponseSchema,
   UpdateTemplateResponseSchema,
   matchesSiteRule,
+  type ListContainerRule,
   type TemplateProvenance,
 } from '../src/core/contracts/templates';
 import { isSuspiciousSelector } from '../src/core/extraction/selectorEngine';
@@ -74,6 +78,7 @@ const ACTIVE_LIST_SCOPE_SESSION_KEY = 'dataharbor.activeListScopeSession';
 interface ActiveSelectionSession {
   token: PageContextToken;
   panelDocumentId: string | null;
+  purpose?: 'manual' | 'template' | 'repair';
 }
 
 async function loadSessionByKey(key: string): Promise<ActiveSelectionSession | null> {
@@ -1284,7 +1289,7 @@ async function validateSelectorOnTab(
 
 async function runListScopeActionOnTab(
   action:
-    | { kind: 'detect'; selectionRefId: string; messages: ListOverlayMessages | null }
+    | { kind: 'detect'; selectionRefId: string; messages: ListOverlayMessages | null; purpose: 'manual' | 'repair' }
     | { kind: 'step'; direction: 'up' | 'down'; scopeSessionId: string; messages: ListOverlayMessages | null }
     | { kind: 'update'; scopeSessionId: string; excludedIds: string[]; includedAmbiguousIds: string[] }
     | { kind: 'revalidate'; scopeSessionId: string; includedIds: string[]; confirmAndClearOverlay: boolean }
@@ -1368,6 +1373,7 @@ async function runListScopeActionOnTab(
             kind: 'detect' as const,
             selectionRefId: action.selectionRefId,
             messages: action.messages,
+            purpose: action.purpose,
             direction: null,
             scopeSessionId: null,
             excludedIds: null,
@@ -1380,6 +1386,7 @@ async function runListScopeActionOnTab(
               kind: 'step' as const,
               selectionRefId: null,
               messages: action.messages,
+              purpose: null,
               direction: action.direction,
               scopeSessionId: action.scopeSessionId,
               excludedIds: null,
@@ -1392,6 +1399,7 @@ async function runListScopeActionOnTab(
                 kind: 'update' as const,
                 selectionRefId: null,
                 messages: null,
+                purpose: null,
                 direction: null,
                 scopeSessionId: action.scopeSessionId,
                 excludedIds: action.excludedIds,
@@ -1404,6 +1412,7 @@ async function runListScopeActionOnTab(
                   kind: 'revalidate' as const,
                   selectionRefId: null,
                   messages: null,
+                  purpose: null,
                   direction: null,
                   scopeSessionId: action.scopeSessionId,
                   excludedIds: null,
@@ -1415,6 +1424,7 @@ async function runListScopeActionOnTab(
                   kind: 'clear' as const,
                   selectionRefId: null,
                   messages: null,
+                  purpose: null,
                   direction: null,
                   scopeSessionId: null,
                   excludedIds: null,
@@ -1439,7 +1449,12 @@ async function runListScopeActionOnTab(
         };
         const listApi = (globalThis as Record<string, unknown>).__DATAHARBOR_LIST__ as
           | {
-              detect: (el: Element, t: PageContextToken, msgs?: ListOverlayMessages) => Record<string, unknown>;
+              detect: (
+                el: Element,
+                t: PageContextToken,
+                msgs?: ListOverlayMessages,
+                purpose?: 'manual' | 'repair',
+              ) => Record<string, unknown>;
               step: (dir: 'up' | 'down', id: string, t: PageContextToken, msgs?: ListOverlayMessages) => Record<string, unknown>;
               updateIncluded: (id: string, excl: string[], inclAmb: string[]) => Record<string, unknown>;
               revalidate: (id: string, incl: string[], confirmClear: boolean) => Record<string, unknown>;
@@ -1482,7 +1497,7 @@ async function runListScopeActionOnTab(
           if (!el) {
             return { ok: false, status: 'target-removed', message: 'sample-ref-missing' };
           }
-          const result = listApi.detect(el, normalizedCtx, op.messages ?? undefined);
+          const result = listApi.detect(el, normalizedCtx, op.messages ?? undefined, op.purpose ?? 'manual');
           // Immediately release the picker ref so the 32-item Fields registry is never polluted.
           pickerApi?.releaseRef(op.selectionRefId!);
           return result;
@@ -1690,6 +1705,246 @@ async function runBuildListContainerRuleOnTab(
       status: 'error',
       message: error instanceof Error ? error.message : String(error),
     };
+  }
+}
+
+async function runDetectListForRepairOnTab(
+  containerRule: ListContainerRule,
+  context: PageContextToken,
+  messages: ListOverlayMessages | null,
+): Promise<ListScopeResponse> {
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(context.tabId);
+  } catch {
+    return ListScopeResponseSchema.parse({ ok: false, status: 'stale-context', message: 'tab-changed' });
+  }
+  if (!tab.active) {
+    return ListScopeResponseSchema.parse({ ok: false, status: 'stale-context', message: 'tab-not-active' });
+  }
+  const check = classifyTabUrl(tab.url);
+  if (!check.supported) {
+    return ListScopeResponseSchema.parse({
+      ok: false,
+      status: check.reason === 'permission-missing' ? 'permission-denied' : 'unsupported-page',
+      message: check.reason,
+    });
+  }
+  const urlCheck = checkContextMatch(context, {
+    tabId: tab.id ?? -1,
+    frameId: context.frameId,
+    documentId: context.documentId,
+    pageUrl: tab.url ?? '',
+  });
+  if (!urlCheck.matches) {
+    return ListScopeResponseSchema.parse({ ok: false, status: 'stale-context', message: urlCheck.reason });
+  }
+
+  const target = buildInjectionTarget(context);
+  const serializableRule = {
+    selector: containerRule.selector,
+    strategy: containerRule.strategy,
+    itemTag: containerRule.itemTag,
+    itemStableClasses: [...containerRule.itemStableClasses],
+    sampleProfile: {
+      tagName: containerRule.sampleProfile.tagName,
+      childTagCounts: containerRule.sampleProfile.childTagCounts.map(([k, v]) => [k, v]),
+      maxDepth: containerRule.sampleProfile.maxDepth,
+      tableRow: containerRule.sampleProfile.tableRow
+        ? { ...containerRule.sampleProfile.tableRow }
+        : null,
+    },
+    parentGuard: containerRule.parentGuard ? { ...containerRule.parentGuard } : null,
+    warnings: [...containerRule.warnings],
+  };
+
+  try {
+    await chrome.scripting.executeScript({ target, files: ['content-list.js'] });
+    const [dispatch] = await chrome.scripting.executeScript({
+      target,
+      func: (
+        rule: typeof serializableRule,
+        ctx: ReturnType<typeof toSerializableContext>,
+        msgs: ListOverlayMessages | null,
+      ) => {
+        if (window.location.href !== ctx.pageUrl) {
+          return { ok: false, status: 'stale-context', message: 'url-changed' };
+        }
+        const listApi = (globalThis as Record<string, unknown>).__DATAHARBOR_LIST__ as
+          | {
+              detectByRule: (
+                r: Record<string, unknown>,
+                b: null,
+                t: PageContextToken,
+                m?: ListOverlayMessages,
+              ) => Record<string, unknown>;
+            }
+          | undefined;
+        if (!listApi) {
+          return { ok: false, status: 'error', message: 'list-overlay-not-ready' };
+        }
+        const normalizedRule = {
+          selector: rule.selector,
+          strategy: rule.strategy,
+          itemTag: rule.itemTag,
+          itemStableClasses: rule.itemStableClasses,
+          sampleProfile: rule.sampleProfile,
+          ...(rule.parentGuard ? { parentGuard: rule.parentGuard } : {}),
+          warnings: rule.warnings,
+        };
+        const normalizedCtx: PageContextToken = {
+          tabId: ctx.tabId,
+          frameId: ctx.frameId,
+          documentId: ctx.documentId ?? undefined,
+          pageUrl: ctx.pageUrl,
+          requestId: ctx.requestId,
+          sessionGen: ctx.sessionGen,
+        };
+        // Non-extractable repair scope (templateBinding = null).
+        return listApi.detectByRule(normalizedRule, null, normalizedCtx, msgs ?? undefined);
+      },
+      args: [serializableRule, toSerializableContext(context), messages],
+    });
+    const raw = dispatch?.result;
+    if (!raw || typeof raw !== 'object') {
+      return ListScopeResponseSchema.parse({ ok: false, status: 'error', message: 'empty-result' });
+    }
+    return ListScopeResponseSchema.parse(raw);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const isPermission =
+      msg.includes('Cannot access contents') ||
+      msg.includes('Extensions manifest must request permission') ||
+      msg.includes('Missing host permission');
+    return ListScopeResponseSchema.parse({
+      ok: false,
+      status: isPermission ? 'permission-denied' : 'error',
+      message: msg,
+    });
+  }
+}
+
+async function runRevalidateListTemplateFieldsOnTab(
+  scopeSessionId: string,
+  fields: ListFieldRuleRequest[],
+  context: PageContextToken,
+): Promise<RevalidateListTemplateFieldsResponse> {
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(context.tabId);
+  } catch {
+    return RevalidateListTemplateFieldsResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      message: 'tab-changed',
+    });
+  }
+  if (!tab.active) {
+    return RevalidateListTemplateFieldsResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      message: 'tab-not-active',
+    });
+  }
+  const check = classifyTabUrl(tab.url);
+  if (!check.supported) {
+    return RevalidateListTemplateFieldsResponseSchema.parse({
+      ok: false,
+      status: check.reason === 'permission-missing' ? 'permission-denied' : 'unsupported-page',
+      message: check.reason,
+    });
+  }
+  const urlCheck = checkContextMatch(context, {
+    tabId: tab.id ?? -1,
+    frameId: context.frameId,
+    documentId: context.documentId,
+    pageUrl: tab.url ?? '',
+  });
+  if (!urlCheck.matches) {
+    return RevalidateListTemplateFieldsResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      message: urlCheck.reason,
+    });
+  }
+
+  const serializableFields = fields.map((f) => ({
+    id: f.id,
+    name: f.name,
+    selector: f.selector,
+    strategy: f.strategy,
+    extractionType: f.extractionType,
+    dataType: f.dataType,
+    numberLocale: f.dataType === 'number' ? f.numberLocale ?? 'en' : null,
+    warnings: f.warnings ? [...f.warnings] : [],
+    positionalChecks: f.positionalChecks
+      ? f.positionalChecks.map((c) => ({
+          parentSelector: c.parentSelector,
+          childTagPattern: c.childTagPattern,
+          parentChildIndices: c.parentChildIndices ? [...c.parentChildIndices] : null,
+        }))
+      : [],
+  }));
+
+  try {
+    const target = buildInjectionTarget(context);
+    const [dispatch] = await chrome.scripting.executeScript({
+      target,
+      func: (scopeId: string, items: typeof serializableFields, expectedUrl: string) => {
+        if (window.location.href !== expectedUrl) {
+          return { ok: false, status: 'stale-context', message: 'url-changed' };
+        }
+        const listApi = (globalThis as Record<string, unknown>).__DATAHARBOR_LIST__ as
+          | {
+              revalidateFields: (
+                id: string,
+                rules: Array<Record<string, unknown>>,
+                url: string,
+              ) => Record<string, unknown>;
+            }
+          | undefined;
+        if (!listApi) {
+          return { ok: false, status: 'not-confirmed', message: 'list-controller-missing' };
+        }
+        const normalizedRules = items.map((item) => ({
+          id: item.id,
+          name: item.name,
+          selector: item.selector,
+          strategy: item.strategy,
+          extractionType: item.extractionType,
+          dataType: item.dataType,
+          ...(item.numberLocale ? { numberLocale: item.numberLocale } : {}),
+          warnings: item.warnings,
+          positionalChecks: item.positionalChecks.map((c) => ({
+            parentSelector: c.parentSelector,
+            childTagPattern: c.childTagPattern,
+            ...(c.parentChildIndices ? { parentChildIndices: c.parentChildIndices } : {}),
+          })),
+        }));
+        return listApi.revalidateFields(scopeId, normalizedRules, window.location.href);
+      },
+      args: [scopeSessionId, serializableFields, context.pageUrl],
+    });
+    const raw = dispatch?.result;
+    if (!raw || typeof raw !== 'object') {
+      return RevalidateListTemplateFieldsResponseSchema.parse({
+        ok: false,
+        status: 'error',
+        message: 'empty-result',
+      });
+    }
+    return RevalidateListTemplateFieldsResponseSchema.parse(raw);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const isPermission =
+      msg.includes('Cannot access contents') ||
+      msg.includes('Extensions manifest must request permission') ||
+      msg.includes('Missing host permission');
+    return RevalidateListTemplateFieldsResponseSchema.parse({
+      ok: false,
+      status: isPermission ? 'permission-denied' : 'error',
+      message: msg,
+    });
   }
 }
 
@@ -2735,15 +2990,21 @@ export default defineBackground(() => {
     }
 
     if (request.type === 'BUILD_LIST_CONTAINER_RULE') {
-      runBuildListContainerRuleOnTab(request.scopeSessionId, request.context)
-        .then(sendResponse)
-        .catch((error) =>
-          sendResponse({
-            ok: false,
-            status: 'error',
-            message: error instanceof Error ? error.message : String(error),
-          }),
-        );
+      void (async () => {
+        const stored = activeListScopeSession ?? (await loadActiveListScopeSession());
+        if (stored && stored.token.requestId === request.context.requestId && stored.purpose === 'template') {
+          sendResponse({ ok: false, status: 'template-scope-mismatch', message: 'expected-manual-or-repair-scope' });
+          return;
+        }
+        const res = await runBuildListContainerRuleOnTab(request.scopeSessionId, request.context);
+        sendResponse(res);
+      })().catch((error) =>
+        sendResponse({
+          ok: false,
+          status: 'error',
+          message: error instanceof Error ? error.message : String(error),
+        }),
+      );
       return true;
     }
 
@@ -2771,7 +3032,11 @@ export default defineBackground(() => {
             await runListScopeActionOnTab({ kind: 'clear' }, request.context).catch(() => undefined);
             return ListScopeResponseSchema.parse({ ok: false, status: 'stale-context', message: 'superseded' });
           }
-          const session: ActiveSelectionSession = { token: request.context, panelDocumentId };
+          const session: ActiveSelectionSession = {
+            token: request.context,
+            panelDocumentId,
+            purpose: 'template',
+          };
           activeListScopeSession = session;
           await saveActiveListScopeSession(session);
         }
@@ -2792,23 +3057,35 @@ export default defineBackground(() => {
     }
 
     if (request.type === 'EXTRACT_LIST_WITH_TEMPLATE') {
-      runExtractListWithTemplateOnTab(
-        request.templateId,
-        request.templateRevision,
-        request.scopeSessionId,
-        request.confirmedCandidateIds,
-        request.context,
-      )
-        .then(sendResponse)
-        .catch((error) =>
+      void (async () => {
+        const stored = activeListScopeSession ?? (await loadActiveListScopeSession());
+        if (stored && stored.token.requestId === request.context.requestId && stored.purpose !== 'template') {
           sendResponse(
             ExtractListRowsResponseSchema.parse({
               ok: false,
-              status: 'error',
-              message: error instanceof Error ? error.message : String(error),
+              status: 'template-scope-mismatch',
+              message: 'expected-template-scope',
             }),
-          ),
+          );
+          return;
+        }
+        const res = await runExtractListWithTemplateOnTab(
+          request.templateId,
+          request.templateRevision,
+          request.scopeSessionId,
+          request.confirmedCandidateIds,
+          request.context,
         );
+        sendResponse(res);
+      })().catch((error) =>
+        sendResponse(
+          ExtractListRowsResponseSchema.parse({
+            ok: false,
+            status: 'error',
+            message: error instanceof Error ? error.message : String(error),
+          }),
+        ),
+      );
       return true;
     }
 
@@ -2841,6 +3118,99 @@ export default defineBackground(() => {
             }),
           ),
         );
+      return true;
+    }
+
+    if (request.type === 'UPDATE_LIST_TEMPLATE') {
+      updateListTemplate(request.payload)
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            UpdateTemplateResponseSchema.parse({
+              ok: false,
+              status: 'storage-error',
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'DETECT_LIST_FOR_REPAIR') {
+      const seq = listScopeSequence + 1;
+      listScopeSequence = seq;
+      const panelDocumentId = (sender as { documentId?: string }).documentId ?? null;
+      const runRepairDetect = async (): Promise<ListScopeResponse> => {
+        const previous = activeListScopeSession ?? (await loadActiveListScopeSession());
+        if (previous) {
+          await runListScopeActionOnTab({ kind: 'clear' }, previous.token).catch(() => undefined);
+          await clearListScopeIfMatching(previous.token.requestId);
+        }
+        if (seq !== listScopeSequence) {
+          return ListScopeResponseSchema.parse({ ok: false, status: 'stale-context', message: 'superseded' });
+        }
+        const res = await runDetectListForRepairOnTab(
+          request.rule,
+          request.context,
+          request.messages ?? null,
+        );
+        if (res.ok && res.status === 'detected') {
+          if (seq !== listScopeSequence) {
+            await runListScopeActionOnTab({ kind: 'clear' }, request.context).catch(() => undefined);
+            return ListScopeResponseSchema.parse({ ok: false, status: 'stale-context', message: 'superseded' });
+          }
+          const session: ActiveSelectionSession = {
+            token: request.context,
+            panelDocumentId,
+            purpose: 'repair',
+          };
+          activeListScopeSession = session;
+          await saveActiveListScopeSession(session);
+        }
+        return res;
+      };
+      runRepairDetect()
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            ListScopeResponseSchema.parse({
+              ok: false,
+              status: 'error',
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'REVALIDATE_LIST_TEMPLATE_FIELDS') {
+      void (async () => {
+        const stored = activeListScopeSession ?? (await loadActiveListScopeSession());
+        if (stored && stored.token.requestId === request.context.requestId && stored.purpose !== 'repair') {
+          sendResponse(
+            RevalidateListTemplateFieldsResponseSchema.parse({
+              ok: false,
+              status: 'repair-scope-mismatch',
+              message: 'expected-repair-scope',
+            }),
+          );
+          return;
+        }
+        const res = await runRevalidateListTemplateFieldsOnTab(
+          request.scopeSessionId,
+          request.fields,
+          request.context,
+        );
+        sendResponse(res);
+      })().catch((error) =>
+        sendResponse(
+          RevalidateListTemplateFieldsResponseSchema.parse({
+            ok: false,
+            status: 'error',
+            message: error instanceof Error ? error.message : String(error),
+          }),
+        ),
+      );
       return true;
     }
 
@@ -2915,8 +3285,14 @@ export default defineBackground(() => {
         if (seq !== listScopeSequence) {
           return ListScopeResponseSchema.parse({ ok: false, status: 'stale-context', message: 'superseded' });
         }
+        const detectPurpose = request.purpose ?? 'manual';
         const res = await runListScopeActionOnTab(
-          { kind: 'detect', selectionRefId: request.selectionRefId, messages: request.messages ?? null },
+          {
+            kind: 'detect',
+            selectionRefId: request.selectionRefId,
+            messages: request.messages ?? null,
+            purpose: detectPurpose,
+          },
           request.context,
         );
         if (res.ok && res.status === 'detected') {
@@ -2924,7 +3300,11 @@ export default defineBackground(() => {
             await runListScopeActionOnTab({ kind: 'clear' }, request.context).catch(() => undefined);
             return ListScopeResponseSchema.parse({ ok: false, status: 'stale-context', message: 'superseded' });
           }
-          const session: ActiveSelectionSession = { token: request.context, panelDocumentId };
+          const session: ActiveSelectionSession = {
+            token: request.context,
+            panelDocumentId,
+            purpose: detectPurpose,
+          };
           activeListScopeSession = session;
           await saveActiveListScopeSession(session);
         }
@@ -3054,14 +3434,26 @@ export default defineBackground(() => {
     }
 
     if (request.type === 'EXTRACT_LIST_ROWS') {
-      runExtractListRowsOnTab(
-        request.scopeSessionId,
-        request.confirmedCandidateIds,
-        request.fields,
-        request.context,
-      )
-        .then(sendResponse)
-        .catch((error) =>
+      void (async () => {
+        const stored = activeListScopeSession ?? (await loadActiveListScopeSession());
+        if (stored && stored.token.requestId === request.context.requestId && stored.purpose !== 'manual') {
+          sendResponse(
+            ExtractListRowsResponseSchema.parse({
+              ok: false,
+              status: 'template-scope-mismatch',
+              message: 'expected-manual-scope',
+            }),
+          );
+          return;
+        }
+        const res = await runExtractListRowsOnTab(
+          request.scopeSessionId,
+          request.confirmedCandidateIds,
+          request.fields,
+          request.context,
+        );
+        sendResponse(res);
+      })().catch((error) =>
           sendResponse(
             ExtractListRowsResponseSchema.parse({
               ok: false,

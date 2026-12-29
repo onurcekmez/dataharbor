@@ -20,9 +20,14 @@ import {
   ExtractListRowsResponseSchema,
   ListScopeResponseSchema,
   ResolveListFieldResponseSchema,
+  RevalidateListTemplateFieldsResponseSchema,
   hasDuplicateIds,
   validateListRowsPreviewSnapshot,
 } from '../../src/core/contracts/list';
+import {
+  isSafeRelativeSelector,
+  selectorRequiresStructuralGuard,
+} from '../../src/core/extraction/listExtraction';
 import {
   MAX_FIELDS,
   hasDuplicateFieldName,
@@ -59,13 +64,16 @@ import {
   SaveTemplateResponseSchema,
   UpdateTemplateResponseSchema,
   deriveDefaultSiteRule,
+  hasListTemplateContentChanged,
   hasTemplateContentChanged,
   matchesSiteRule,
   normalizePathPrefix,
   normalizeTemplateFieldName,
   normalizeTemplateName,
   type FieldsTemplate,
+  type ListContainerRule,
   type ListTemplate,
+  type ListTemplateFieldDefinition,
   type Template,
   type TemplateFieldDefinition,
 } from '../../src/core/contracts/templates';
@@ -81,7 +89,12 @@ import {
   type ListRowPreviewState,
   type ListScopeState,
 } from '../../src/ui/ListScopeView';
-import { TemplatesView, type TemplateEditDraft } from '../../src/ui/TemplatesView';
+import {
+  TemplatesView,
+  type ListTemplateEditDraft,
+  type ListTemplateRepairScope,
+  type TemplateEditDraft,
+} from '../../src/ui/TemplatesView';
 import {
   FieldPickerView,
   NEW_FIELDS_DATASET_VALUE,
@@ -197,6 +210,13 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     message: string;
   } | null>(null);
   const [editingTemplateDraft, setEditingTemplateDraft] = useState<TemplateEditDraft | null>(null);
+  const [editingListTemplateDraft, setEditingListTemplateDraft] =
+    useState<ListTemplateEditDraft | null>(null);
+  const [listRepairScope, setListRepairScope] = useState<ListTemplateRepairScope | null>(null);
+  const [listRepairBusy, setListRepairBusy] = useState(false);
+  const [listRepairPickingContainer, setListRepairPickingContainer] = useState(false);
+  const [listRepairPickingFieldId, setListRepairPickingFieldId] = useState<string | null>(null);
+  const [listRepairClearFailed, setListRepairClearFailed] = useState(false);
   const [repairingFieldId, setRepairingFieldId] = useState<string | null>(null);
   const [deletingTemplateId, setDeletingTemplateId] = useState<string | null>(null);
   const [templateManageBusy, setTemplateManageBusy] = useState(false);
@@ -245,9 +265,30 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const previewEpochRef = useRef(0);
   const activeSelectionTokenRef = useRef<PageContextToken | null>(null);
   const activePickingFieldIdRef = useRef<string | null>(null);
-  const activePickerOwnerRef = useRef<'manual' | 'template-repair' | 'list-sample' | 'list-field' | null>(null);
+  const activePickerOwnerRef = useRef<
+    | 'manual'
+    | 'template-repair'
+    | 'list-sample'
+    | 'list-field'
+    | 'list-template-container'
+    | 'list-template-field'
+    | null
+  >(null);
   const activeListFieldIdRef = useRef<string | null>(null);
+  const activeListRepairFieldIdRef = useRef<string | null>(null);
   const activeListTokenRef = useRef<PageContextToken | null>(null);
+  const listRepairTokenRef = useRef<PageContextToken | null>(null);
+  const listRepairScopeRef = useRef<ListTemplateRepairScope | null>(listRepairScope);
+  listRepairScopeRef.current = listRepairScope;
+  const listRepairOpSeqRef = useRef(0);
+  const detectListRepairFromSampleRef = useRef<
+    ((selectionRefId: string, token: PageContextToken) => Promise<void>) | null
+  >(null);
+  const resolveListTemplateFieldFromPickRef = useRef<
+    ((selectionRefId: string, fieldId: string, token: PageContextToken) => Promise<void>) | null
+  >(null);
+  const editingListTemplateDraftRef = useRef<ListTemplateEditDraft | null>(editingListTemplateDraft);
+  editingListTemplateDraftRef.current = editingListTemplateDraft;
   const listScopeRef = useRef<ListScopeState | null>(listScope);
   listScopeRef.current = listScope;
   const listFieldsRef = useRef<ListFieldDraft[]>(listFields);
@@ -342,15 +383,19 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const invalidateContext = useCallback(() => {
     const selectionToken = activeSelectionTokenRef.current;
     const listToken = activeListTokenRef.current;
+    const repairListToken = listRepairTokenRef.current;
     activeSelectionTokenRef.current = null;
     activeListTokenRef.current = null;
+    listRepairTokenRef.current = null;
     activePickingFieldIdRef.current = null;
     activePickerOwnerRef.current = null;
     activeRepairTemplateIdRef.current = null;
     activeRepairFieldIdRef.current = null;
     activeListFieldIdRef.current = null;
+    activeListRepairFieldIdRef.current = null;
     listOpSeqRef.current += 1;
     listExtractOpSeqRef.current += 1;
+    listRepairOpSeqRef.current += 1;
     extractFieldsOpIdRef.current = null;
     fieldValidationOpIdsRef.current = {};
     sessionGenRef.current += 1;
@@ -361,6 +406,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     setRepairingFieldId(null);
     setPickingListFieldId(null);
     setListPickingSample(false);
+    setListRepairPickingContainer(false);
+    setListRepairPickingFieldId(null);
+    setListRepairBusy(false);
     setListExtractingRows(false);
     setListBusy(false);
     setPickerBusy(false);
@@ -370,6 +418,14 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     setListScope((prev) =>
       prev
         ? { ...prev, isStale: true, isConfirmed: false, confirmedCount: null, confirmedCandidateIds: [] }
+        : null,
+    );
+    setListRepairScope((prev) =>
+      prev ? { ...prev, isStale: true, isConfirmed: false } : null,
+    );
+    setEditingListTemplateDraft((prev) =>
+      prev
+        ? { ...prev, fieldValidations: {}, validationsOutdated: true }
         : null,
     );
     // Preserve any reviewed list preview and immutable pendingSave across navigation/refresh.
@@ -395,6 +451,11 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     if (listToken && chrome.runtime?.sendMessage) {
       chrome.runtime
         .sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: listToken })
+        .catch(() => undefined);
+    }
+    if (repairListToken && chrome.runtime?.sendMessage) {
+      chrome.runtime
+        .sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: repairListToken })
         .catch(() => undefined);
     }
   }, []);
@@ -442,6 +503,27 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         }
         activeListTokenRef.current = null;
         setListClearFailed(false);
+      } catch {
+        setListClearFailed(true);
+        setListError(t('list.clearFailed'));
+        return;
+      }
+    }
+    const previousRepairListToken = listRepairTokenRef.current;
+    if (previousRepairListToken && chrome.runtime?.sendMessage) {
+      try {
+        const repairClearRaw = await chrome.runtime.sendMessage({
+          type: 'CLEAR_LIST_OVERLAY',
+          context: previousRepairListToken,
+        });
+        const repairClearParsed = ListScopeResponseSchema.safeParse(repairClearRaw);
+        if (!repairClearParsed.success || !repairClearParsed.data.ok) {
+          setListRepairClearFailed(true);
+          setTemplateManageFeedback({ kind: 'error', message: t('listTemplates.repairClearFailed') });
+          return;
+        }
+        listRepairTokenRef.current = null;
+        setListRepairClearFailed(false);
       } catch {
         setListClearFailed(true);
         setListError(t('list.clearFailed'));
@@ -613,6 +695,41 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             );
           }
         }
+        const repairListToken = listRepairTokenRef.current;
+        if (repairListToken) {
+          const senderMatches =
+            (!chrome.runtime?.id || sender?.id === chrome.runtime.id) &&
+            sender?.tab?.id === repairListToken.tabId;
+          const contextMatch = checkContextMatch(repairListToken, {
+            tabId: sender?.tab?.id ?? -1,
+            frameId: sender?.frameId ?? 0,
+            documentId: (sender as { documentId?: string } | undefined)?.documentId,
+            pageUrl: listCancelledEvent.data.context.pageUrl,
+            requestId: listCancelledEvent.data.context.requestId,
+            sessionGen: listCancelledEvent.data.context.sessionGen,
+          });
+          if (senderMatches && contextMatch.matches) {
+            const reason = listCancelledEvent.data.reason;
+            const isScopeTermination =
+              reason === 'lease-expired' || reason === 'panel-closed' || reason === 'navigation';
+            if (listRepairScopeRef.current?.isConfirmed && !isScopeTermination) {
+              return;
+            }
+            listRepairTokenRef.current = null;
+            activeListRepairFieldIdRef.current = null;
+            listRepairOpSeqRef.current += 1;
+            setListRepairClearFailed(false);
+            setListRepairBusy(false);
+            setListRepairPickingFieldId(null);
+            setListRepairScope(null);
+            setEditingListTemplateDraft((prev) =>
+              prev ? { ...prev, fieldValidations: {}, validationsOutdated: true } : null,
+            );
+            if (reason === 'lease-expired') {
+              setTemplateManageFeedback({ kind: 'error', message: t('list.overlayLeaseExpiredStatus') });
+            }
+          }
+        }
         return;
       }
 
@@ -640,17 +757,21 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           const repairTemplateId = activeRepairTemplateIdRef.current;
           const repairFieldId = activeRepairFieldIdRef.current;
           const targetListFieldId = activeListFieldIdRef.current;
+          const targetListRepairFieldId = activeListRepairFieldIdRef.current;
           activeSelectionTokenRef.current = null;
           activePickingFieldIdRef.current = null;
           activePickerOwnerRef.current = null;
           activeRepairTemplateIdRef.current = null;
           activeRepairFieldIdRef.current = null;
           activeListFieldIdRef.current = null;
+          activeListRepairFieldIdRef.current = null;
           setSelectionCancelFailed(false);
           setPickingFieldId(null);
           setRepairingFieldId(null);
           setPickingListFieldId(null);
           setListPickingSample(false);
+          setListRepairPickingContainer(false);
+          setListRepairPickingFieldId(null);
           setPickerBusy(false);
           setPickerError(null);
           setPickerStatus(null);
@@ -704,6 +825,48 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
                 ),
               };
             });
+            return;
+          }
+
+          if (owner === 'list-template-container') {
+            const sampleRefId = selectedEvent.data.preview.selectionRefId;
+            if (!sampleRefId) {
+              setTemplateManageFeedback({ kind: 'error', message: t('list.errorTargetMissing') });
+              return;
+            }
+            if (
+              activeViewRef.current.tab !== 'templates' ||
+              !editingListTemplateDraftRef.current ||
+              editingListTemplateDraftRef.current.templateId !== repairTemplateId
+            ) {
+              releaseSelectionRef(sampleRefId, selectedEvent.data.context);
+              return;
+            }
+            void detectListRepairFromSampleRef.current?.(sampleRefId, selectedEvent.data.context);
+            return;
+          }
+
+          if (owner === 'list-template-field') {
+            const fieldRefId = selectedEvent.data.preview.selectionRefId;
+            if (!fieldRefId || !targetListRepairFieldId) {
+              if (fieldRefId) {
+                releaseSelectionRef(fieldRefId, selectedEvent.data.context);
+              }
+              return;
+            }
+            if (
+              activeViewRef.current.tab !== 'templates' ||
+              !editingListTemplateDraftRef.current ||
+              editingListTemplateDraftRef.current.templateId !== repairTemplateId
+            ) {
+              releaseSelectionRef(fieldRefId, selectedEvent.data.context);
+              return;
+            }
+            void resolveListTemplateFieldFromPickRef.current?.(
+              fieldRefId,
+              targetListRepairFieldId,
+              selectedEvent.data.context,
+            );
             return;
           }
 
@@ -799,17 +962,24 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           activeRepairTemplateIdRef.current = null;
           activeRepairFieldIdRef.current = null;
           activeListFieldIdRef.current = null;
+          activeListRepairFieldIdRef.current = null;
           setSelectionCancelFailed(false);
           setPickingFieldId(null);
           setRepairingFieldId(null);
           setPickingListFieldId(null);
           setListPickingSample(false);
+          setListRepairPickingContainer(false);
+          setListRepairPickingFieldId(null);
           setPickerBusy(false);
           const statusMsg =
             cancelledEvent.data.reason === 'lease-expired'
               ? t('fields.leaseExpiredStatus')
               : t('fields.cancelledStatus');
-          if (owner === 'template-repair') {
+          if (
+            owner === 'template-repair' ||
+            owner === 'list-template-container' ||
+            owner === 'list-template-field'
+          ) {
             if (cancelledEvent.data.reason === 'lease-expired') {
               setTemplateManageFeedback({ kind: 'error', message: statusMsg });
             }
@@ -1381,7 +1551,10 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       setRepairingFieldId(null);
       setPickingListFieldId(null);
       setListPickingSample(false);
+      setListRepairPickingContainer(false);
+      setListRepairPickingFieldId(null);
       activeListFieldIdRef.current = null;
+      activeListRepairFieldIdRef.current = null;
       return true;
     }
     setPickerBusy(true);
@@ -1398,21 +1571,32 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           activeRepairTemplateIdRef.current = null;
           activeRepairFieldIdRef.current = null;
           activeListFieldIdRef.current = null;
+          activeListRepairFieldIdRef.current = null;
         }
         setSelectionCancelFailed(false);
         setPickingFieldId(null);
         setRepairingFieldId(null);
         setPickingListFieldId(null);
         setListPickingSample(false);
+        setListRepairPickingContainer(false);
+        setListRepairPickingFieldId(null);
         if (owner === 'list-sample' || owner === 'list-field') {
           setListStatus(t('fields.cancelledStatus'));
-        } else if (owner !== 'template-repair') {
+        } else if (
+          owner !== 'template-repair' &&
+          owner !== 'list-template-container' &&
+          owner !== 'list-template-field'
+        ) {
           setPickerStatus(t('fields.cancelledStatus'));
         }
         return true;
       }
       setSelectionCancelFailed(true);
-      if (owner === 'template-repair') {
+      if (
+        owner === 'template-repair' ||
+        owner === 'list-template-container' ||
+        owner === 'list-template-field'
+      ) {
         setTemplateManageFeedback({ kind: 'error', message: t('fields.cancelFailed') });
       } else if (owner === 'list-sample' || owner === 'list-field') {
         setListError(t('fields.cancelFailed'));
@@ -1422,7 +1606,11 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       return false;
     } catch {
       setSelectionCancelFailed(true);
-      if (owner === 'template-repair') {
+      if (
+        owner === 'template-repair' ||
+        owner === 'list-template-container' ||
+        owner === 'list-template-field'
+      ) {
         setTemplateManageFeedback({ kind: 'error', message: t('fields.cancelFailed') });
       } else if (owner === 'list-sample' || owner === 'list-field') {
         setListError(t('fields.cancelFailed'));
@@ -2163,13 +2351,79 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     });
   }, []);
 
+  const isListTemplateDraftDirty = useCallback((draft: ListTemplateEditDraft): boolean => {
+    const original = templatesRef.current.find((tpl) => tpl.id === draft.templateId);
+    if (!original || original.mode !== 'list') {
+      return true;
+    }
+    const prefixCheck = normalizePathPrefix(draft.pathPrefix || undefined);
+    if (!prefixCheck.ok) {
+      return true;
+    }
+    return hasListTemplateContentChanged(original, {
+      name: normalizeTemplateName(draft.name),
+      siteRule: {
+        origin: draft.origin,
+        ...(prefixCheck.value ? { pathPrefix: prefixCheck.value } : {}),
+      },
+      listContainer: draft.listContainer,
+      fields: draft.fields,
+    });
+  }, []);
+
   const handleStartEditTemplate = (tpl: Template) => {
-    if (tpl.mode !== 'fields' || templateManageBusy || saveLocked || fieldsSaveLocked) {
+    if (templateManageBusy || saveLocked || fieldsSaveLocked || listSaveLocked) {
       return;
     }
     setDeletingTemplateId(null);
     setTemplateManageFeedback(null);
     setPendingNavTab(null);
+    if (tpl.mode === 'list') {
+      editingTemplateDraftRef.current = null;
+      setEditingTemplateDraft(null);
+      setListRepairClearFailed(false);
+      setListRepairScope(null);
+      const draft: ListTemplateEditDraft = {
+        templateId: tpl.id,
+        expectedRevision: tpl.revision,
+        origin: tpl.siteRule.origin,
+        name: tpl.name,
+        pathPrefix: tpl.siteRule.pathPrefix ?? '',
+        listContainer: {
+          ...tpl.listContainer,
+          itemStableClasses: [...tpl.listContainer.itemStableClasses],
+          sampleProfile: {
+            ...tpl.listContainer.sampleProfile,
+            childTagCounts: tpl.listContainer.sampleProfile.childTagCounts.map(([k, v]) => [k, v] as [string, number]),
+            tableRow: tpl.listContainer.sampleProfile.tableRow
+              ? { ...tpl.listContainer.sampleProfile.tableRow }
+              : null,
+          },
+          ...(tpl.listContainer.parentGuard
+            ? { parentGuard: { ...tpl.listContainer.parentGuard } }
+            : {}),
+          warnings: [...tpl.listContainer.warnings],
+        },
+        fields: tpl.fields.map((f) => ({
+          ...f,
+          warnings: [...f.warnings],
+          positionalChecks: f.positionalChecks.map((c) => ({
+            ...c,
+            ...(c.parentChildIndices ? { parentChildIndices: [...c.parentChildIndices] } : {}),
+          })),
+        })),
+        pathScopeConfirmed: false,
+        confirmDiscard: false,
+        containerRepaired: false,
+        fieldValidations: {},
+        validationsOutdated: false,
+      };
+      editingListTemplateDraftRef.current = draft;
+      setEditingListTemplateDraft(draft);
+      return;
+    }
+    editingListTemplateDraftRef.current = null;
+    setEditingListTemplateDraft(null);
     setEditingTemplateDraft({
       templateId: tpl.id,
       expectedRevision: tpl.revision,
@@ -2183,7 +2437,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   };
 
   const handleDuplicateTemplate = async (tpl: Template) => {
-    if (templateManageBusy || saveLocked || fieldsSaveLocked) {
+    if (templateManageBusy || saveLocked || fieldsSaveLocked || listSaveLocked) {
       return;
     }
     setTemplateManageBusy(true);
@@ -2222,7 +2476,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   };
 
   const handleConfirmDeleteTemplate = async (tpl: Template) => {
-    if (templateManageBusy || saveLocked || fieldsSaveLocked) {
+    if (templateManageBusy || saveLocked || fieldsSaveLocked || listSaveLocked) {
       return;
     }
     setTemplateManageBusy(true);
@@ -2236,6 +2490,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       if (parsed.success && parsed.data.ok && parsed.data.status === 'deleted') {
         setTemplates((prev) => prev.filter((item) => item.id !== tpl.id));
         setSelectedTemplate((prev) => (prev?.id === tpl.id ? null : prev));
+        setSelectedListTemplate((prev) => (prev?.id === tpl.id ? null : prev));
         setDeletingTemplateId(null);
         setTemplateManageFeedback({
           kind: 'success',
@@ -2267,10 +2522,43 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   };
 
   const handleAddDraftField = () => {
-    if (templateManageBusy || repairingFieldId !== null) {
+    if (
+      templateManageBusy ||
+      repairingFieldId !== null ||
+      listRepairPickingContainer ||
+      listRepairPickingFieldId !== null
+    ) {
       return;
     }
     setTemplateManageFeedback(null);
+    if (editingListTemplateDraftRef.current) {
+      setEditingListTemplateDraft((prev) => {
+        if (!prev || prev.fields.length >= MAX_FIELDS) {
+          return prev;
+        }
+        let idx = prev.fields.length + 1;
+        let name = t('fields.defaultFieldName', { index: idx });
+        const lowerNames = new Set(
+          prev.fields.map((f) => normalizeTemplateFieldName(f.name).toLocaleLowerCase('en-US')),
+        );
+        while (lowerNames.has(name.toLocaleLowerCase('en-US'))) {
+          idx += 1;
+          name = t('fields.defaultFieldName', { index: idx });
+        }
+        const nextField: ListTemplateFieldDefinition = {
+          id: nextFieldUuid(),
+          name,
+          selector: '',
+          strategy: 'class',
+          extractionType: 'visible-text',
+          dataType: 'text',
+          warnings: [],
+          positionalChecks: [],
+        };
+        return { ...prev, fields: [...prev.fields, nextField], confirmDiscard: false };
+      });
+      return;
+    }
     setEditingTemplateDraft((prev) => {
       if (!prev || prev.fields.length >= MAX_FIELDS) {
         return prev;
@@ -2298,10 +2586,27 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   };
 
   const handleRenameDraftField = (fieldId: string, name: string) => {
-    if (templateManageBusy || repairingFieldId !== null) {
+    if (
+      templateManageBusy ||
+      repairingFieldId !== null ||
+      listRepairPickingContainer ||
+      listRepairPickingFieldId !== null
+    ) {
       return;
     }
     setTemplateManageFeedback(null);
+    if (editingListTemplateDraftRef.current) {
+      setEditingListTemplateDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              confirmDiscard: false,
+              fields: prev.fields.map((f) => (f.id === fieldId ? { ...f, name } : f)),
+            }
+          : null,
+      );
+      return;
+    }
     setEditingTemplateDraft((prev) =>
       prev
         ? {
@@ -2317,10 +2622,54 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     fieldId: string,
     patch: Partial<Pick<TemplateFieldDefinition, 'extractionType' | 'dataType' | 'numberLocale'>>,
   ) => {
-    if (templateManageBusy || repairingFieldId !== null) {
+    if (
+      templateManageBusy ||
+      repairingFieldId !== null ||
+      listRepairPickingContainer ||
+      listRepairPickingFieldId !== null
+    ) {
       return;
     }
     setTemplateManageFeedback(null);
+    if (editingListTemplateDraftRef.current) {
+      setEditingListTemplateDraft((prev) => {
+        if (!prev) return null;
+        return {
+          ...prev,
+          confirmDiscard: false,
+          fields: prev.fields.map((field) => {
+            if (field.id !== fieldId) return field;
+            const nextExtractionType = patch.extractionType ?? field.extractionType;
+            let nextDataType = patch.dataType ?? field.dataType;
+            if (
+              patch.extractionType &&
+              (patch.extractionType === 'link-url' || patch.extractionType === 'image-url') &&
+              !patch.dataType &&
+              field.dataType === 'text'
+            ) {
+              nextDataType = 'url';
+            }
+            const nextLocale =
+              nextDataType === 'number'
+                ? patch.numberLocale ?? field.numberLocale ?? locale
+                : undefined;
+            return {
+              ...field,
+              extractionType: nextExtractionType,
+              dataType: nextDataType,
+              ...(nextLocale ? { numberLocale: nextLocale } : { numberLocale: undefined }),
+            };
+          }),
+          fieldValidations: (() => {
+            const next = { ...prev.fieldValidations };
+            delete next[fieldId];
+            return next;
+          })(),
+          validationsOutdated: prev.containerRepaired ? true : prev.validationsOutdated,
+        };
+      });
+      return;
+    }
     setEditingTemplateDraft((prev) => {
       if (!prev) return null;
       return {
@@ -2354,10 +2703,30 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   };
 
   const handleMoveDraftField = (fieldId: string, direction: 'up' | 'down') => {
-    if (templateManageBusy || repairingFieldId !== null) {
+    if (
+      templateManageBusy ||
+      repairingFieldId !== null ||
+      listRepairPickingContainer ||
+      listRepairPickingFieldId !== null
+    ) {
       return;
     }
     setTemplateManageFeedback(null);
+    if (editingListTemplateDraftRef.current) {
+      setEditingListTemplateDraft((prev) => {
+        if (!prev) return null;
+        const idx = prev.fields.findIndex((f) => f.id === fieldId);
+        if (idx === -1) return prev;
+        const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+        if (targetIdx < 0 || targetIdx >= prev.fields.length) return prev;
+        const next = [...prev.fields];
+        const temp = next[idx]!;
+        next[idx] = next[targetIdx]!;
+        next[targetIdx] = temp;
+        return { ...prev, confirmDiscard: false, fields: next };
+      });
+      return;
+    }
     setEditingTemplateDraft((prev) => {
       if (!prev) return null;
       const idx = prev.fields.findIndex((f) => f.id === fieldId);
@@ -2373,10 +2742,29 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   };
 
   const handleRemoveDraftField = (fieldId: string) => {
-    if (templateManageBusy || repairingFieldId !== null) {
+    if (
+      templateManageBusy ||
+      repairingFieldId !== null ||
+      listRepairPickingContainer ||
+      listRepairPickingFieldId !== null
+    ) {
       return;
     }
     setTemplateManageFeedback(null);
+    if (editingListTemplateDraftRef.current) {
+      setEditingListTemplateDraft((prev) => {
+        if (!prev) return null;
+        const nextValidations = { ...prev.fieldValidations };
+        delete nextValidations[fieldId];
+        return {
+          ...prev,
+          confirmDiscard: false,
+          fields: prev.fields.filter((f) => f.id !== fieldId),
+          fieldValidations: nextValidations,
+        };
+      });
+      return;
+    }
     setEditingTemplateDraft((prev) =>
       prev
         ? {
@@ -2386,6 +2774,888 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           }
         : null,
     );
+  };
+
+  const handleClearListRepairScope = async (): Promise<boolean> => {
+    const token = listRepairTokenRef.current;
+    listRepairOpSeqRef.current += 1;
+    if (!token) {
+      setListRepairClearFailed(false);
+      setListRepairScope(null);
+      return true;
+    }
+    setListRepairBusy(true);
+    try {
+      const raw = await chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: token });
+      const parsed = ListScopeResponseSchema.safeParse(raw);
+      if (parsed.success && parsed.data.ok && parsed.data.status === 'cleared') {
+        if (listRepairTokenRef.current?.requestId === token.requestId) {
+          listRepairTokenRef.current = null;
+        }
+        setListRepairClearFailed(false);
+        setListRepairScope(null);
+        setEditingListTemplateDraft((prev) =>
+          prev ? { ...prev, fieldValidations: {}, validationsOutdated: true } : null,
+        );
+        return true;
+      }
+      setListRepairClearFailed(true);
+      setTemplateManageFeedback({ kind: 'error', message: t('listTemplates.repairClearFailed') });
+      return false;
+    } catch {
+      setListRepairClearFailed(true);
+      setTemplateManageFeedback({ kind: 'error', message: t('listTemplates.repairClearFailed') });
+      return false;
+    } finally {
+      setListRepairBusy(false);
+    }
+  };
+
+  const revalidateListDraftFields = async (scopeOverride?: ListTemplateRepairScope) => {
+    const scope = scopeOverride ?? listRepairScopeRef.current;
+    const draft = editingListTemplateDraftRef.current;
+    if (!scope || !draft || !scope.isConfirmed || scope.isStale || draft.fields.length === 0) {
+      return;
+    }
+    const gen = sessionGenRef.current;
+    const opSeq = listRepairOpSeqRef.current + 1;
+    listRepairOpSeqRef.current = opSeq;
+    const scopeId = scope.snapshot.scopeSessionId;
+    const templateId = draft.templateId;
+    const fieldsSnapshot = draft.fields.map((f) => ({
+      id: f.id,
+      name: normalizeTemplateFieldName(f.name) || 'Field',
+      selector: f.selector.trim() || ':invalid',
+      strategy: f.strategy,
+      extractionType: f.extractionType,
+      dataType: f.dataType,
+      ...(f.dataType === 'number' ? { numberLocale: f.numberLocale ?? 'en' } : {}),
+      warnings: [...f.warnings],
+      positionalChecks: f.positionalChecks.map((c) => ({ ...c })),
+    }));
+    // Immediately invalidate prior results so failed, malformed, rejected, or stale responses
+    // can never leave previous successful validations eligible for save.
+    setEditingListTemplateDraft((prev) =>
+      prev && prev.templateId === templateId
+        ? { ...prev, fieldValidations: {}, validationsOutdated: true }
+        : prev,
+    );
+    setListRepairBusy(true);
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'REVALIDATE_LIST_TEMPLATE_FIELDS',
+        scopeSessionId: scopeId,
+        fields: fieldsSnapshot,
+        context: scope.sourceContext,
+      });
+      if (
+        gen !== sessionGenRef.current ||
+        opSeq !== listRepairOpSeqRef.current ||
+        editingListTemplateDraftRef.current?.templateId !== templateId ||
+        listRepairScopeRef.current?.snapshot.scopeSessionId !== scopeId
+      ) {
+        return;
+      }
+      const parsed = RevalidateListTemplateFieldsResponseSchema.safeParse(raw);
+      if (
+        !parsed.success ||
+        !parsed.data.ok ||
+        parsed.data.status !== 'validated' ||
+        !parsed.data.results
+      ) {
+        if (parsed.success && parsed.data.status === 'stale-context') {
+          setListRepairScope((prev) => (prev ? { ...prev, isStale: true, isConfirmed: false } : null));
+          setTemplateManageFeedback({ kind: 'error', message: t('fields.errorStale') });
+        } else {
+          setTemplateManageFeedback({ kind: 'error', message: t('list.errorDetectGeneric') });
+        }
+        return;
+      }
+      // Strictly verify scopeSessionId, no duplicate field IDs, and exact expected field ID set.
+      if (parsed.data.scopeSessionId !== scopeId) {
+        setTemplateManageFeedback({ kind: 'error', message: t('list.errorExtractMismatch') });
+        return;
+      }
+      const expectedIds = new Set(fieldsSnapshot.map((f) => f.id));
+      const seenIds = new Set<string>();
+      if (parsed.data.results.length !== expectedIds.size) {
+        setTemplateManageFeedback({ kind: 'error', message: t('list.errorExtractMismatch') });
+        return;
+      }
+      const nextMap: Record<string, typeof parsed.data.results[number]> = {};
+      for (const item of parsed.data.results) {
+        if (seenIds.has(item.fieldId) || !expectedIds.has(item.fieldId)) {
+          setTemplateManageFeedback({ kind: 'error', message: t('list.errorExtractMismatch') });
+          return;
+        }
+        seenIds.add(item.fieldId);
+        nextMap[item.fieldId] = item;
+      }
+      if (seenIds.size !== expectedIds.size) {
+        setTemplateManageFeedback({ kind: 'error', message: t('list.errorExtractMismatch') });
+        return;
+      }
+      setEditingListTemplateDraft((prev) =>
+        prev && prev.templateId === templateId
+          ? {
+              ...prev,
+              fieldValidations: nextMap,
+              validationsOutdated: false,
+            }
+          : prev,
+      );
+    } catch {
+      if (gen === sessionGenRef.current && opSeq === listRepairOpSeqRef.current) {
+        setTemplateManageFeedback({ kind: 'error', message: t('list.errorDetectGeneric') });
+      }
+    } finally {
+      if (gen === sessionGenRef.current && opSeq === listRepairOpSeqRef.current) {
+        setListRepairBusy(false);
+      }
+    }
+  };
+
+  const detectListRepairFromSample = async (selectionRefId: string, token: PageContextToken) => {
+    const draft = editingListTemplateDraftRef.current;
+    if (!draft) {
+      releaseSelectionRef(selectionRefId, token);
+      return;
+    }
+    const gen = sessionGenRef.current;
+    const opSeq = listRepairOpSeqRef.current + 1;
+    listRepairOpSeqRef.current = opSeq;
+    const templateId = draft.templateId;
+    setListRepairBusy(true);
+    setTemplateManageFeedback(null);
+    setListRepairClearFailed(false);
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'DETECT_LIST_SCOPE',
+        selectionRefId,
+        context: token,
+        purpose: 'repair',
+        messages: {
+          bannerHint: t('list.overlayBannerHint'),
+          cancel: t('fields.pickerCancel'),
+          sampleBadge: t('list.sampleBadge'),
+          ambiguousBadge: t('list.ambiguousBadge'),
+        },
+      });
+      const parsed = ListScopeResponseSchema.safeParse(raw);
+      const leftDraft =
+        activeViewRef.current.tab !== 'templates' ||
+        editingListTemplateDraftRef.current?.templateId !== templateId;
+      if (leftDraft || gen !== sessionGenRef.current || opSeq !== listRepairOpSeqRef.current) {
+        if (!parsed.success || (parsed.data.ok && parsed.data.status === 'detected')) {
+          chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: token }).catch(() => undefined);
+        }
+        return;
+      }
+      if (!parsed.success) {
+        chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: token }).catch(() => undefined);
+        setTemplateManageFeedback({ kind: 'error', message: t('list.errorDetectGeneric') });
+        return;
+      }
+      if (parsed.data.ok && parsed.data.snapshot) {
+        listRepairTokenRef.current = token;
+        setListRepairScope({
+          snapshot: parsed.data.snapshot,
+          sourceContext: token,
+          isStale: false,
+          isConfirmed: false,
+          partialScopeConfirmed: false,
+          staleCandidateIds: [],
+        });
+      } else if (parsed.data.status === 'no-parent') {
+        setTemplateManageFeedback({ kind: 'error', message: t('list.errorNoParent') });
+      } else if (parsed.data.status === 'target-removed' || parsed.data.status === 'target-hidden') {
+        setTemplateManageFeedback({ kind: 'error', message: t('list.errorTargetMissing') });
+      } else if (parsed.data.status === 'stale-context') {
+        setIsContextStale(true);
+        setTemplateManageFeedback({ kind: 'error', message: t('fields.errorStale') });
+      } else if (parsed.data.status === 'permission-denied') {
+        setContext((prev) => (prev ? { ...prev, status: 'permission-denied' } : prev));
+        setTemplateManageFeedback({ kind: 'error', message: t('context.permissionDenied') });
+      } else {
+        chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: token }).catch(() => undefined);
+        setTemplateManageFeedback({ kind: 'error', message: t('list.errorDetectGeneric') });
+      }
+    } catch {
+      chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: token }).catch(() => undefined);
+      if (gen === sessionGenRef.current && opSeq === listRepairOpSeqRef.current) {
+        setTemplateManageFeedback({ kind: 'error', message: t('list.errorDetectGeneric') });
+      }
+    } finally {
+      if (gen === sessionGenRef.current && opSeq === listRepairOpSeqRef.current) {
+        setListRepairBusy(false);
+      }
+    }
+  };
+  detectListRepairFromSampleRef.current = detectListRepairFromSample;
+
+  const handleStartRepairListContainer = async () => {
+    const draft = editingListTemplateDraftRef.current;
+    if (
+      !draft ||
+      templateManageBusy ||
+      listRepairBusy ||
+      pickerBusy ||
+      saveLocked ||
+      fieldsSaveLocked ||
+      listSaveLocked ||
+      activeSelectionTokenRef.current ||
+      isContextStale ||
+      !context ||
+      context.status !== 'ready' ||
+      context.tabId === null ||
+      !context.pageUrl
+    ) {
+      return;
+    }
+    const prefixCheck = normalizePathPrefix(draft.pathPrefix || undefined);
+    if (!prefixCheck.ok) {
+      setTemplateManageFeedback({ kind: 'error', message: t('templates.errorInvalidScope') });
+      return;
+    }
+    const nextSiteRule = {
+      origin: draft.origin,
+      ...(prefixCheck.value ? { pathPrefix: prefixCheck.value } : {}),
+    };
+    if (!matchesSiteRule(nextSiteRule, context.pageUrl)) {
+      setTemplateManageFeedback({ kind: 'error', message: t('templates.errorSiteMismatch') });
+      return;
+    }
+    if (listRepairTokenRef.current) {
+      const cleared = await handleClearListRepairScope();
+      if (!cleared) {
+        return;
+      }
+    } else if (listRepairScopeRef.current) {
+      setListRepairScope(null);
+    }
+
+    const gen = sessionGenRef.current;
+    const requestId = nextId('lcsel');
+    const token: PageContextToken = {
+      tabId: context.tabId,
+      frameId: context.frameId,
+      documentId: context.documentId,
+      pageUrl: context.pageUrl,
+      requestId,
+      sessionGen: gen,
+    };
+
+    activeSelectionTokenRef.current = token;
+    activePickingFieldIdRef.current = null;
+    activePickerOwnerRef.current = 'list-template-container';
+    activeRepairTemplateIdRef.current = draft.templateId;
+    activeRepairFieldIdRef.current = null;
+    activeListRepairFieldIdRef.current = null;
+    setSelectionCancelFailed(false);
+    setPickerBusy(true);
+    setTemplateManageFeedback(null);
+
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'START_SELECTION',
+        context: token,
+        messages: {
+          instruction: t('listTemplates.repairPickContainerHint'),
+          cancel: t('fields.pickerCancel'),
+          selectSpecific: t('fields.pickerSelectSpecific'),
+          unsupportedTarget: t('fields.pickerUnsupported'),
+          shadowRootUnsupported: t('fields.pickerShadowUnsupported'),
+          excludedTarget: t('fields.pickerExcluded'),
+        },
+      });
+      const parsed = SelectionActionResponseSchema.safeParse(raw);
+      const viewLeftRepair =
+        activeViewRef.current.tab !== 'templates' ||
+        editingListTemplateDraftRef.current?.templateId !== draft.templateId;
+      if (
+        viewLeftRepair ||
+        activeSelectionTokenRef.current?.requestId !== requestId ||
+        gen !== sessionGenRef.current
+      ) {
+        if (parsed.success && parsed.data.ok && parsed.data.status === 'active') {
+          chrome.runtime.sendMessage({ type: 'CANCEL_SELECTION', context: token }).catch(() => undefined);
+        }
+        return;
+      }
+      if (parsed.success && parsed.data.ok && parsed.data.status === 'active') {
+        setListRepairPickingContainer(true);
+      } else {
+        activeSelectionTokenRef.current = null;
+        activePickerOwnerRef.current = null;
+        activeRepairTemplateIdRef.current = null;
+        setListRepairPickingContainer(false);
+        if (parsed.success && parsed.data.status === 'stale-context') {
+          setIsContextStale(true);
+          setTemplateManageFeedback({ kind: 'error', message: t('fields.errorStale') });
+        } else if (parsed.success && parsed.data.status === 'permission-denied') {
+          setContext((prev) => (prev ? { ...prev, status: 'permission-denied' } : prev));
+          setTemplateManageFeedback({ kind: 'error', message: t('context.permissionDenied') });
+        } else {
+          setTemplateManageFeedback({ kind: 'error', message: t('fields.errorGeneric') });
+        }
+      }
+    } catch {
+      if (activeSelectionTokenRef.current?.requestId === requestId) {
+        activeSelectionTokenRef.current = null;
+        activePickerOwnerRef.current = null;
+        activeRepairTemplateIdRef.current = null;
+        setListRepairPickingContainer(false);
+        setTemplateManageFeedback({ kind: 'error', message: t('fields.errorGeneric') });
+      }
+    } finally {
+      if (gen === sessionGenRef.current) {
+        setPickerBusy(false);
+      }
+    }
+  };
+
+  const handleDetectCurrentListContainer = async () => {
+    const draft = editingListTemplateDraftRef.current;
+    if (
+      !draft ||
+      templateManageBusy ||
+      listRepairBusy ||
+      pickerBusy ||
+      saveLocked ||
+      fieldsSaveLocked ||
+      listSaveLocked ||
+      isContextStale ||
+      !context ||
+      context.status !== 'ready' ||
+      context.tabId === null ||
+      !context.pageUrl
+    ) {
+      return;
+    }
+    const prefixCheck = normalizePathPrefix(draft.pathPrefix || undefined);
+    if (!prefixCheck.ok) {
+      setTemplateManageFeedback({ kind: 'error', message: t('templates.errorInvalidScope') });
+      return;
+    }
+    const nextSiteRule = {
+      origin: draft.origin,
+      ...(prefixCheck.value ? { pathPrefix: prefixCheck.value } : {}),
+    };
+    if (!matchesSiteRule(nextSiteRule, context.pageUrl)) {
+      setTemplateManageFeedback({ kind: 'error', message: t('templates.errorSiteMismatch') });
+      return;
+    }
+    if (listRepairTokenRef.current) {
+      const cleared = await handleClearListRepairScope();
+      if (!cleared) {
+        return;
+      }
+    } else if (listRepairScopeRef.current) {
+      setListRepairScope(null);
+    }
+
+    const gen = sessionGenRef.current;
+    const requestId = nextId('lrdet');
+    const token: PageContextToken = {
+      tabId: context.tabId,
+      frameId: context.frameId,
+      documentId: context.documentId,
+      pageUrl: context.pageUrl,
+      requestId,
+      sessionGen: gen,
+    };
+    const opSeq = listRepairOpSeqRef.current + 1;
+    listRepairOpSeqRef.current = opSeq;
+    const templateId = draft.templateId;
+    setListRepairBusy(true);
+    setTemplateManageFeedback(null);
+    setListRepairClearFailed(false);
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'DETECT_LIST_FOR_REPAIR',
+        rule: draft.listContainer,
+        context: token,
+        messages: {
+          bannerHint: t('list.overlayBannerHint'),
+          cancel: t('fields.pickerCancel'),
+          sampleBadge: t('list.sampleBadge'),
+          ambiguousBadge: t('list.ambiguousBadge'),
+        },
+      });
+      const parsed = ListScopeResponseSchema.safeParse(raw);
+      const leftDraft =
+        activeViewRef.current.tab !== 'templates' ||
+        editingListTemplateDraftRef.current?.templateId !== templateId;
+      if (leftDraft || gen !== sessionGenRef.current || opSeq !== listRepairOpSeqRef.current) {
+        if (!parsed.success || (parsed.data.ok && parsed.data.status === 'detected')) {
+          chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: token }).catch(() => undefined);
+        }
+        return;
+      }
+      if (!parsed.success) {
+        chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: token }).catch(() => undefined);
+        setTemplateManageFeedback({ kind: 'error', message: t('list.errorDetectGeneric') });
+        return;
+      }
+      if (parsed.data.ok && parsed.data.snapshot) {
+        listRepairTokenRef.current = token;
+        setListRepairScope({
+          snapshot: parsed.data.snapshot,
+          sourceContext: token,
+          isStale: false,
+          isConfirmed: false,
+          partialScopeConfirmed: false,
+          staleCandidateIds: [],
+        });
+      } else if (parsed.data.status === 'container-missing') {
+        setTemplateManageFeedback({ kind: 'error', message: t('listTemplates.errorContainerMissing') });
+      } else if (parsed.data.status === 'container-ambiguous') {
+        setTemplateManageFeedback({ kind: 'error', message: t('listTemplates.errorContainerAmbiguous') });
+      } else if (parsed.data.status === 'container-structure-mismatch') {
+        setTemplateManageFeedback({ kind: 'error', message: t('listTemplates.errorContainerMismatch') });
+      } else if (parsed.data.status === 'no-matching-items') {
+        setTemplateManageFeedback({ kind: 'error', message: t('listTemplates.errorNoMatchingItems') });
+      } else if (parsed.data.status === 'stale-context') {
+        setIsContextStale(true);
+        setTemplateManageFeedback({ kind: 'error', message: t('fields.errorStale') });
+      } else if (parsed.data.status === 'permission-denied') {
+        setContext((prev) => (prev ? { ...prev, status: 'permission-denied' } : prev));
+        setTemplateManageFeedback({ kind: 'error', message: t('context.permissionDenied') });
+      } else {
+        chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: token }).catch(() => undefined);
+        setTemplateManageFeedback({ kind: 'error', message: t('list.errorDetectGeneric') });
+      }
+    } catch {
+      chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: token }).catch(() => undefined);
+      if (gen === sessionGenRef.current && opSeq === listRepairOpSeqRef.current) {
+        setTemplateManageFeedback({ kind: 'error', message: t('list.errorDetectGeneric') });
+      }
+    } finally {
+      if (gen === sessionGenRef.current && opSeq === listRepairOpSeqRef.current) {
+        setListRepairBusy(false);
+      }
+    }
+  };
+
+  const handleStepListRepairScope = async (direction: 'up' | 'down') => {
+    const current = listRepairScopeRef.current;
+    if (!current || current.isStale || current.isConfirmed || listRepairBusy) {
+      return;
+    }
+    const gen = sessionGenRef.current;
+    const opSeq = listRepairOpSeqRef.current + 1;
+    listRepairOpSeqRef.current = opSeq;
+    setListRepairBusy(true);
+    setTemplateManageFeedback(null);
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'STEP_LIST_SCOPE',
+        direction,
+        scopeSessionId: current.snapshot.scopeSessionId,
+        context: current.sourceContext,
+        messages: {
+          bannerHint: t('list.overlayBannerHint'),
+          cancel: t('fields.pickerCancel'),
+          sampleBadge: t('list.sampleBadge'),
+          ambiguousBadge: t('list.ambiguousBadge'),
+        },
+      });
+      if (gen !== sessionGenRef.current || opSeq !== listRepairOpSeqRef.current) {
+        return;
+      }
+      const parsed = ListScopeResponseSchema.safeParse(raw);
+      if (parsed.success && parsed.data.ok && parsed.data.snapshot) {
+        setListRepairScope({
+          snapshot: parsed.data.snapshot,
+          sourceContext: current.sourceContext,
+          isStale: false,
+          isConfirmed: false,
+          partialScopeConfirmed: false,
+          staleCandidateIds: [],
+        });
+        setEditingListTemplateDraft((prev) =>
+          prev ? { ...prev, fieldValidations: {}, validationsOutdated: true } : null,
+        );
+      } else if (parsed.success && parsed.data.status === 'no-parent') {
+        setTemplateManageFeedback({ kind: 'error', message: t('list.errorNoParent') });
+      } else if (parsed.success && parsed.data.status === 'no-child-history') {
+        setTemplateManageFeedback({ kind: 'error', message: t('list.errorNoChildHistory') });
+      } else if (parsed.success && parsed.data.status === 'stale-context') {
+        setListRepairScope((prev) => (prev ? { ...prev, isStale: true } : null));
+        setTemplateManageFeedback({ kind: 'error', message: t('fields.errorStale') });
+      } else {
+        setTemplateManageFeedback({ kind: 'error', message: t('list.errorDetectGeneric') });
+      }
+    } catch {
+      if (gen === sessionGenRef.current && opSeq === listRepairOpSeqRef.current) {
+        setTemplateManageFeedback({ kind: 'error', message: t('list.errorDetectGeneric') });
+      }
+    } finally {
+      if (gen === sessionGenRef.current && opSeq === listRepairOpSeqRef.current) {
+        setListRepairBusy(false);
+      }
+    }
+  };
+
+  const handleConfirmListRepairContainer = async () => {
+    const current = listRepairScopeRef.current;
+    const draft = editingListTemplateDraftRef.current;
+    if (!current || !draft || current.isStale || current.isConfirmed || listRepairBusy) {
+      return;
+    }
+    if (current.snapshot.truncated && !current.partialScopeConfirmed) {
+      return;
+    }
+    const includedIds = current.snapshot.candidates
+      .filter((c) => c.included)
+      .map((c) => c.candidateId);
+    const gen = sessionGenRef.current;
+    const opSeq = listRepairOpSeqRef.current + 1;
+    listRepairOpSeqRef.current = opSeq;
+    const templateId = draft.templateId;
+    setListRepairBusy(true);
+    setTemplateManageFeedback(null);
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'REVALIDATE_LIST_SCOPE',
+        scopeSessionId: current.snapshot.scopeSessionId,
+        includedIds,
+        confirmAndClearOverlay: true,
+        context: current.sourceContext,
+      });
+      if (
+        gen !== sessionGenRef.current ||
+        opSeq !== listRepairOpSeqRef.current ||
+        editingListTemplateDraftRef.current?.templateId !== templateId
+      ) {
+        return;
+      }
+      const parsed = ListScopeResponseSchema.safeParse(raw);
+      if (!parsed.success || !parsed.data.ok || parsed.data.status !== 'validated' || !parsed.data.snapshot) {
+        if (parsed.success && parsed.data.status === 'stale-candidates' && parsed.data.snapshot) {
+          setListRepairScope((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  snapshot: parsed.data.snapshot!,
+                  staleCandidateIds: parsed.data.invalidCandidateIds ?? [],
+                }
+              : null,
+          );
+        } else if (parsed.success && parsed.data.status === 'stale-context') {
+          setListRepairScope((prev) => (prev ? { ...prev, isStale: true } : null));
+          setTemplateManageFeedback({ kind: 'error', message: t('fields.errorStale') });
+        } else {
+          setTemplateManageFeedback({ kind: 'error', message: t('list.errorDetectGeneric') });
+        }
+        return;
+      }
+
+      const confirmedScope: ListTemplateRepairScope = {
+        snapshot: parsed.data.snapshot,
+        sourceContext: current.sourceContext,
+        isStale: false,
+        isConfirmed: true,
+        partialScopeConfirmed: current.partialScopeConfirmed,
+        staleCandidateIds: [],
+      };
+      setListRepairScope(confirmedScope);
+
+      const ruleRes = (await chrome.runtime.sendMessage({
+        type: 'BUILD_LIST_CONTAINER_RULE',
+        scopeSessionId: confirmedScope.snapshot.scopeSessionId,
+        context: confirmedScope.sourceContext,
+      })) as { ok?: boolean; status?: string; rule?: ListContainerRule };
+      if (
+        gen !== sessionGenRef.current ||
+        opSeq !== listRepairOpSeqRef.current ||
+        editingListTemplateDraftRef.current?.templateId !== templateId
+      ) {
+        return;
+      }
+      if (!ruleRes?.ok || !ruleRes.rule) {
+        const msg =
+          ruleRes?.status === 'fragile-container-unverifiable'
+            ? t('listTemplates.errorFragileUnverifiable')
+            : ruleRes?.status === 'sample-profile-truncated'
+              ? t('listTemplates.errorProfileTruncated')
+              : t('listTemplates.errorContainerFailed');
+        setTemplateManageFeedback({ kind: 'error', message: msg });
+        return;
+      }
+
+      // Explicit container repair confirmation always requires fresh field validation,
+      // even when the resulting container rule equals the previous rule.
+      setEditingListTemplateDraft((prev) =>
+        prev && prev.templateId === templateId
+          ? {
+              ...prev,
+              listContainer: ruleRes.rule!,
+              containerRepaired: true,
+              fieldValidations: {},
+              validationsOutdated: true,
+              confirmDiscard: false,
+            }
+          : prev,
+      );
+      setListRepairBusy(false);
+      await revalidateListDraftFields(confirmedScope);
+      return;
+    } catch {
+      if (gen === sessionGenRef.current && opSeq === listRepairOpSeqRef.current) {
+        setTemplateManageFeedback({ kind: 'error', message: t('list.errorDetectGeneric') });
+      }
+    } finally {
+      if (gen === sessionGenRef.current && opSeq === listRepairOpSeqRef.current) {
+        setListRepairBusy(false);
+      }
+    }
+  };
+
+  const resolveListTemplateFieldFromPick = async (
+    selectionRefId: string,
+    fieldId: string,
+    token: PageContextToken,
+  ) => {
+    const scope = listRepairScopeRef.current;
+    const draft = editingListTemplateDraftRef.current;
+    if (!scope || !draft || !scope.isConfirmed || scope.isStale) {
+      releaseSelectionRef(selectionRefId, token);
+      setTemplateManageFeedback({ kind: 'error', message: t('list.errorNotConfirmed') });
+      return;
+    }
+    const boundScopeId = scope.snapshot.scopeSessionId;
+    const templateId = draft.templateId;
+    const gen = sessionGenRef.current;
+    const opSeq = listRepairOpSeqRef.current + 1;
+    listRepairOpSeqRef.current = opSeq;
+    setListRepairBusy(true);
+    setTemplateManageFeedback(null);
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'RESOLVE_LIST_FIELD',
+        selectionRefId,
+        scopeSessionId: boundScopeId,
+        context: token,
+      });
+      if (
+        gen !== sessionGenRef.current ||
+        opSeq !== listRepairOpSeqRef.current ||
+        editingListTemplateDraftRef.current?.templateId !== templateId ||
+        listRepairScopeRef.current?.snapshot.scopeSessionId !== boundScopeId
+      ) {
+        return;
+      }
+      const parsed = ResolveListFieldResponseSchema.safeParse(raw);
+      if (!parsed.success) {
+        setEditingListTemplateDraft((prev) => {
+          if (!prev || prev.templateId !== templateId) return prev;
+          const next = { ...prev.fieldValidations };
+          delete next[fieldId];
+          return { ...prev, fieldValidations: next };
+        });
+        setTemplateManageFeedback({ kind: 'error', message: t('fields.errorGeneric') });
+        return;
+      }
+      if (
+        parsed.data.ok &&
+        parsed.data.status === 'selected' &&
+        parsed.data.selector &&
+        parsed.data.strategy
+      ) {
+        const nextPositionalChecks = (parsed.data.positionalChecks ?? []).map((c) => ({
+          parentSelector: c.parentSelector,
+          childTagPattern: c.childTagPattern,
+          ...(c.parentChildIndices ? { parentChildIndices: [...c.parentChildIndices] } : {}),
+        }));
+        const unsafeSelector = !isSafeRelativeSelector(parsed.data.selector);
+        const missingGuard =
+          selectorRequiresStructuralGuard(parsed.data.selector, parsed.data.strategy) &&
+          nextPositionalChecks.length === 0;
+        if (unsafeSelector || missingGuard) {
+          setEditingListTemplateDraft((prev) => {
+            if (!prev || prev.templateId !== templateId) return prev;
+            const next = { ...prev.fieldValidations };
+            delete next[fieldId];
+            return { ...prev, fieldValidations: next };
+          });
+          setTemplateManageFeedback({ kind: 'error', message: t('list.errorUnsafeSelector') });
+          return;
+        }
+        const fragileWarnings = (parsed.data.warnings ?? []).filter(
+          (w): w is 'fragile-selector' => w === 'fragile-selector',
+        );
+        // Preserve the existing stable field ID while writing the repaired rule into draft ONLY.
+        setEditingListTemplateDraft((prev) => {
+          if (!prev || prev.templateId !== templateId || !prev.fields.some((f) => f.id === fieldId)) {
+            return prev;
+          }
+          return {
+            ...prev,
+            confirmDiscard: false,
+            fields: prev.fields.map((f) =>
+              f.id === fieldId
+                ? {
+                    ...f,
+                    selector: parsed.data.selector!,
+                    strategy: parsed.data.strategy!,
+                    warnings: fragileWarnings,
+                    positionalChecks: nextPositionalChecks,
+                  }
+                : f,
+            ),
+            fieldValidations: {
+              ...prev.fieldValidations,
+              [fieldId]: {
+                fieldId,
+                status: 'ok',
+                matchCount: 1,
+                textPreview: parsed.data.textPreview ?? '',
+                linkUrl: parsed.data.linkUrl ?? null,
+                imageUrl: parsed.data.imageUrl ?? null,
+                warnings: fragileWarnings,
+              },
+            },
+          };
+        });
+      } else {
+        setEditingListTemplateDraft((prev) => {
+          if (!prev || prev.templateId !== templateId) return prev;
+          const next = { ...prev.fieldValidations };
+          delete next[fieldId];
+          return { ...prev, fieldValidations: next };
+        });
+        if (parsed.data.status === 'outside-sample-card') {
+          setTemplateManageFeedback({ kind: 'error', message: t('list.errorOutsideSampleCard') });
+        } else if (parsed.data.status === 'not-confirmed') {
+          setTemplateManageFeedback({ kind: 'error', message: t('list.errorNotConfirmed') });
+        } else if (parsed.data.status === 'stale-context') {
+          setListRepairScope((prev) => (prev ? { ...prev, isStale: true, isConfirmed: false } : null));
+          setTemplateManageFeedback({ kind: 'error', message: t('fields.errorStale') });
+        } else if (parsed.data.status === 'excluded-target') {
+          setTemplateManageFeedback({ kind: 'error', message: t('fields.warningExcludedTarget') });
+        } else {
+          setTemplateManageFeedback({ kind: 'error', message: t('list.errorUnsafeSelector') });
+        }
+      }
+    } catch {
+      if (gen === sessionGenRef.current && opSeq === listRepairOpSeqRef.current) {
+        setEditingListTemplateDraft((prev) => {
+          if (!prev || prev.templateId !== templateId) return prev;
+          const next = { ...prev.fieldValidations };
+          delete next[fieldId];
+          return { ...prev, fieldValidations: next };
+        });
+        setTemplateManageFeedback({ kind: 'error', message: t('fields.errorGeneric') });
+      }
+    } finally {
+      if (gen === sessionGenRef.current && opSeq === listRepairOpSeqRef.current) {
+        setListRepairBusy(false);
+      }
+    }
+  };
+  resolveListTemplateFieldFromPickRef.current = resolveListTemplateFieldFromPick;
+
+  const handleStartRepairListField = async (fieldId: string) => {
+    const scope = listRepairScopeRef.current;
+    const draft = editingListTemplateDraftRef.current;
+    if (
+      !scope ||
+      !draft ||
+      !scope.isConfirmed ||
+      scope.isStale ||
+      templateManageBusy ||
+      listRepairBusy ||
+      pickerBusy ||
+      saveLocked ||
+      fieldsSaveLocked ||
+      listSaveLocked ||
+      activeSelectionTokenRef.current ||
+      isContextStale ||
+      !context ||
+      context.status !== 'ready' ||
+      context.tabId === null ||
+      !context.pageUrl
+    ) {
+      return;
+    }
+
+    const field = draft.fields.find((f) => f.id === fieldId);
+    const gen = sessionGenRef.current;
+    const requestId = nextId('lrfsel');
+    const token: PageContextToken = {
+      tabId: context.tabId,
+      frameId: context.frameId,
+      documentId: context.documentId,
+      pageUrl: context.pageUrl,
+      requestId,
+      sessionGen: gen,
+    };
+
+    activeSelectionTokenRef.current = token;
+    activePickingFieldIdRef.current = null;
+    activePickerOwnerRef.current = 'list-template-field';
+    activeRepairTemplateIdRef.current = draft.templateId;
+    activeRepairFieldIdRef.current = null;
+    activeListRepairFieldIdRef.current = fieldId;
+    setSelectionCancelFailed(false);
+    setPickerBusy(true);
+    setTemplateManageFeedback(null);
+
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'START_SELECTION',
+        context: token,
+        messages: {
+          instruction: t('listTemplates.repairPickFieldHint', {
+            name: field?.name || t('fields.untitledField'),
+          }),
+          cancel: t('fields.pickerCancel'),
+          selectSpecific: t('fields.pickerSelectSpecific'),
+          unsupportedTarget: t('fields.pickerUnsupported'),
+          shadowRootUnsupported: t('fields.pickerShadowUnsupported'),
+          excludedTarget: t('fields.pickerExcluded'),
+        },
+      });
+      const parsed = SelectionActionResponseSchema.safeParse(raw);
+      const viewLeftRepair =
+        activeViewRef.current.tab !== 'templates' ||
+        editingListTemplateDraftRef.current?.templateId !== draft.templateId ||
+        activeListRepairFieldIdRef.current !== fieldId;
+      if (
+        viewLeftRepair ||
+        activeSelectionTokenRef.current?.requestId !== requestId ||
+        gen !== sessionGenRef.current
+      ) {
+        if (parsed.success && parsed.data.ok && parsed.data.status === 'active') {
+          chrome.runtime.sendMessage({ type: 'CANCEL_SELECTION', context: token }).catch(() => undefined);
+        }
+        return;
+      }
+      if (parsed.success && parsed.data.ok && parsed.data.status === 'active') {
+        setListRepairPickingFieldId(fieldId);
+      } else {
+        activeSelectionTokenRef.current = null;
+        activePickerOwnerRef.current = null;
+        activeRepairTemplateIdRef.current = null;
+        activeListRepairFieldIdRef.current = null;
+        setListRepairPickingFieldId(null);
+        setTemplateManageFeedback({ kind: 'error', message: t('fields.errorGeneric') });
+      }
+    } catch {
+      if (activeSelectionTokenRef.current?.requestId === requestId) {
+        activeSelectionTokenRef.current = null;
+        activePickerOwnerRef.current = null;
+        activeRepairTemplateIdRef.current = null;
+        activeListRepairFieldIdRef.current = null;
+        setListRepairPickingFieldId(null);
+        setTemplateManageFeedback({ kind: 'error', message: t('fields.errorGeneric') });
+      }
+    } finally {
+      if (gen === sessionGenRef.current) {
+        setPickerBusy(false);
+      }
+    }
   };
 
   const handleStartRepairSelector = async (fieldId: string) => {
@@ -2505,6 +3775,154 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   };
 
   const handleSaveTemplateDraft = async () => {
+    const listDraft = editingListTemplateDraft;
+    if (listDraft) {
+      if (
+        templateManageBusy ||
+        listRepairBusy ||
+        listRepairPickingContainer ||
+        listRepairPickingFieldId !== null ||
+        saveLocked ||
+        fieldsSaveLocked ||
+        listSaveLocked
+      ) {
+        return;
+      }
+      const normName = normalizeTemplateName(listDraft.name);
+      if (normName.length < 1 || normName.length > 120) {
+        setTemplateManageFeedback({ kind: 'error', message: t('templates.errorInvalidName') });
+        return;
+      }
+      const prefixCheck = normalizePathPrefix(listDraft.pathPrefix || undefined);
+      if (!prefixCheck.ok) {
+        setTemplateManageFeedback({ kind: 'error', message: t('templates.errorInvalidScope') });
+        return;
+      }
+      if (listDraft.fields.length === 0) {
+        setTemplateManageFeedback({ kind: 'error', message: t('templates.errorNoFields') });
+        return;
+      }
+      const original = templatesRef.current.find((tpl) => tpl.id === listDraft.templateId);
+      const pathChanged =
+        original !== undefined &&
+        (original.siteRule.pathPrefix ?? '') !== (prefixCheck.value ?? '');
+      if (pathChanged && !listDraft.pathScopeConfirmed) {
+        return;
+      }
+      if (listDraft.containerRepaired) {
+        const repairScope = listRepairScopeRef.current;
+        const allOk =
+          Boolean(repairScope && repairScope.isConfirmed && !repairScope.isStale) &&
+          !listDraft.validationsOutdated &&
+          listDraft.fields.every((f) => listDraft.fieldValidations[f.id]?.status === 'ok');
+        if (!allOk) {
+          setTemplateManageFeedback({
+            kind: 'error',
+            message: t('listTemplates.fieldValidationRequired'),
+          });
+          return;
+        }
+      }
+      if (
+        listDraft.fields.some((f) => {
+          const v = listDraft.fieldValidations[f.id];
+          return v !== undefined && v.status !== 'ok';
+        })
+      ) {
+        setTemplateManageFeedback({
+          kind: 'error',
+          message: t('listTemplates.fieldValidationRequired'),
+        });
+        return;
+      }
+
+      setTemplateManageBusy(true);
+      setTemplateManageFeedback(null);
+      try {
+        const raw = await chrome.runtime.sendMessage({
+          type: 'UPDATE_LIST_TEMPLATE',
+          payload: {
+            id: listDraft.templateId,
+            expectedRevision: listDraft.expectedRevision,
+            name: normName,
+            ...(prefixCheck.value ? { pathPrefix: prefixCheck.value } : {}),
+            listContainer: listDraft.listContainer,
+            fields: listDraft.fields.map((f) => ({
+              id: f.id,
+              name: normalizeTemplateFieldName(f.name),
+              selector: f.selector.trim(),
+              strategy: f.strategy,
+              extractionType: f.extractionType,
+              dataType: f.dataType,
+              ...(f.dataType === 'number' ? { numberLocale: f.numberLocale ?? 'en' } : {}),
+              warnings: f.warnings.filter((w): w is 'fragile-selector' => w === 'fragile-selector'),
+              positionalChecks: f.positionalChecks.map((c) => ({
+                parentSelector: c.parentSelector,
+                childTagPattern: c.childTagPattern,
+                ...(c.parentChildIndices ? { parentChildIndices: [...c.parentChildIndices] } : {}),
+              })),
+            })),
+          },
+        });
+        const parsed = UpdateTemplateResponseSchema.safeParse(raw);
+        if (!parsed.success) {
+          setTemplateManageFeedback({ kind: 'error', message: t('templates.errorUpdateFailed') });
+          return;
+        }
+        if (parsed.data.ok && parsed.data.status === 'saved' && parsed.data.template) {
+          const updated = parsed.data.template;
+          setTemplates((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+          setSelectedListTemplate((prev) =>
+            prev?.id === updated.id && updated.mode === 'list' ? updated : prev,
+          );
+          editingListTemplateDraftRef.current = null;
+          setEditingListTemplateDraft(null);
+          setPendingNavTab(null);
+          if (listRepairTokenRef.current) {
+            void handleClearListRepairScope();
+          } else {
+            setListRepairScope(null);
+          }
+          setTemplateManageFeedback({
+            kind: 'success',
+            message: t('templates.updatedStatus', { name: updated.name, rev: updated.revision }),
+          });
+          void refreshTemplates();
+        } else if (parsed.data.ok && parsed.data.status === 'no-changes') {
+          editingListTemplateDraftRef.current = null;
+          setEditingListTemplateDraft(null);
+          setPendingNavTab(null);
+          if (listRepairTokenRef.current) {
+            void handleClearListRepairScope();
+          } else {
+            setListRepairScope(null);
+          }
+          setTemplateManageFeedback({ kind: 'success', message: t('templates.noChangesStatus') });
+        } else if (parsed.data.status === 'revision-conflict') {
+          setTemplateManageFeedback({
+            kind: 'error',
+            message: t('templates.errorRevisionConflict'),
+            showRefresh: true,
+          });
+        } else if (parsed.data.status === 'name-conflict') {
+          setTemplateManageFeedback({ kind: 'error', message: t('templates.errorNameConflict') });
+        } else if (parsed.data.status === 'not-found') {
+          setTemplateManageFeedback({
+            kind: 'error',
+            message: t('templates.errorNotFound'),
+            showRefresh: true,
+          });
+        } else {
+          setTemplateManageFeedback({ kind: 'error', message: t('templates.errorUpdateFailed') });
+        }
+      } catch {
+        setTemplateManageFeedback({ kind: 'error', message: t('templates.errorUpdateFailed') });
+      } finally {
+        setTemplateManageBusy(false);
+      }
+      return;
+    }
+
     const draft = editingTemplateDraft;
     if (!draft || templateManageBusy || repairingFieldId !== null || saveLocked || fieldsSaveLocked) {
       return;
@@ -2603,6 +4021,32 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   };
 
   const handleRequestCancelEditTemplate = () => {
+    const listDraft = editingListTemplateDraft;
+    if (listDraft) {
+      if (isListTemplateDraftDirty(listDraft)) {
+        setPendingNavTab(null);
+        setEditingListTemplateDraft((prev) => (prev ? { ...prev, confirmDiscard: true } : null));
+        return;
+      }
+      if (
+        activeSelectionTokenRef.current &&
+        (activePickerOwnerRef.current === 'list-template-container' ||
+          activePickerOwnerRef.current === 'list-template-field')
+      ) {
+        void handleCancelSelection();
+      }
+      if (listRepairTokenRef.current) {
+        void handleClearListRepairScope();
+      } else {
+        setListRepairScope(null);
+      }
+      editingListTemplateDraftRef.current = null;
+      setEditingListTemplateDraft(null);
+      setTemplateManageFeedback(null);
+      setPendingNavTab(null);
+      return;
+    }
+
     const draft = editingTemplateDraft;
     if (!draft) {
       return;
@@ -2623,13 +4067,25 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
 
   const handleConfirmDiscardTemplateEdit = () => {
     const targetTab = pendingNavTab;
-    // Clear ref synchronously so in-flight START_SELECTION / late ELEMENT_SELECTED see the draft is gone.
+    // Clear refs synchronously so in-flight START_SELECTION / late responses see the draft is gone.
     editingTemplateDraftRef.current = null;
+    editingListTemplateDraftRef.current = null;
     setEditingTemplateDraft(null);
+    setEditingListTemplateDraft(null);
     setTemplateManageFeedback(null);
     setPendingNavTab(null);
-    if (activeSelectionTokenRef.current && activePickerOwnerRef.current === 'template-repair') {
+    if (
+      activeSelectionTokenRef.current &&
+      (activePickerOwnerRef.current === 'template-repair' ||
+        activePickerOwnerRef.current === 'list-template-container' ||
+        activePickerOwnerRef.current === 'list-template-field')
+    ) {
       void handleCancelSelection();
+    }
+    if (listRepairTokenRef.current) {
+      void handleClearListRepairScope();
+    } else {
+      setListRepairScope(null);
     }
     if (targetTab) {
       setActiveTab(targetTab);
@@ -2642,10 +4098,20 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const handleKeepEditingTemplate = () => {
     setPendingNavTab(null);
     setEditingTemplateDraft((prev) => (prev ? { ...prev, confirmDiscard: false } : null));
+    setEditingListTemplateDraft((prev) => (prev ? { ...prev, confirmDiscard: false } : null));
   };
 
   const handleRefreshTemplatesView = () => {
     const clearDraft = Boolean(templateManageFeedback?.showRefresh);
+    const listDraft = editingListTemplateDraft;
+    if (clearDraft && listDraft && isListTemplateDraftDirty(listDraft)) {
+      setDeletingTemplateId(null);
+      setPendingNavTab(null);
+      setTemplateManageFeedback((prev) => (prev ? { ...prev, showRefresh: false } : null));
+      setEditingListTemplateDraft((prev) => (prev ? { ...prev, confirmDiscard: true } : null));
+      void refreshTemplates();
+      return;
+    }
     const draft = editingTemplateDraft;
     if (clearDraft && draft && isTemplateDraftDirty(draft)) {
       // Never silently discard unsaved edits or rebase them onto a newer revision.
@@ -2658,11 +4124,23 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     }
     setTemplateManageFeedback(null);
     if (clearDraft) {
-      if (activeSelectionTokenRef.current && activePickerOwnerRef.current === 'template-repair') {
+      if (
+        activeSelectionTokenRef.current &&
+        (activePickerOwnerRef.current === 'template-repair' ||
+          activePickerOwnerRef.current === 'list-template-container' ||
+          activePickerOwnerRef.current === 'list-template-field')
+      ) {
         void handleCancelSelection();
       }
+      if (listRepairTokenRef.current) {
+        void handleClearListRepairScope();
+      } else {
+        setListRepairScope(null);
+      }
       editingTemplateDraftRef.current = null;
+      editingListTemplateDraftRef.current = null;
       setEditingTemplateDraft(null);
+      setEditingListTemplateDraft(null);
       setDeletingTemplateId(null);
       setPendingNavTab(null);
     }
@@ -2742,6 +4220,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         type: 'DETECT_LIST_SCOPE',
         selectionRefId,
         context: token,
+        purpose: 'manual',
         messages: {
           bannerHint: t('list.overlayBannerHint'),
           cancel: t('fields.pickerCancel'),
@@ -4163,16 +5642,28 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       setEditingTemplateDraft((prev) => (prev ? { ...prev, confirmDiscard: true } : null));
       return;
     }
+    if (
+      activeTab === 'templates' &&
+      editingListTemplateDraft &&
+      isListTemplateDraftDirty(editingListTemplateDraft)
+    ) {
+      setPendingNavTab(nextTab);
+      setEditingListTemplateDraft((prev) => (prev ? { ...prev, confirmDiscard: true } : null));
+      return;
+    }
     if (activeSelectionTokenRef.current) {
       void handleCancelSelection();
     }
     if (activeTab === 'extract' && activeListTokenRef.current) {
       void handleClearListOverlay(true);
     }
+    if (activeTab === 'templates' && listRepairTokenRef.current) {
+      void handleClearListRepairScope();
+    }
     setActiveTab(nextTab);
     if (nextTab === 'datasets') {
       void refreshDatasets();
-    } else if (nextTab === 'templates' && !editingTemplateDraft) {
+    } else if (nextTab === 'templates' && !editingTemplateDraft && !editingListTemplateDraft) {
       void refreshTemplates();
     }
   };
@@ -4821,10 +6312,22 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           templates={templates}
           loading={templatesLoading}
           busy={templateManageBusy || pickerBusy || busy}
-          saveLocked={saveLocked || fieldsSaveLocked}
+          saveLocked={saveLocked || fieldsSaveLocked || listSaveLocked}
           currentPageUrl={context?.status === 'ready' ? context.pageUrl : null}
-          canInteract={!isContextStale && context?.status === 'ready' && !saveLocked && !fieldsSaveLocked}
+          canInteract={
+            !isContextStale &&
+            context?.status === 'ready' &&
+            !saveLocked &&
+            !fieldsSaveLocked &&
+            !listSaveLocked
+          }
           editingDraft={editingTemplateDraft}
+          editingListDraft={editingListTemplateDraft}
+          listRepairScope={listRepairScope}
+          listRepairBusy={listRepairBusy}
+          listRepairPickingContainer={listRepairPickingContainer}
+          listRepairPickingFieldId={listRepairPickingFieldId}
+          listRepairClearFailed={listRepairClearFailed}
           repairingFieldId={repairingFieldId}
           deletingTemplateId={deletingTemplateId}
           feedback={templateManageFeedback}
@@ -4839,17 +6342,33 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           onConfirmDelete={(tpl) => void handleConfirmDeleteTemplate(tpl)}
           onUpdateDraftName={(name) => {
             setTemplateManageFeedback(null);
+            if (editingListTemplateDraftRef.current) {
+              setEditingListTemplateDraft((prev) => (prev ? { ...prev, name, confirmDiscard: false } : null));
+              return;
+            }
             setEditingTemplateDraft((prev) => (prev ? { ...prev, name, confirmDiscard: false } : null));
           }}
           onUpdateDraftPathPrefix={(pathPrefix) => {
             setTemplateManageFeedback(null);
+            if (editingListTemplateDraftRef.current) {
+              setEditingListTemplateDraft((prev) =>
+                prev ? { ...prev, pathPrefix, pathScopeConfirmed: false, confirmDiscard: false } : null,
+              );
+              return;
+            }
             setEditingTemplateDraft((prev) =>
               prev ? { ...prev, pathPrefix, pathScopeConfirmed: false, confirmDiscard: false } : null,
             );
           }}
-          onTogglePathScopeConfirm={(checked) =>
-            setEditingTemplateDraft((prev) => (prev ? { ...prev, pathScopeConfirmed: checked } : null))
-          }
+          onTogglePathScopeConfirm={(checked) => {
+            if (editingListTemplateDraftRef.current) {
+              setEditingListTemplateDraft((prev) =>
+                prev ? { ...prev, pathScopeConfirmed: checked } : null,
+              );
+              return;
+            }
+            setEditingTemplateDraft((prev) => (prev ? { ...prev, pathScopeConfirmed: checked } : null));
+          }}
           onAddDraftField={handleAddDraftField}
           onRenameDraftField={handleRenameDraftField}
           onUpdateDraftFieldType={handleUpdateDraftFieldType}
@@ -4861,6 +6380,20 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           onRequestCancelEdit={handleRequestCancelEditTemplate}
           onConfirmDiscardEdit={handleConfirmDiscardTemplateEdit}
           onKeepEditing={handleKeepEditingTemplate}
+          onStartRepairListContainer={() => void handleStartRepairListContainer()}
+          onCancelRepairListContainer={() => void handleCancelSelection()}
+          onDetectCurrentListContainer={() => void handleDetectCurrentListContainer()}
+          onStepListRepairScope={(direction) => void handleStepListRepairScope(direction)}
+          onToggleListRepairPartialConfirm={(checked) =>
+            setListRepairScope((prev) =>
+              prev ? { ...prev, partialScopeConfirmed: checked } : null,
+            )
+          }
+          onConfirmListRepairContainer={() => void handleConfirmListRepairContainer()}
+          onClearListRepairScope={() => void handleClearListRepairScope()}
+          onVerifyListDraftFields={() => void revalidateListDraftFields()}
+          onStartRepairListField={(fieldId) => void handleStartRepairListField(fieldId)}
+          onCancelRepairListField={() => void handleCancelSelection()}
         />
       )}
 

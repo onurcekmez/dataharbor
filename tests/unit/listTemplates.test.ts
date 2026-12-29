@@ -11,6 +11,7 @@ import {
   saveListBatch,
   saveListTemplate,
   saveTemplate,
+  updateListTemplate,
   updateTemplate,
 } from '../../src/storage/repository';
 import {
@@ -18,7 +19,10 @@ import {
   detectRepeatedCandidatesForRule,
   isSafeStructuralSignature,
 } from '../../src/core/extraction/listDetection';
-import { resolveRelativeFieldSelector } from '../../src/core/extraction/listExtraction';
+import {
+  resolveRelativeFieldSelector,
+  revalidateListFieldRules,
+} from '../../src/core/extraction/listExtraction';
 import { createListScopeOverlayController } from '../../src/browser/listScopeOverlay';
 import {
   ListTemplateSchema,
@@ -418,8 +422,32 @@ describe('Slice 4D.1 reusable list templates', () => {
         )
       ).ok,
     ).toBe(false);
-    expect((await duplicateTemplate({ id: lTpl.template!.id }, db)).ok).toBe(false);
-    expect((await deleteTemplate({ id: lTpl.template!.id, expectedRevision: 1 }, db)).ok).toBe(false);
+    // updateTemplate (Fields) still rejects list templates, and updateListTemplate rejects fields templates.
+    expect(
+      (
+        await updateListTemplate(
+          {
+            id: fTpl.template!.id,
+            expectedRevision: 1,
+            name: 'Wrong Mode',
+            listContainer: built.rule,
+            fields: [
+              {
+                id: 'ft-1',
+                name: 'Title',
+                selector: 'h3.title',
+                strategy: 'class',
+                extractionType: 'visible-text',
+                dataType: 'text',
+                warnings: [],
+                positionalChecks: [],
+              },
+            ],
+          },
+          db,
+        )
+      ).ok,
+    ).toBe(false);
 
     // saveFieldsRecord rejects list template provenance.
     expect(
@@ -756,5 +784,354 @@ describe('Slice 4D.1 reusable list templates', () => {
       expect(ext.missingCellCount).toBe(0);
       expect(ext.errorCellCount).toBe(0);
     }
+  });
+
+  it('supports list template update, duplicate, delete with revision checks, stable field IDs, and historical provenance intact', async () => {
+    document.body.innerHTML = `
+      <section id="jobs">
+        <article class="job-card"><h3 class="title">Frontend</h3><p class="company">Northwind</p></article>
+      </section>
+    `;
+    const container = document.querySelector('#jobs')!;
+    const sample = container.querySelector('.job-card')!;
+    const built = buildDurableContainerRule(container, sample, document);
+    if (!built.ok) throw new Error('expected rule');
+
+    const saved = await saveListTemplate(
+      {
+        name: 'Jobs List',
+        siteRule: { origin: 'https://example.com', pathPrefix: '/jobs' },
+        listContainer: built.rule,
+        fields: [
+          {
+            id: 'lt-stable-1',
+            name: 'Title',
+            selector: 'h3.title',
+            strategy: 'class',
+            extractionType: 'visible-text',
+            dataType: 'text',
+            warnings: [],
+            positionalChecks: [],
+          },
+        ],
+      },
+      db,
+    );
+    expect(saved.ok).toBe(true);
+    const tpl = saved.template as ListTemplate;
+
+    // Save a Fields template with the exact same name on the same site (list| key isolation).
+    const sameNameFields = await saveTemplate(
+      {
+        name: 'Jobs List',
+        siteRule: { origin: 'https://example.com', pathPrefix: '/jobs' },
+        fields: [
+          {
+            id: 'ft-1',
+            name: 'Title',
+            selector: 'h3.title',
+            selectorStrategy: 'class',
+            extractionType: 'visible-text',
+            dataType: 'text',
+            warnings: [],
+          },
+        ],
+      },
+      db,
+    );
+    expect(sameNameFields.ok).toBe(true);
+
+    // Save a list batch referencing rev 1.
+    const batch1 = await saveListBatch(
+      {
+        operationId: 'lop_4d2_1',
+        target: { kind: 'new', name: 'Jobs Dataset 4D2' },
+        title: 'Jobs',
+        columns: [{ id: 'lt-stable-1', name: 'Title', extractionType: 'visible-text', dataType: 'text' }],
+        rows: [
+          {
+            rowIndex: 0,
+            values: [{ fieldId: 'lt-stable-1', value: 'Frontend', status: 'ok', rawValue: null, warnings: [] }],
+            warnings: [],
+          },
+        ],
+        confirmedCount: 1,
+        skippedCount: 0,
+        warnings: [],
+        sanitizedUrl: 'https://example.com/jobs/1',
+        capturedAt: '2026-12-29T07:00:00.000Z',
+        template: { templateId: tpl.id, templateRevision: 1, templateName: tpl.name },
+      },
+      db,
+    );
+    expect(batch1.ok).toBe(true);
+
+    // No-op update must NOT bump revision.
+    const noop = await updateListTemplate(
+      {
+        id: tpl.id,
+        expectedRevision: 1,
+        name: 'Jobs List',
+        pathPrefix: '/jobs',
+        listContainer: tpl.listContainer,
+        fields: tpl.fields,
+      },
+      db,
+    );
+    expect(noop.ok).toBe(true);
+    expect(noop.status).toBe('no-changes');
+    expect(noop.template?.revision).toBe(1);
+
+    // Missing required positionalChecks on bare-tag leaf must fail validation.
+    const badGuard = await updateListTemplate(
+      {
+        id: tpl.id,
+        expectedRevision: 1,
+        name: 'Jobs List Updated',
+        pathPrefix: '/jobs',
+        listContainer: tpl.listContainer,
+        fields: [
+          {
+            id: 'lt-stable-1',
+            name: 'Title',
+            selector: 'h3',
+            strategy: 'nth-of-type',
+            extractionType: 'visible-text',
+            dataType: 'text',
+            warnings: ['fragile-selector'],
+            positionalChecks: [],
+          },
+        ],
+      },
+      db,
+    );
+    expect(badGuard.ok).toBe(false);
+    expect(badGuard.status).toBe('validation-error');
+
+    // Real update bumps revision to 2, keeps id/createdAt/origin/stable field ID.
+    const updated = await updateListTemplate(
+      {
+        id: tpl.id,
+        expectedRevision: 1,
+        name: 'Jobs List v2',
+        pathPrefix: '/jobs/open',
+        listContainer: tpl.listContainer,
+        fields: [
+          {
+            id: 'lt-stable-1',
+            name: 'Title',
+            selector: 'h3.title',
+            strategy: 'class',
+            extractionType: 'visible-text',
+            dataType: 'text',
+            warnings: [],
+            positionalChecks: [],
+          },
+        ],
+      },
+      db,
+    );
+    expect(updated.ok).toBe(true);
+    expect(updated.status).toBe('saved');
+    const rev2 = updated.template as ListTemplate;
+    expect(rev2.id).toBe(tpl.id);
+    expect(rev2.revision).toBe(2);
+    expect(rev2.createdAt).toBe(tpl.createdAt);
+    expect(rev2.siteRule).toEqual({ origin: 'https://example.com', pathPrefix: '/jobs/open' });
+    expect(rev2.fields[0]!.id).toBe('lt-stable-1');
+
+    // Stale expectedRevision returns revision-conflict without overwriting.
+    const stale = await updateListTemplate(
+      {
+        id: tpl.id,
+        expectedRevision: 1,
+        name: 'Should Fail',
+        pathPrefix: '/jobs',
+        listContainer: tpl.listContainer,
+        fields: tpl.fields,
+      },
+      db,
+    );
+    expect(stale.ok).toBe(false);
+    expect(stale.status).toBe('revision-conflict');
+    expect((await db.templates.get(tpl.id))?.name).toBe('Jobs List v2');
+
+    // Duplicate creates new ltpl_* ID at revision 1 with preserved stable field IDs & container rule.
+    const dup = await duplicateTemplate({ id: tpl.id }, db);
+    expect(dup.ok).toBe(true);
+    const copy = dup.template as ListTemplate;
+    expect(copy.id).not.toBe(tpl.id);
+    expect(copy.mode).toBe('list');
+    expect(copy.revision).toBe(1);
+    expect(copy.name).toBe('Jobs List v2 (copy)');
+    expect(copy.fields[0]!.id).toBe('lt-stable-1');
+    expect(copy.listContainer).toEqual(rev2.listContainer);
+
+    // Duplicate appends compatibly to the original dataset.
+    const batch2 = await saveListBatch(
+      {
+        operationId: 'lop_4d2_2',
+        target: { kind: 'existing', datasetId: batch1.dataset!.id },
+        title: 'Jobs 2',
+        columns: [{ id: 'lt-stable-1', name: 'Title', extractionType: 'visible-text', dataType: 'text' }],
+        rows: [
+          {
+            rowIndex: 0,
+            values: [{ fieldId: 'lt-stable-1', value: 'Backend', status: 'ok', rawValue: null, warnings: [] }],
+            warnings: [],
+          },
+        ],
+        confirmedCount: 1,
+        skippedCount: 0,
+        warnings: [],
+        sanitizedUrl: 'https://example.com/jobs/open/2',
+        capturedAt: '2026-12-29T07:05:00.000Z',
+        template: { templateId: copy.id, templateRevision: 1, templateName: copy.name },
+      },
+      db,
+    );
+    expect(batch2.ok).toBe(true);
+    expect(batch2.dataset?.recordCount).toBe(2);
+
+    // Delete with stale revision fails; correct revision deletes only template (records & provenance untouched).
+    expect((await deleteTemplate({ id: tpl.id, expectedRevision: 1 }, db)).status).toBe('revision-conflict');
+    expect((await deleteTemplate({ id: tpl.id, expectedRevision: 2 }, db)).status).toBe('deleted');
+    const recordsAfterDelete = (await listRecordsByDataset(batch1.dataset!.id, db)) as StoredListRecord[];
+    expect(recordsAfterDelete).toHaveLength(2);
+    expect(recordsAfterDelete.find((r) => r.batchOperationId === 'lop_4d2_1')?.template).toEqual({
+      templateId: tpl.id,
+      templateRevision: 1,
+      templateName: 'Jobs List',
+    });
+    expect(recordsAfterDelete.find((r) => r.batchOperationId === 'lop_4d2_2')?.template).toEqual({
+      templateId: copy.id,
+      templateRevision: 1,
+      templateName: copy.name,
+    });
+  });
+
+  it('revalidates relative list field rules strictly inside the confirmed sample card', () => {
+    document.body.innerHTML = `
+      <section>
+        <article class="product_pod">
+          <p class="star-rating One"></p>
+          <h3><a>Guide</a></h3>
+          <p class="price_color">19.99</p>
+          <span class="dup">A</span>
+          <span class="dup">B</span>
+          <span class="hidden-note" style="display: none">Hidden</span>
+        </article>
+      </section>
+    `;
+    const sample = document.querySelector('article.product_pod')!;
+    const h3LinkSel = resolveRelativeFieldSelector(
+      sample.querySelector('h3 > a')!,
+      sample,
+      'https://example.com/catalog',
+    );
+    expect(h3LinkSel.ok).toBe(true);
+
+    // Mutate only the non-target sibling presentation class to verify tolerance during revalidation.
+    sample.querySelector('.star-rating')!.className = 'star-rating Five';
+
+    const results = revalidateListFieldRules(
+      sample,
+      [
+        { id: 'f-self', name: 'Card', selector: ':self', strategy: 'self', extractionType: 'visible-text', dataType: 'text' },
+        { id: 'f-title', name: 'Title', selector: h3LinkSel.selector!, strategy: h3LinkSel.strategy!, extractionType: 'visible-text', dataType: 'text', positionalChecks: h3LinkSel.positionalChecks },
+        { id: 'f-price', name: 'Price', selector: 'p.price_color', strategy: 'class', extractionType: 'visible-text', dataType: 'number', numberLocale: 'en' },
+        { id: 'f-miss', name: 'Missing', selector: 'span.nope', strategy: 'class', extractionType: 'visible-text', dataType: 'text' },
+        { id: 'f-ambig', name: 'Ambig', selector: 'span.dup', strategy: 'class', extractionType: 'visible-text', dataType: 'text' },
+        { id: 'f-hid', name: 'Hidden', selector: 'span.hidden-note', strategy: 'class', extractionType: 'visible-text', dataType: 'text' },
+        { id: 'f-bad', name: 'Bad', selector: '#card-1', strategy: 'class', extractionType: 'visible-text', dataType: 'text' },
+        { id: 'f-pos', name: 'NoGuard', selector: 'h3 > a', strategy: 'nth-of-type', extractionType: 'visible-text', dataType: 'text', positionalChecks: [] },
+      ],
+      'https://example.com/catalog',
+    );
+
+    const byId = Object.fromEntries(results.map((r) => [r.fieldId, r]));
+    expect(byId['f-self']!.status).toBe('ok');
+    expect(byId['f-title']!.status).toBe('ok');
+    expect(byId['f-title']!.textPreview).toBe('Guide');
+    expect(byId['f-price']!.status).toBe('ok');
+    expect(byId['f-price']!.textPreview).toBe('19.99');
+    expect(byId['f-miss']!.status).toBe('missing');
+    expect(byId['f-ambig']!.status).toBe('ambiguous');
+    expect(byId['f-ambig']!.matchCount).toBe(2);
+    expect(byId['f-hid']!.status).toBe('excluded-target');
+    expect(byId['f-bad']!.status).toBe('invalid-selector');
+    expect(byId['f-pos']!.status).toBe('positional-mismatch');
+  });
+
+  it('enforces explicit repair scope purpose across stepping, rejects cross-purpose extraction/revalidation, and re-verifies sample parenting and confirmation', () => {
+    document.body.innerHTML = `
+      <section id="jobs">
+        <article class="job-card"><h3 class="title">Frontend</h3><p class="company">Northwind</p></article>
+        <article class="job-card"><h3 class="title">Backend</h3><p class="company">Harbor</p></article>
+      </section>
+    `;
+    const sample = document.querySelector('.job-card')!;
+    const company = sample.querySelector('.company')!;
+    const rules = [
+      { id: 'f1', name: 'Title', selector: 'h3.title', strategy: 'class' as const, extractionType: 'visible-text' as const, dataType: 'text' as const },
+    ];
+    const ctrl = createListScopeOverlayController({ onCancel: vi.fn() });
+
+    // 1. Ordinary manual scope MUST reject revalidateFields!
+    const manDet = ctrl.detect(sample, makeToken('man-iso'));
+    const manIds = manDet.snapshot!.candidates.map((c) => c.candidateId);
+    ctrl.revalidate(manDet.snapshot!.scopeSessionId, manIds, true);
+    expect(
+      ctrl.revalidateFields(manDet.snapshot!.scopeSessionId, rules, 'https://example.com/jobs').ok,
+    ).toBe(false);
+
+    // 2. Sample-based repair scope MUST preserve 'repair' purpose through STEP_LIST_SCOPE ('up').
+    const repDet = (
+      ctrl.detect as unknown as (
+        el: Element,
+        tok: PageContextToken,
+        msgs?: unknown,
+        purpose?: 'manual' | 'repair',
+      ) => ReturnType<typeof ctrl.detect>
+    )(company, makeToken('rep-iso'), undefined, 'repair');
+    expect(repDet.ok).toBe(true);
+    const stepped = ctrl.step('up', repDet.snapshot!.scopeSessionId, makeToken('rep-iso'));
+    expect(stepped.ok).toBe(true);
+    expect(stepped.snapshot!.itemTag).toBe('article');
+    const repIds = stepped.snapshot!.candidates.map((c) => c.candidateId);
+    ctrl.revalidate(stepped.snapshot!.scopeSessionId, repIds, true);
+
+    // Manual extraction MUST reject the repair scope!
+    expect(
+      ctrl.extractRows(stepped.snapshot!.scopeSessionId, repIds, rules, 'https://example.com/jobs', 'Jobs').status,
+    ).toBe('template-scope-mismatch');
+    // Template extraction MUST reject the repair scope!
+    expect(
+      ctrl.extractRowsForTemplate(
+        stepped.snapshot!.scopeSessionId,
+        repIds,
+        {
+          templateId: 'ltpl_1',
+          templateRevision: 1,
+          templateName: 'Jobs',
+          containerSelector: '#jobs',
+          containerStrategy: 'id',
+          containerWarnings: [],
+        },
+        rules,
+        'https://example.com/jobs',
+        'Jobs',
+      ).status,
+    ).toBe('template-scope-mismatch');
+    // Repair revalidation succeeds when sample is connected, visible, parented, and confirmed.
+    expect(
+      ctrl.revalidateFields(stepped.snapshot!.scopeSessionId, rules, 'https://example.com/jobs').ok,
+    ).toBe(true);
+
+    // Move sample outside container -> revalidateFields MUST fail closed!
+    document.body.appendChild(sample);
+    expect(
+      ctrl.revalidateFields(stepped.snapshot!.scopeSessionId, rules, 'https://example.com/jobs').ok,
+    ).toBe(false);
   });
 });

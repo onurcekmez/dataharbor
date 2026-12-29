@@ -4428,21 +4428,22 @@ describe('Quick Capture side panel UI', () => {
       ),
     ).toBe(false);
 
-    // Templates tab shows management buttons for Fields template ONLY, never for List template.
+    // Templates tab shows management buttons for both Fields and List templates.
     await act(async () => {
       getButton('Templates').click();
     });
     await flushPromises();
-    const listItems = Array.from(container.querySelectorAll('li.dh-result-row'));
+    const templatesSection = container.querySelector('section[aria-labelledby="dh-templates-heading"]')!;
+    const listItems = Array.from(templatesSection.querySelectorAll('li.dh-result-row'));
     const fieldsCard = listItems.find((li) => li.textContent?.includes('Detail Template'))!;
     const listCard = listItems.find((li) => li.textContent?.includes('List Jobs Template'))!;
     expect(fieldsCard.textContent).toContain('Edit');
     expect(fieldsCard.textContent).toContain('Duplicate');
     expect(fieldsCard.textContent).toContain('Delete');
     expect(listCard.textContent).toContain('List');
-    expect(listCard.textContent).not.toContain('Edit');
-    expect(listCard.textContent).not.toContain('Duplicate');
-    expect(listCard.textContent).not.toContain('Delete');
+    expect(listCard.textContent).toContain('Edit');
+    expect(listCard.textContent).toContain('Duplicate');
+    expect(listCard.textContent).toContain('Delete');
   });
 
   it('supports fresh-panel list template Detect -> Confirm -> Extract -> Save with zero manual fields', async () => {
@@ -5011,5 +5012,1154 @@ describe('Quick Capture side panel UI', () => {
       (btn) => btn.textContent?.trim() === 'Save as list template',
     );
     expect(saveTplButtons).toHaveLength(1);
+  });
+
+  it('repairs list template container and field selectors in draft only, blocks save until revalidated, preserves IDs, and guards discard/conflicts', async () => {
+    const listTpl = {
+      id: 'ltpl_repair_1',
+      schemaVersion: 1,
+      revision: 1,
+      name: 'Repairable List',
+      normalizedKey: 'list|https://example.com|/jobs|repairable list',
+      mode: 'list',
+      siteRule: { origin: 'https://example.com', pathPrefix: '/jobs' },
+      listContainer: {
+        selector: '#old-jobs',
+        strategy: 'id',
+        itemTag: 'article',
+        itemStableClasses: ['job-card'],
+        sampleProfile: { tagName: 'ARTICLE', childTagCounts: [['H3', 1]], maxDepth: 1, tableRow: null },
+        warnings: [],
+      },
+      fields: [
+        {
+          id: 'lt-role',
+          name: 'Role',
+          selector: 'h3.old-title',
+          strategy: 'class',
+          extractionType: 'visible-text',
+          dataType: 'text',
+          warnings: [],
+          positionalChecks: [],
+        },
+        {
+          id: 'lt-pay',
+          name: 'Pay',
+          selector: 'span.pay',
+          strategy: 'class',
+          extractionType: 'visible-text',
+          dataType: 'number',
+          numberLocale: 'en',
+          warnings: [],
+          positionalChecks: [],
+        },
+      ],
+      createdAt: '2026-12-29T07:00:00.000Z',
+      updatedAt: '2026-12-29T07:00:00.000Z',
+    };
+
+    const newContainerRule = {
+      selector: '#new-jobs',
+      strategy: 'id',
+      itemTag: 'article',
+      itemStableClasses: ['job-card'],
+      sampleProfile: { tagName: 'ARTICLE', childTagCounts: [['H3', 1]], maxDepth: 1, tableRow: null },
+      warnings: [],
+    };
+
+    const repairScopeSnapshot = {
+      scopeSessionId: 'lscope_rep_1',
+      parentSelector: '#new-jobs',
+      parentTag: 'section',
+      itemTag: 'article',
+      sampleCandidateId: 'lc_rep_1',
+      candidates: [
+        {
+          candidateId: 'lc_rep_1',
+          index: 0,
+          tagName: 'article',
+          textPreview: 'Engineer',
+          matchStatus: 'matched',
+          included: true,
+          score: 1,
+        },
+      ],
+      candidateCount: 1,
+      includedCount: 1,
+      ambiguousCount: 0,
+      hiddenSkippedCount: 0,
+      scannedSiblingCount: 1,
+      truncated: false,
+      scanLimitReason: null,
+      maxCandidates: 100,
+      maxSiblingsScanned: 500,
+      canStepUp: false,
+      canStepDown: false,
+      warnings: [],
+    };
+
+    let updateCalls = 0;
+    let lastUpdatePayload: {
+      id: string;
+      expectedRevision: number;
+      listContainer: { selector: string };
+      fields: Array<{ id: string; selector: string; positionalChecks: unknown[] }>;
+    } | null = null;
+    let updateStatus: 'revision-conflict' | 'saved' = 'revision-conflict';
+    const clearedTokens: Array<{ requestId?: string }> = [];
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: {
+        type: string;
+        requestId?: string;
+        sessionGen?: number;
+        context?: { requestId?: string };
+        payload?: typeof lastUpdatePayload;
+      }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 90,
+            frameId: 0,
+            documentId: 'doc-90',
+            pageUrl: 'https://example.com/jobs/list',
+            sanitizedUrl: 'https://example.com/jobs/list',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_TEMPLATES') {
+          return Promise.resolve({ ok: true, templates: [listTpl] });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'START_SELECTION') {
+          return Promise.resolve({ ok: true, status: 'active' });
+        }
+        if (msg.type === 'DETECT_LIST_SCOPE') {
+          return Promise.resolve({ ok: true, status: 'detected', snapshot: repairScopeSnapshot });
+        }
+        if (msg.type === 'REVALIDATE_LIST_SCOPE') {
+          return Promise.resolve({ ok: true, status: 'validated', snapshot: repairScopeSnapshot });
+        }
+        if (msg.type === 'BUILD_LIST_CONTAINER_RULE') {
+          return Promise.resolve({ ok: true, rule: newContainerRule });
+        }
+        if (msg.type === 'REVALIDATE_LIST_TEMPLATE_FIELDS') {
+          return Promise.resolve({
+            ok: true,
+            status: 'validated',
+            scopeSessionId: 'lscope_rep_1',
+            results: [
+              {
+                fieldId: 'lt-role',
+                status: 'missing',
+                matchCount: 0,
+                textPreview: '',
+                linkUrl: null,
+                imageUrl: null,
+                warnings: ['missing-match'],
+              },
+              {
+                fieldId: 'lt-pay',
+                status: 'ok',
+                matchCount: 1,
+                textPreview: '120000',
+                linkUrl: null,
+                imageUrl: null,
+                warnings: [],
+              },
+            ],
+          });
+        }
+        if (msg.type === 'RESOLVE_LIST_FIELD') {
+          return Promise.resolve({
+            ok: true,
+            status: 'selected',
+            selector: 'h3 > a',
+            strategy: 'nth-of-type',
+            tagName: 'a',
+            textPreview: 'Engineer',
+            linkUrl: null,
+            imageUrl: null,
+            warnings: ['fragile-selector'],
+            positionalChecks: [
+              { parentSelector: ':self', childTagPattern: 'H3', parentChildIndices: [] },
+            ],
+          });
+        }
+        if (msg.type === 'CLEAR_LIST_OVERLAY') {
+          if (msg.context) {
+            clearedTokens.push(msg.context);
+          }
+          return Promise.resolve({ ok: true, status: 'cleared' });
+        }
+        if (msg.type === 'UPDATE_LIST_TEMPLATE' && msg.payload) {
+          updateCalls += 1;
+          lastUpdatePayload = msg.payload;
+          if (updateStatus === 'revision-conflict') {
+            return Promise.resolve({
+              ok: false,
+              status: 'revision-conflict',
+              template: { ...listTpl, revision: 2 },
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 'saved',
+            template: {
+              ...listTpl,
+              revision: 2,
+              listContainer: newContainerRule,
+              fields: msg.payload.fields,
+            },
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    await act(async () => {
+      getButton('Templates').click();
+    });
+    await flushPromises();
+
+    // Open List template editor.
+    act(() => {
+      getButton('Edit').click();
+    });
+    expect(container.textContent).toContain('Edit list template');
+    expect(container.textContent).toContain('#old-jobs');
+
+    // Start container repair -> pick sample -> detect -> confirm container.
+    await act(async () => {
+      getButton('Repair container').click();
+    });
+    const startContainer = mockChrome.runtime.sendMessage.mock.calls.find(
+      (c) => (c[0] as { type: string }).type === 'START_SELECTION',
+    )![0] as { context: Record<string, unknown> };
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: startContainer.context,
+            preview: {
+              selectionRefId: 'ref_c1',
+              selector: 'article.job-card',
+              strategy: 'class',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'article',
+              textPreview: 'Engineer',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 90 }, frameId: 0, documentId: 'doc-90' },
+        ),
+      );
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Confirm container (1)').click();
+    });
+    await flushPromises();
+
+    // Container updated in draft ONLY (zero UPDATE_LIST_TEMPLATE calls yet).
+    expect(updateCalls).toBe(0);
+    expect(container.textContent).toContain('#new-jobs');
+    expect(container.textContent).toContain('Container updated in draft');
+    // Sample validation explicitly disclaims guaranteeing all rows.
+    expect(container.textContent).toContain('does not guarantee extraction success across every row');
+    expect(container.textContent).toContain('Not found in this sample card');
+    expect(container.textContent).toContain('Valid on sample card');
+    // Save MUST stay blocked while any field fails revalidation!
+    expect(getButton('Save changes').disabled).toBe(true);
+
+    // Repair failing field 'Role' inside confirmed sample card (preserves field ID 'lt-role' & regenerates positionalChecks!).
+    const roleCard = container.querySelector('[data-list-template-field-id="lt-role"]')!;
+    const repairRoleBtn = Array.from(roleCard.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Repair selector',
+    )!;
+    await act(async () => {
+      repairRoleBtn.click();
+    });
+    const startFieldCalls = mockChrome.runtime.sendMessage.mock.calls.filter(
+      (c) => (c[0] as { type: string }).type === 'START_SELECTION',
+    );
+    const fieldStart = startFieldCalls[1]![0] as { context: Record<string, unknown> };
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: fieldStart.context,
+            preview: {
+              selectionRefId: 'ref_f1',
+              selector: 'h3 > a',
+              strategy: 'nth-of-type',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'a',
+              textPreview: 'Engineer',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: ['fragile-selector'],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 90 }, frameId: 0, documentId: 'doc-90' },
+        ),
+      );
+    });
+    await flushPromises();
+
+    // Now all fields pass sample validation -> Save changes enabled!
+    expect(getButton('Save changes').disabled).toBe(false);
+
+    // Trigger revision-conflict: dirty draft and original expectedRevision MUST be preserved on Refresh!
+    await act(async () => {
+      getButton('Save changes').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('This template changed elsewhere. Refresh before saving your edits.');
+    act(() => {
+      const refreshBtn = Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent?.trim() === 'Refresh',
+      )!;
+      refreshBtn.click();
+    });
+    expect(container.textContent).toContain('Discard changes');
+    act(() => {
+      getButton('Keep editing').click();
+    });
+    expect(container.textContent).toContain('#new-jobs');
+
+    // Now simulate successful save -> UPDATE_LIST_TEMPLATE keeps stable field ID 'lt-role' & positionalChecks!
+    updateStatus = 'saved';
+    await act(async () => {
+      getButton('Save changes').click();
+    });
+    await flushPromises();
+    expect(lastUpdatePayload).not.toBeNull();
+    expect(lastUpdatePayload!.expectedRevision).toBe(1);
+    expect(lastUpdatePayload!.listContainer.selector).toBe('#new-jobs');
+    expect(lastUpdatePayload!.fields[0]!.id).toBe('lt-role');
+    expect(lastUpdatePayload!.fields[0]!.positionalChecks.length).toBe(1);
+    // Repair overlay was cleaned up after save.
+    expect(clearedTokens.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('clears list template repair overlay on dirty discard and renders Turkish localization without raw keys', async () => {
+    const listTpl = {
+      id: 'ltpl_tr_1',
+      schemaVersion: 1,
+      revision: 1,
+      name: 'TR Liste',
+      normalizedKey: 'list|https://example.com|/jobs|tr liste',
+      mode: 'list',
+      siteRule: { origin: 'https://example.com', pathPrefix: '/jobs' },
+      listContainer: {
+        selector: '#jobs',
+        strategy: 'id',
+        itemTag: 'article',
+        itemStableClasses: ['job-card'],
+        sampleProfile: { tagName: 'ARTICLE', childTagCounts: [['H3', 1]], maxDepth: 1, tableRow: null },
+        warnings: [],
+      },
+      fields: [
+        {
+          id: 'lt-1',
+          name: 'Role',
+          selector: 'h3.title',
+          strategy: 'class',
+          extractionType: 'visible-text',
+          dataType: 'text',
+          warnings: [],
+          positionalChecks: [],
+        },
+      ],
+      createdAt: '2026-12-29T07:00:00.000Z',
+      updatedAt: '2026-12-29T07:00:00.000Z',
+    };
+    const cleared: Array<{ requestId?: string }> = [];
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; context?: { requestId?: string } }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 91,
+            frameId: 0,
+            documentId: 'doc-91',
+            pageUrl: 'https://example.com/jobs/1',
+            sanitizedUrl: 'https://example.com/jobs/1',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_TEMPLATES') {
+          return Promise.resolve({ ok: true, templates: [listTpl] });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'DETECT_LIST_FOR_REPAIR') {
+          return Promise.resolve({
+            ok: true,
+            status: 'detected',
+            snapshot: {
+              scopeSessionId: 'lscope_tr_1',
+              parentSelector: '#jobs',
+              parentTag: 'section',
+              itemTag: 'article',
+              sampleCandidateId: 'lc_tr_1',
+              candidates: [
+                {
+                  candidateId: 'lc_tr_1',
+                  index: 0,
+                  tagName: 'article',
+                  textPreview: 'Dev',
+                  matchStatus: 'matched',
+                  included: true,
+                  score: 1,
+                },
+              ],
+              candidateCount: 1,
+              includedCount: 1,
+              ambiguousCount: 0,
+              hiddenSkippedCount: 0,
+              scannedSiblingCount: 1,
+              truncated: false,
+              scanLimitReason: null,
+              maxCandidates: 100,
+              maxSiblingsScanned: 500,
+              canStepUp: false,
+              canStepDown: false,
+              warnings: [],
+            },
+          });
+        }
+        if (msg.type === 'CLEAR_LIST_OVERLAY') {
+          if (msg.context) cleared.push(msg.context);
+          return Promise.resolve({ ok: true, status: 'cleared' });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      await initI18n('tr');
+      root.render(React.createElement(App, { initialLocale: 'tr' }));
+    });
+    await flushPromises();
+
+    await act(async () => {
+      getButton('Şablonlar').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Düzenle').click();
+    });
+    expect(container.textContent).toContain('Liste şablonunu düzenle');
+    expect(container.textContent).not.toContain('listTemplates.');
+
+    // Detect current container, dirty the draft by adding a field, switch tabs -> Discard must clear overlay.
+    await act(async () => {
+      getButton('Mevcut kapsayıcıyı tespit et').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Alan ekle').click();
+    });
+    expect(container.textContent).toContain('Sütun değişiklikleri');
+    await act(async () => {
+      getButton('Veri Setleri').click();
+    });
+    await act(async () => {
+      getButton('Değişiklikleri at').click();
+    });
+    await flushPromises();
+    expect(cleared.length).toBeGreaterThanOrEqual(1);
+    await act(async () => {
+      await initI18n('en');
+    });
+  });
+
+  it('sends purpose=repair on sample repair, invalidates previous validations on equal-rule container reconfirm, rejects mismatched/duplicate/missing/unexpected validation responses, and keeps metadata-only edits working offline', async () => {
+    const listTpl = {
+      id: 'ltpl_hard_1',
+      schemaVersion: 1,
+      revision: 1,
+      name: 'Hardened List',
+      normalizedKey: 'list|https://example.com|/jobs|hardened list',
+      mode: 'list',
+      siteRule: { origin: 'https://example.com', pathPrefix: '/jobs' },
+      listContainer: {
+        selector: '#jobs',
+        strategy: 'id',
+        itemTag: 'article',
+        itemStableClasses: ['job-card'],
+        sampleProfile: { tagName: 'ARTICLE', childTagCounts: [['H3', 1]], maxDepth: 1, tableRow: null },
+        warnings: [],
+      },
+      fields: [
+        {
+          id: 'lt-h1',
+          name: 'Role',
+          selector: 'h3.title',
+          strategy: 'class',
+          extractionType: 'visible-text',
+          dataType: 'text',
+          warnings: [],
+          positionalChecks: [],
+        },
+        {
+          id: 'lt-h2',
+          name: 'Pay',
+          selector: 'span.pay',
+          strategy: 'class',
+          extractionType: 'visible-text',
+          dataType: 'text',
+          warnings: [],
+          positionalChecks: [],
+        },
+      ],
+      createdAt: '2026-12-29T08:00:00.000Z',
+      updatedAt: '2026-12-29T08:00:00.000Z',
+    };
+
+    const snap = {
+      scopeSessionId: 'lscope_hard_1',
+      parentSelector: '#jobs',
+      parentTag: 'section',
+      itemTag: 'article',
+      sampleCandidateId: 'lc_h1',
+      candidates: [
+        {
+          candidateId: 'lc_h1',
+          index: 0,
+          tagName: 'article',
+          textPreview: 'Dev',
+          matchStatus: 'matched',
+          included: true,
+          score: 1,
+        },
+      ],
+      candidateCount: 1,
+      includedCount: 1,
+      ambiguousCount: 0,
+      hiddenSkippedCount: 0,
+      scannedSiblingCount: 1,
+      truncated: false,
+      scanLimitReason: null,
+      maxCandidates: 100,
+      maxSiblingsScanned: 500,
+      canStepUp: false,
+      canStepDown: false,
+      warnings: [],
+    };
+
+    let contextStatus: 'ready' | 'permission-denied' = 'ready';
+    let revalMode: 'ok' | 'bad-scope' | 'dup' | 'missing' | 'unexpected' | 'fail' = 'ok';
+    const detectPayloads: Array<{ purpose?: string }> = [];
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; purpose?: string }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: contextStatus,
+            tabId: contextStatus === 'ready' ? 92 : null,
+            frameId: 0,
+            documentId: contextStatus === 'ready' ? 'doc-92' : undefined,
+            pageUrl: contextStatus === 'ready' ? 'https://example.com/jobs/1' : null,
+            sanitizedUrl: contextStatus === 'ready' ? 'https://example.com/jobs/1' : null,
+            origin: contextStatus === 'ready' ? 'https://example.com' : null,
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_TEMPLATES') {
+          return Promise.resolve({ ok: true, templates: [listTpl] });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'START_SELECTION') {
+          return Promise.resolve({ ok: true, status: 'active' });
+        }
+        if (msg.type === 'DETECT_LIST_SCOPE') {
+          detectPayloads.push({ purpose: msg.purpose });
+          return Promise.resolve({ ok: true, status: 'detected', snapshot: snap });
+        }
+        if (msg.type === 'REVALIDATE_LIST_SCOPE') {
+          return Promise.resolve({ ok: true, status: 'validated', snapshot: snap });
+        }
+        if (msg.type === 'BUILD_LIST_CONTAINER_RULE') {
+          // Return the EXACT same rule as before!
+          return Promise.resolve({ ok: true, rule: listTpl.listContainer });
+        }
+        if (msg.type === 'REVALIDATE_LIST_TEMPLATE_FIELDS') {
+          if (revalMode === 'fail') {
+            return Promise.resolve({ ok: false, status: 'error' });
+          }
+          if (revalMode === 'bad-scope') {
+            return Promise.resolve({
+              ok: true,
+              status: 'validated',
+              scopeSessionId: 'WRONG_SCOPE',
+              results: [
+                { fieldId: 'lt-h1', status: 'ok', matchCount: 1, textPreview: 'A', linkUrl: null, imageUrl: null, warnings: [] },
+                { fieldId: 'lt-h2', status: 'ok', matchCount: 1, textPreview: 'B', linkUrl: null, imageUrl: null, warnings: [] },
+              ],
+            });
+          }
+          if (revalMode === 'dup') {
+            return Promise.resolve({
+              ok: true,
+              status: 'validated',
+              scopeSessionId: 'lscope_hard_1',
+              results: [
+                { fieldId: 'lt-h1', status: 'ok', matchCount: 1, textPreview: 'A', linkUrl: null, imageUrl: null, warnings: [] },
+                { fieldId: 'lt-h1', status: 'ok', matchCount: 1, textPreview: 'A', linkUrl: null, imageUrl: null, warnings: [] },
+              ],
+            });
+          }
+          if (revalMode === 'missing') {
+            return Promise.resolve({
+              ok: true,
+              status: 'validated',
+              scopeSessionId: 'lscope_hard_1',
+              results: [
+                { fieldId: 'lt-h1', status: 'ok', matchCount: 1, textPreview: 'A', linkUrl: null, imageUrl: null, warnings: [] },
+              ],
+            });
+          }
+          if (revalMode === 'unexpected') {
+            return Promise.resolve({
+              ok: true,
+              status: 'validated',
+              scopeSessionId: 'lscope_hard_1',
+              results: [
+                { fieldId: 'lt-h1', status: 'ok', matchCount: 1, textPreview: 'A', linkUrl: null, imageUrl: null, warnings: [] },
+                { fieldId: 'lt-h2', status: 'ok', matchCount: 1, textPreview: 'B', linkUrl: null, imageUrl: null, warnings: [] },
+                { fieldId: 'lt-extra', status: 'ok', matchCount: 1, textPreview: 'X', linkUrl: null, imageUrl: null, warnings: [] },
+              ],
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 'validated',
+            scopeSessionId: 'lscope_hard_1',
+            results: [
+              { fieldId: 'lt-h1', status: 'ok', matchCount: 1, textPreview: 'A', linkUrl: null, imageUrl: null, warnings: [] },
+              { fieldId: 'lt-h2', status: 'ok', matchCount: 1, textPreview: 'B', linkUrl: null, imageUrl: null, warnings: [] },
+            ],
+          });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    await act(async () => {
+      getButton('Templates').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Edit').click();
+    });
+
+    // Rename template (makes draft dirty).
+    const nameInput = container.querySelector('input.dh-input') as HTMLInputElement;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(nameInput, 'Hardened List Renamed');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+      nameInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    // 1. Sample-based container repair must pass purpose='repair' in DETECT_LIST_SCOPE.
+    await act(async () => {
+      getButton('Repair container').click();
+    });
+    const startCall = mockChrome.runtime.sendMessage.mock.calls.find(
+      (c) => (c[0] as { type: string }).type === 'START_SELECTION',
+    )![0] as { context: Record<string, unknown> };
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: startCall.context,
+            preview: {
+              selectionRefId: 'ref_h1',
+              selector: 'article.job-card',
+              strategy: 'class',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'article',
+              textPreview: 'Dev',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 92 }, frameId: 0, documentId: 'doc-92' },
+        ),
+      );
+    });
+    await flushPromises();
+    expect(detectPayloads[0]?.purpose).toBe('repair');
+
+    // 2. Confirm container with identical rule & failing validation -> Save MUST be blocked!
+    revalMode = 'fail';
+    await act(async () => {
+      getButton('Confirm container (1)').click();
+    });
+    await flushPromises();
+    expect(getButton('Save changes').disabled).toBe(true);
+
+    // 3. Valid revalidation enables Save changes.
+    revalMode = 'ok';
+    await act(async () => {
+      getButton('Verify fields on sample').click();
+    });
+    await flushPromises();
+    expect(getButton('Save changes').disabled).toBe(false);
+
+    // 4. Each invalid response shape (bad-scope, dup, missing, unexpected) MUST clear previous ok validations and block Save!
+    for (const mode of ['bad-scope', 'dup', 'missing', 'unexpected'] as const) {
+      revalMode = 'ok';
+      await act(async () => {
+        getButton('Verify fields on sample').click();
+      });
+      await flushPromises();
+      expect(getButton('Save changes').disabled).toBe(false);
+
+      revalMode = mode;
+      await act(async () => {
+        getButton('Verify fields on sample').click();
+      });
+      await flushPromises();
+      expect(getButton('Save changes').disabled).toBe(true);
+    }
+
+    // 5. Metadata-only edit works even when page permission is denied (no container repair).
+    contextStatus = 'permission-denied';
+    await act(async () => {
+      getButton('Close').click();
+    });
+    await act(async () => {
+      getButton('Discard changes').click();
+    });
+    await flushPromises();
+    const editBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Edit',
+    )!;
+    act(() => {
+      editBtn.click();
+    });
+    const metaInput = container.querySelector('input.dh-input') as HTMLInputElement;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(metaInput, 'Offline Rename');
+      metaInput.dispatchEvent(new Event('input', { bubbles: true }));
+      metaInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(getButton('Save changes').disabled).toBe(false);
+  });
+
+  it('sends purpose=manual in manual List flow (detect -> step -> confirm -> field pick -> extract) and clears prior ok validation when field repair IPC rejects', async () => {
+    const manualSnap = {
+      scopeSessionId: 'lscope_man_reg_1',
+      parentSelector: 'ol.catalog_grid',
+      parentTag: 'ol',
+      itemTag: 'article',
+      sampleCandidateId: 'lc_mr1',
+      candidates: [
+        {
+          candidateId: 'lc_mr1',
+          index: 0,
+          tagName: 'article',
+          textPreview: 'Book 1',
+          matchStatus: 'matched',
+          included: true,
+          score: 1,
+        },
+      ],
+      candidateCount: 1,
+      includedCount: 1,
+      ambiguousCount: 0,
+      hiddenSkippedCount: 0,
+      scannedSiblingCount: 1,
+      truncated: false,
+      scanLimitReason: null,
+      maxCandidates: 100,
+      maxSiblingsScanned: 500,
+      canStepUp: true,
+      canStepDown: false,
+      warnings: [],
+      purpose: 'manual',
+    };
+
+    const listTpl = {
+      id: 'ltpl_rej_1',
+      schemaVersion: 1,
+      revision: 1,
+      name: 'Reject Check Template',
+      normalizedKey: 'list|https://example.com|/catalog|reject check template',
+      mode: 'list',
+      siteRule: { origin: 'https://example.com', pathPrefix: '/catalog' },
+      listContainer: {
+        selector: 'ol.catalog_grid',
+        strategy: 'class',
+        itemTag: 'article',
+        itemStableClasses: ['product_pod'],
+        sampleProfile: { tagName: 'ARTICLE', childTagCounts: [['P', 1]], maxDepth: 1, tableRow: null },
+        warnings: [],
+      },
+      fields: [
+        {
+          id: 'lt-price',
+          name: 'Price',
+          selector: 'p.price_color',
+          strategy: 'class',
+          extractionType: 'visible-text',
+          dataType: 'text',
+          warnings: [],
+          positionalChecks: [],
+        },
+      ],
+      createdAt: '2026-12-29T10:00:00.000Z',
+      updatedAt: '2026-12-29T10:00:00.000Z',
+    };
+
+    let rejectResolve = false;
+    let extractedManual = false;
+    const detectPurposes: Array<{ purpose?: string; context?: { requestId?: string } }> = [];
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: {
+        type: string;
+        requestId?: string;
+        sessionGen?: number;
+        purpose?: string;
+        scopeSessionId?: string;
+        context?: { requestId?: string };
+      }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 95,
+            frameId: 0,
+            documentId: 'doc-95',
+            pageUrl: 'https://example.com/catalog/page-1',
+            sanitizedUrl: 'https://example.com/catalog/page-1',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_TEMPLATES') {
+          return Promise.resolve({ ok: true, templates: [listTpl] });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'START_SELECTION') {
+          return Promise.resolve({ ok: true, status: 'active' });
+        }
+        if (msg.type === 'DETECT_LIST_SCOPE') {
+          detectPurposes.push({ purpose: msg.purpose, context: msg.context });
+          return Promise.resolve({ ok: true, status: 'detected', snapshot: manualSnap });
+        }
+        if (msg.type === 'STEP_LIST_SCOPE') {
+          return Promise.resolve({ ok: true, status: 'detected', snapshot: { ...manualSnap, canStepUp: false } });
+        }
+        if (msg.type === 'DETECT_LIST_FOR_REPAIR') {
+          return Promise.resolve({
+            ok: true,
+            status: 'detected',
+            snapshot: { ...manualSnap, scopeSessionId: 'lscope_rep_rej_1', purpose: 'repair' },
+          });
+        }
+        if (msg.type === 'REVALIDATE_LIST_SCOPE') {
+          const scopeSessionId = msg.scopeSessionId ?? 'lscope_man_reg_1';
+          return Promise.resolve({
+            ok: true,
+            status: 'validated',
+            snapshot: {
+              ...manualSnap,
+              scopeSessionId,
+              purpose: scopeSessionId === 'lscope_rep_rej_1' ? 'repair' : 'manual',
+            },
+          });
+        }
+        if (msg.type === 'BUILD_LIST_CONTAINER_RULE') {
+          return Promise.resolve({ ok: true, rule: listTpl.listContainer });
+        }
+        if (msg.type === 'REVALIDATE_LIST_TEMPLATE_FIELDS') {
+          return Promise.resolve({
+            ok: true,
+            status: 'validated',
+            scopeSessionId: 'lscope_rep_rej_1',
+            results: [
+              {
+                fieldId: 'lt-price',
+                status: 'ok',
+                matchCount: 1,
+                textPreview: '19.99',
+                linkUrl: null,
+                imageUrl: null,
+                warnings: [],
+              },
+            ],
+          });
+        }
+        if (msg.type === 'RESOLVE_LIST_FIELD') {
+          if (rejectResolve) {
+            return Promise.reject(new Error('ipc-disconnected'));
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 'selected',
+            selector: 'p.price_color',
+            strategy: 'class',
+            tagName: 'p',
+            textPreview: '19.99',
+            linkUrl: null,
+            imageUrl: null,
+            warnings: [],
+            positionalChecks: [],
+          });
+        }
+        if (msg.type === 'EXTRACT_LIST_ROWS') {
+          extractedManual = true;
+          return Promise.resolve({
+            ok: true,
+            status: 'extracted',
+            snapshot: {
+              scopeSessionId: 'lscope_man_reg_1',
+              pageTitle: 'Catalog',
+              sanitizedUrl: 'https://example.com/catalog/page-1',
+              fields: [{ id: 'f1', name: 'Field 1', extractionType: 'visible-text', dataType: 'text' }],
+              rows: [
+                {
+                  rowId: 'lc_mr1',
+                  index: 0,
+                  status: 'ok',
+                  cells: [
+                    {
+                      fieldId: 'f1',
+                      name: 'Field 1',
+                      extractionType: 'visible-text',
+                      dataType: 'text',
+                      status: 'ok',
+                      matchCount: 1,
+                      value: '19.99',
+                      rawValue: null,
+                      warnings: [],
+                    },
+                  ],
+                },
+              ],
+              confirmedCount: 1,
+              extractedRowCount: 1,
+              skippedRowCount: 0,
+              missingCellCount: 0,
+              errorCellCount: 0,
+              totalChars: 5,
+              maxTotalChars: 100000,
+              maxFieldChars: 10000,
+              truncated: false,
+              warnings: [],
+              extractedAt: '2026-12-29T10:05:00.000Z',
+            },
+          });
+        }
+        if (msg.type === 'CLEAR_LIST_OVERLAY') {
+          return Promise.resolve({ ok: true, status: 'cleared' });
+        }
+        return Promise.resolve({ ok: false, status: 'error' });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    // 1. Manual List flow: detect MUST send purpose='manual', and step -> confirm -> pick -> extract succeeds.
+    await act(async () => {
+      getButton('List').click();
+    });
+    await act(async () => {
+      getButton('Pick sample item').click();
+    });
+    const manStart = mockChrome.runtime.sendMessage.mock.calls.find(
+      (c) => (c[0] as { type: string }).type === 'START_SELECTION',
+    )![0] as { context: Record<string, unknown> };
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: manStart.context,
+            preview: {
+              selectionRefId: 'ref_mr1',
+              selector: 'p.price_color',
+              strategy: 'class',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'p',
+              textPreview: '19.99',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 95 }, frameId: 0, documentId: 'doc-95' },
+        ),
+      );
+    });
+    await flushPromises();
+    expect(detectPurposes[0]?.purpose).toBe('manual');
+
+    await act(async () => {
+      getButton('Parent level ↑').click();
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Confirm scope (1)').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Add field').click();
+    });
+    await act(async () => {
+      getButton('Pick element').click();
+    });
+    const fieldStart = mockChrome.runtime.sendMessage.mock.calls.filter(
+      (c) => (c[0] as { type: string }).type === 'START_SELECTION',
+    )[1]![0] as { context: Record<string, unknown> };
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: fieldStart.context,
+            preview: {
+              selectionRefId: 'ref_mf1',
+              selector: 'p.price_color',
+              strategy: 'class',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'p',
+              textPreview: '19.99',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 95 }, frameId: 0, documentId: 'doc-95' },
+        ),
+      );
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    await flushPromises();
+    expect(extractedManual).toBe(true);
+
+    // 2. Template field repair IPC rejection clears previous ok validation and blocks Save changes.
+    await act(async () => {
+      getButton('Templates').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Edit').click();
+    });
+    // Make draft dirty so Save changes is enabled once all fields pass sample validation.
+    const editNameInput = container.querySelector(
+      'section[aria-labelledby="dh-list-template-edit-heading"] input.dh-input',
+    ) as HTMLInputElement;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(editNameInput, 'Reject Check Template v2');
+      editNameInput.dispatchEvent(new Event('input', { bubbles: true }));
+      editNameInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => {
+      getButton('Detect current container').click();
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Confirm container (1)').click();
+    });
+    await flushPromises();
+    expect(getButton('Save changes').disabled).toBe(false);
+
+    rejectResolve = true;
+    await act(async () => {
+      getButton('Repair selector').click();
+    });
+    const repFieldStart = mockChrome.runtime.sendMessage.mock.calls.filter(
+      (c) => (c[0] as { type: string }).type === 'START_SELECTION',
+    )[2]![0] as { context: Record<string, unknown> };
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: repFieldStart.context,
+            preview: {
+              selectionRefId: 'ref_rf1',
+              selector: 'p.price_color',
+              strategy: 'class',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'p',
+              textPreview: '19.99',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 95 }, frameId: 0, documentId: 'doc-95' },
+        ),
+      );
+    });
+    await flushPromises();
+    expect(getButton('Save changes').disabled).toBe(true);
+    // Also confirm manual flow sent no repair purpose.
+    expect(detectPurposes).toHaveLength(1);
+    expect(detectPurposes[0]?.purpose).toBe('manual');
   });
 });

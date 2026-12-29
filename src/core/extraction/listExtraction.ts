@@ -1292,3 +1292,173 @@ export function extractListRows(
     extractedAt,
   };
 }
+
+export type ListFieldValidationStatus =
+  | 'ok'
+  | 'missing'
+  | 'ambiguous'
+  | 'invalid-selector'
+  | 'positional-mismatch'
+  | 'excluded-target';
+
+export interface ListFieldValidationItem {
+  fieldId: string;
+  status: ListFieldValidationStatus;
+  matchCount: number;
+  textPreview: string;
+  linkUrl: string | null;
+  imageUrl: string | null;
+  warnings: string[];
+}
+
+/**
+ * Revalidates existing relative list field rules strictly inside a confirmed sample card.
+ * Never mutates the rules or host DOM; reports per-field status and privacy-filtered previews.
+ */
+export function revalidateListFieldRules(
+  sampleRoot: Element,
+  fields: ReadonlyArray<ListFieldRule>,
+  baseUrl: string,
+): ListFieldValidationItem[] {
+  const win = sampleRoot.ownerDocument.defaultView;
+  const results: ListFieldValidationItem[] = [];
+
+  for (const field of fields) {
+    if (!isSafeRelativeSelector(field.selector)) {
+      results.push({
+        fieldId: field.id,
+        status: 'invalid-selector',
+        matchCount: 0,
+        textPreview: '',
+        linkUrl: null,
+        imageUrl: null,
+        warnings: ['unsafe-relative-selector'],
+      });
+      continue;
+    }
+
+    if (field.selector.trim() === SELF_RELATIVE_SELECTOR) {
+      if (isNodeExcludedInLiveDom(sampleRoot, win)) {
+        results.push({
+          fieldId: field.id,
+          status: 'excluded-target',
+          matchCount: 0,
+          textPreview: '',
+          linkUrl: null,
+          imageUrl: null,
+          warnings: ['excluded-target'],
+        });
+        continue;
+      }
+      const preview = getPreviewForListElement(sampleRoot, baseUrl);
+      results.push({
+        fieldId: field.id,
+        status: 'ok',
+        matchCount: 1,
+        textPreview: preview.textPreview,
+        linkUrl: preview.linkUrl,
+        imageUrl: preview.imageUrl,
+        warnings: preview.warnings,
+      });
+      continue;
+    }
+
+    const requiresPositionalGuard = selectorRequiresStructuralGuard(
+      field.selector,
+      field.strategy,
+    );
+    if (requiresPositionalGuard && (!field.positionalChecks || field.positionalChecks.length === 0)) {
+      results.push({
+        fieldId: field.id,
+        status: 'positional-mismatch',
+        matchCount: 0,
+        textPreview: '',
+        linkUrl: null,
+        imageUrl: null,
+        warnings: ['positional-structure-mismatch'],
+      });
+      continue;
+    }
+
+    const check = validateSelectorStrictlyWithinRoot(field.selector, sampleRoot);
+    if (check.status === 'invalid') {
+      results.push({
+        fieldId: field.id,
+        status: 'invalid-selector',
+        matchCount: 0,
+        textPreview: '',
+        linkUrl: null,
+        imageUrl: null,
+        warnings: ['invalid-selector-syntax'],
+      });
+      continue;
+    }
+    if (check.status === 'missing') {
+      const drifted =
+        requiresPositionalGuard && !checkPositionalStructure(sampleRoot, field.positionalChecks, true);
+      results.push({
+        fieldId: field.id,
+        status: drifted ? 'positional-mismatch' : 'missing',
+        matchCount: 0,
+        textPreview: '',
+        linkUrl: null,
+        imageUrl: null,
+        warnings: [drifted ? 'positional-structure-mismatch' : 'missing-match'],
+      });
+      continue;
+    }
+    if (check.status === 'ambiguous') {
+      results.push({
+        fieldId: field.id,
+        status: 'ambiguous',
+        matchCount: check.matchCount,
+        textPreview: '',
+        linkUrl: null,
+        imageUrl: null,
+        warnings: ['multiple-matches'],
+      });
+      continue;
+    }
+
+    const matched = check.matchedElement!;
+    if (!checkPositionalStructure(sampleRoot, field.positionalChecks, requiresPositionalGuard, matched)) {
+      results.push({
+        fieldId: field.id,
+        status: 'positional-mismatch',
+        matchCount: 1,
+        textPreview: '',
+        linkUrl: null,
+        imageUrl: null,
+        warnings: ['positional-structure-mismatch'],
+      });
+      continue;
+    }
+    if (isNodeExcludedInLiveDom(matched, win)) {
+      results.push({
+        fieldId: field.id,
+        status: 'excluded-target',
+        matchCount: 1,
+        textPreview: '',
+        linkUrl: null,
+        imageUrl: null,
+        warnings: ['excluded-target'],
+      });
+      continue;
+    }
+
+    const preview = getPreviewForListElement(matched, baseUrl);
+    results.push({
+      fieldId: field.id,
+      status: 'ok',
+      matchCount: 1,
+      textPreview: preview.textPreview,
+      linkUrl: preview.linkUrl,
+      imageUrl: preview.imageUrl,
+      warnings: Array.from(
+        new Set([...preview.warnings, ...(field.warnings ?? []).filter((w) => w === 'fragile-selector')]),
+      ),
+    });
+  }
+
+  return results;
+}

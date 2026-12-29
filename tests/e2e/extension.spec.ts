@@ -1558,12 +1558,329 @@ test('background list scope detects job cards, renders Shadow DOM overlay, valid
         return chrome.runtime.sendMessage({ type: 'LIST_TEMPLATES' });
       });
       expect(tplsAfterRestart.templates.some((t: { mode: string; name: string }) => t.mode === 'list' && t.name === 'E2E Jobs List Template')).toBe(true);
-      // Open Datasets tab in UI and verify list dataset & rows render.
+      // Open Templates tab in UI and test Slice 4D.2 list template management (Duplicate, Update rev 2, Repair revalidation, Delete).
+      await panel2.getByRole('button', { name: 'Templates' }).click();
+      const origItem = panel2.locator('li.dh-result-row', { hasText: 'E2E Jobs List Template' });
+      await expect(origItem).toBeVisible();
+      await expect(origItem.getByRole('button', { name: 'Edit' })).toBeVisible();
+      await origItem.getByRole('button', { name: 'Duplicate' }).click();
+      const dupItem = panel2.locator('li.dh-result-row', { hasText: 'E2E Jobs List Template (copy)' });
+      await expect(dupItem).toBeVisible();
+      await expect(dupItem.getByText('rev 1')).toBeVisible();
+
+      // Update original template to rev 2 via UPDATE_LIST_TEMPLATE and confirm revision bump + stable field ID.
+      const originalTpl = tplsAfterRestart.templates.find(
+        (t: { mode: string; name: string }) => t.mode === 'list' && t.name === 'E2E Jobs List Template',
+      );
+      const updRes = await panel2.evaluate(async (tpl) => {
+        return chrome.runtime.sendMessage({
+          type: 'UPDATE_LIST_TEMPLATE',
+          payload: {
+            id: tpl.id,
+            expectedRevision: tpl.revision,
+            name: 'E2E Jobs List Template Renamed',
+            ...(tpl.siteRule.pathPrefix ? { pathPrefix: tpl.siteRule.pathPrefix } : {}),
+            listContainer: tpl.listContainer,
+            fields: tpl.fields,
+          },
+        });
+      }, originalTpl);
+      expect(updRes.ok, JSON.stringify(updRes)).toBe(true);
+      expect(updRes.template.revision).toBe(2);
+      expect(updRes.template.fields[0].id).toBe(originalTpl.fields[0].id);
+
+      // Re-open the fixture page in Chromium and verify DETECT_LIST_FOR_REPAIR + REVALIDATE_LIST_TEMPLATE_FIELDS.
+      const repairPage = await reopened.newPage();
+      await repairPage.goto(`${server.url}/jobs`);
+      await repairPage.bringToFront();
+      const repairTabId = await sw2.evaluate(async (targetUrl: string) => {
+        const tabs = await chrome.tabs.query({ url: targetUrl });
+        return tabs[0]?.id ?? -1;
+      }, `${server.url}/jobs`);
+      await sw2.evaluate(async (id: number) => {
+        await chrome.tabs.update(id, { active: true });
+      }, repairTabId);
+      const repairCtx = {
+        tabId: repairTabId,
+        frameId: 0,
+        pageUrl: `${server.url}/jobs`,
+        requestId: 'e2e-list-repair-1',
+        sessionGen: 1,
+      };
+      const repDetect = await panel2.evaluate(
+        async ({ ctx, rule }) => {
+          return chrome.runtime.sendMessage({
+            type: 'DETECT_LIST_FOR_REPAIR',
+            rule,
+            context: ctx,
+          });
+        },
+        { ctx: repairCtx, rule: updRes.template.listContainer },
+      );
+      expect(repDetect.ok, JSON.stringify(repDetect)).toBe(true);
+      const repConfirm = await panel2.evaluate(
+        async ({ ctx, scopeId, ids }) => {
+          return chrome.runtime.sendMessage({
+            type: 'REVALIDATE_LIST_SCOPE',
+            scopeSessionId: scopeId,
+            includedIds: ids,
+            confirmAndClearOverlay: true,
+            context: ctx,
+          });
+        },
+        {
+          ctx: repairCtx,
+          scopeId: repDetect.snapshot.scopeSessionId,
+          ids: repDetect.snapshot.candidates
+            .filter((c: { matchStatus: string }) => c.matchStatus === 'matched')
+            .map((c: { candidateId: string }) => c.candidateId),
+        },
+      );
+      expect(repConfirm.ok).toBe(true);
+      const repReval = await panel2.evaluate(
+        async ({ ctx, scopeId, fields }) => {
+          return chrome.runtime.sendMessage({
+            type: 'REVALIDATE_LIST_TEMPLATE_FIELDS',
+            scopeSessionId: scopeId,
+            fields: [
+              ...fields,
+              {
+                id: 'f-missing-e2e',
+                name: 'Missing',
+                selector: 'span.does-not-exist',
+                strategy: 'class',
+                extractionType: 'visible-text',
+                dataType: 'text',
+                warnings: [],
+                positionalChecks: [],
+              },
+            ],
+            context: ctx,
+          });
+        },
+        { ctx: repairCtx, scopeId: repConfirm.snapshot.scopeSessionId, fields: updRes.template.fields },
+      );
+      expect(repReval.ok, JSON.stringify(repReval)).toBe(true);
+      expect(
+        repReval.results.find((r: { fieldId: string }) => r.fieldId === updRes.template.fields[0].id).status,
+      ).toBe('ok');
+      expect(
+        repReval.results.find((r: { fieldId: string }) => r.fieldId === 'f-missing-e2e').status,
+      ).toBe('missing');
+      await panel2.evaluate(async (ctx) => {
+        return chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: ctx });
+      }, repairCtx);
+      await expect(repairPage.locator('#dataharbor-list-overlay-host')).toHaveCount(0);
+
+      // Verify sample-based visual repair (purpose='repair') preserves scope purpose across STEP_LIST_SCOPE,
+      // rejects manual & template extraction, accepts REVALIDATE_LIST_TEMPLATE_FIELDS, and rejects revalidation on manual scopes.
+      const sampleRepairCtx = {
+        tabId: repairTabId,
+        frameId: 0,
+        pageUrl: `${server.url}/jobs`,
+        requestId: 'e2e-list-sample-repair-1',
+        sessionGen: 1,
+      };
+      await panel2.evaluate(async (ctx) => {
+        return chrome.runtime.sendMessage({ type: 'START_SELECTION', context: ctx });
+      }, sampleRepairCtx);
+      const pickedSamplePromise = panel2.evaluate(async () => {
+        return new Promise<{ selectionRefId?: string }>((resolve) => {
+          const listener = (msg: { type?: string; preview?: { selectionRefId?: string } }) => {
+            if (msg.type === 'ELEMENT_SELECTED' && msg.preview) {
+              chrome.runtime.onMessage.removeListener(listener);
+              resolve(msg.preview);
+            }
+          };
+          chrome.runtime.onMessage.addListener(listener);
+        });
+      });
+      await repairPage.locator('.job-card .company').first().click();
+      const pickedSample = await pickedSamplePromise;
+      const repSampleDetect = await panel2.evaluate(
+        async ({ ctx, refId }) => {
+          return chrome.runtime.sendMessage({
+            type: 'DETECT_LIST_SCOPE',
+            selectionRefId: refId,
+            purpose: 'repair',
+            context: ctx,
+          });
+        },
+        { ctx: sampleRepairCtx, refId: pickedSample.selectionRefId },
+      );
+      expect(repSampleDetect.ok).toBe(true);
+      expect(repSampleDetect.snapshot.purpose).toBe('repair');
+      const repStepped = await panel2.evaluate(
+        async ({ ctx, scopeId }) => {
+          return chrome.runtime.sendMessage({
+            type: 'STEP_LIST_SCOPE',
+            direction: 'up',
+            scopeSessionId: scopeId,
+            context: ctx,
+          });
+        },
+        { ctx: sampleRepairCtx, scopeId: repSampleDetect.snapshot.scopeSessionId },
+      );
+      expect(repStepped.ok).toBe(true);
+      expect(repStepped.snapshot.purpose).toBe('repair');
+      const steppedIds = repStepped.snapshot.candidates
+        .filter((c: { matchStatus: string }) => c.matchStatus === 'matched')
+        .map((c: { candidateId: string }) => c.candidateId);
+      const repSteppedConfirm = await panel2.evaluate(
+        async ({ ctx, scopeId, ids }) => {
+          return chrome.runtime.sendMessage({
+            type: 'REVALIDATE_LIST_SCOPE',
+            scopeSessionId: scopeId,
+            includedIds: ids,
+            confirmAndClearOverlay: true,
+            context: ctx,
+          });
+        },
+        { ctx: sampleRepairCtx, scopeId: repStepped.snapshot.scopeSessionId, ids: steppedIds },
+      );
+      expect(repSteppedConfirm.ok).toBe(true);
+      // Manual extraction MUST reject the repair scope!
+      const manualOnRepair = await panel2.evaluate(
+        async ({ ctx, scopeId, ids, fields }) => {
+          return chrome.runtime.sendMessage({
+            type: 'EXTRACT_LIST_ROWS',
+            scopeSessionId: scopeId,
+            confirmedCandidateIds: ids,
+            fields,
+            context: ctx,
+          });
+        },
+        { ctx: sampleRepairCtx, scopeId: repSteppedConfirm.snapshot.scopeSessionId, ids: steppedIds, fields: updRes.template.fields },
+      );
+      expect(manualOnRepair.ok).toBe(false);
+      expect(manualOnRepair.status).toBe('template-scope-mismatch');
+      // Template extraction MUST reject the repair scope!
+      const tplOnRepair = await panel2.evaluate(
+        async ({ ctx, tpl, scopeId, ids }) => {
+          return chrome.runtime.sendMessage({
+            type: 'EXTRACT_LIST_WITH_TEMPLATE',
+            templateId: tpl.id,
+            templateRevision: tpl.revision,
+            scopeSessionId: scopeId,
+            confirmedCandidateIds: ids,
+            context: ctx,
+          });
+        },
+        { ctx: sampleRepairCtx, tpl: updRes.template, scopeId: repSteppedConfirm.snapshot.scopeSessionId, ids: steppedIds },
+      );
+      expect(tplOnRepair.ok).toBe(false);
+      expect(tplOnRepair.status).toBe('template-scope-mismatch');
+      // Repair-only field revalidation succeeds!
+      const revalOnRepair = await panel2.evaluate(
+        async ({ ctx, scopeId, fields }) => {
+          return chrome.runtime.sendMessage({
+            type: 'REVALIDATE_LIST_TEMPLATE_FIELDS',
+            scopeSessionId: scopeId,
+            fields,
+            context: ctx,
+          });
+        },
+        { ctx: sampleRepairCtx, scopeId: repSteppedConfirm.snapshot.scopeSessionId, fields: updRes.template.fields },
+      );
+      expect(revalOnRepair.ok).toBe(true);
+      await panel2.evaluate(async (ctx) => {
+        return chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: ctx });
+      }, sampleRepairCtx);
+
+      // Verify ordinary manual scope rejects REVALIDATE_LIST_TEMPLATE_FIELDS.
+      const manualScopeCtx = {
+        tabId: repairTabId,
+        frameId: 0,
+        pageUrl: `${server.url}/jobs`,
+        requestId: 'e2e-list-manual-iso-1',
+        sessionGen: 1,
+      };
+      await panel2.evaluate(async (ctx) => {
+        return chrome.runtime.sendMessage({ type: 'START_SELECTION', context: ctx });
+      }, manualScopeCtx);
+      const pickedManualPromise = panel2.evaluate(async () => {
+        return new Promise<{ selectionRefId?: string }>((resolve) => {
+          const listener = (msg: { type?: string; preview?: { selectionRefId?: string } }) => {
+            if (msg.type === 'ELEMENT_SELECTED' && msg.preview) {
+              chrome.runtime.onMessage.removeListener(listener);
+              resolve(msg.preview);
+            }
+          };
+          chrome.runtime.onMessage.addListener(listener);
+        });
+      });
+      await repairPage.locator('.job-card').first().click();
+      const pickedManual = await pickedManualPromise;
+      const manDet = await panel2.evaluate(
+        async ({ ctx, refId }) => {
+          return chrome.runtime.sendMessage({
+            type: 'DETECT_LIST_SCOPE',
+            selectionRefId: refId,
+            context: ctx,
+          });
+        },
+        { ctx: manualScopeCtx, refId: pickedManual.selectionRefId },
+      );
+      expect(manDet.ok).toBe(true);
+      expect(manDet.snapshot.purpose).toBe('manual');
+      const manIds = manDet.snapshot.candidates
+        .filter((c: { matchStatus: string }) => c.matchStatus === 'matched')
+        .map((c: { candidateId: string }) => c.candidateId);
+      await panel2.evaluate(
+        async ({ ctx, scopeId, ids }) => {
+          return chrome.runtime.sendMessage({
+            type: 'REVALIDATE_LIST_SCOPE',
+            scopeSessionId: scopeId,
+            includedIds: ids,
+            confirmAndClearOverlay: true,
+            context: ctx,
+          });
+        },
+        { ctx: manualScopeCtx, scopeId: manDet.snapshot.scopeSessionId, ids: manIds },
+      );
+      const revalOnManual = await panel2.evaluate(
+        async ({ ctx, scopeId, fields }) => {
+          return chrome.runtime.sendMessage({
+            type: 'REVALIDATE_LIST_TEMPLATE_FIELDS',
+            scopeSessionId: scopeId,
+            fields,
+            context: ctx,
+          });
+        },
+        { ctx: manualScopeCtx, scopeId: manDet.snapshot.scopeSessionId, fields: updRes.template.fields },
+      );
+      expect(revalOnManual.ok).toBe(false);
+      expect(revalOnManual.status).toBe('repair-scope-mismatch');
+      await panel2.evaluate(async (ctx) => {
+        return chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: ctx });
+      }, manualScopeCtx);
+      await expect(repairPage.locator('#dataharbor-list-overlay-host')).toHaveCount(0);
+
+      // Refresh Templates list, delete renamed rev 2 via inline confirmation; duplicate & dataset provenance stay intact.
+      await panel2.getByRole('button', { name: 'Refresh' }).click();
+      const rev2Item = panel2.locator('li.dh-result-row', { hasText: 'E2E Jobs List Template Renamed' });
+      await expect(rev2Item.getByText('rev 2')).toBeVisible();
+      await rev2Item.getByRole('button', { name: 'Delete' }).click();
+      await expect(rev2Item.getByText(/Existing datasets and saved records will not be affected/i)).toBeVisible();
+      await rev2Item.getByRole('button', { name: 'Confirm delete' }).click();
+      await expect(rev2Item).toHaveCount(0);
+      await expect(panel2.locator('li.dh-result-row', { hasText: 'E2E Jobs List Template (copy)' })).toBeVisible();
+
+      // Open Datasets tab in UI and verify list dataset & rows + rev 1 provenance still render.
       await panel2.getByRole('button', { name: 'Datasets' }).click();
       await expect(panel2.getByRole('button', { name: /E2E Jobs List/ })).toBeVisible();
       await panel2.getByRole('button', { name: /E2E Jobs List/ }).click();
       await expect(panel2.getByRole('button', { name: /Row #1/ }).first()).toBeVisible();
       await expect(panel2.getByRole('button', { name: /Row #2/ }).first()).toBeVisible();
+      const afterDeleteRecords = await panel2.evaluate(async (dsId: string) => {
+        return chrome.runtime.sendMessage({ type: 'LIST_RECORDS', datasetId: dsId });
+      }, saveBatchRes.dataset.id);
+      expect(afterDeleteRecords.records.length).toBe(4);
+      expect(
+        afterDeleteRecords.records.some(
+          (r: { template?: { templateRevision?: number } }) => r.template?.templateRevision === 1,
+        ),
+      ).toBe(true);
     } finally {
       await reopened.close().catch(() => undefined);
     }
