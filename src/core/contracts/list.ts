@@ -56,6 +56,8 @@ export const ListScopeSnapshotSchema = z.object({
   canStepUp: z.boolean(),
   canStepDown: z.boolean(),
   warnings: z.array(z.string()).max(20),
+  templateId: z.string().min(1).max(128).optional(),
+  templateRevision: z.number().int().positive().optional(),
 });
 export type ListScopeSnapshot = z.infer<typeof ListScopeSnapshotSchema>;
 
@@ -79,6 +81,19 @@ export const ListScopeResponseSchema = z.object({
     'no-child-history',
     'target-removed',
     'target-hidden',
+    'container-invalid',
+    'container-missing',
+    'container-ambiguous',
+    'container-hidden',
+    'container-structure-mismatch',
+    'container-selector-failed',
+    'fragile-container-unverifiable',
+    'sample-profile-truncated',
+    'no-matching-items',
+    'template-not-found',
+    'revision-mismatch',
+    'site-mismatch',
+    'template-scope-mismatch',
     'stale-context',
     'permission-denied',
     'unsupported-page',
@@ -208,6 +223,13 @@ export const ListRowsPreviewSnapshotSchema = z.object({
   truncated: z.boolean(),
   warnings: z.array(z.string()).max(20),
   extractedAt: z.string().min(1),
+  template: z
+    .object({
+      templateId: z.string().min(1).max(128),
+      templateRevision: z.number().int().positive(),
+      templateName: z.string().min(1).max(120),
+    })
+    .optional(),
 });
 export type ListRowsPreviewSnapshot = z.infer<typeof ListRowsPreviewSnapshotSchema>;
 
@@ -217,6 +239,11 @@ export const ExtractListRowsResponseSchema = z.object({
     'extracted',
     'partial-limit',
     'not-confirmed',
+    'template-not-found',
+    'revision-mismatch',
+    'site-mismatch',
+    'template-scope-mismatch',
+    'container-mismatch',
     'stale-context',
     'permission-denied',
     'unsupported-page',

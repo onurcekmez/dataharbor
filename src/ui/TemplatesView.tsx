@@ -117,7 +117,8 @@ export function TemplatesView({
   const { t } = useTranslation();
 
   if (editingDraft) {
-    const original = templates.find((tpl) => tpl.id === editingDraft.templateId) ?? null;
+    const found = templates.find((tpl) => tpl.id === editingDraft.templateId);
+    const original = found && found.mode === 'fields' ? found : null;
     const prefixCheck = normalizePathPrefix(editingDraft.pathPrefix || undefined);
     const nextSiteRule = {
       origin: editingDraft.origin,
@@ -523,7 +524,12 @@ export function TemplatesView({
             return (
               <li key={tpl.id} className="dh-result-row">
                 <div className="dh-card-header">
-                  <span className="dh-list-item-title">{tpl.name}</span>
+                  <div className="dh-badge-group">
+                    <span className="dh-list-item-title">{tpl.name}</span>
+                    <span className="dh-status dh-status-ready">
+                      {tpl.mode === 'list' ? t('datasets.kindList') : t('datasets.kindFields')}
+                    </span>
+                  </div>
                   <span className="dh-status dh-status-neutral">
                     {t('templates.revisionLabel', { rev: tpl.revision })}
                   </span>
@@ -534,7 +540,9 @@ export function TemplatesView({
                   {tpl.fields.length === 1
                     ? t('templates.fieldCountOne')
                     : t('templates.fieldCount', { count: tpl.fields.length })}
+                  {tpl.mode === 'list' ? ` · ${tpl.listContainer.selector}` : ''}
                 </span>
+                {tpl.mode === 'fields' && (
                 <div className="dh-actions">
                   <button
                     type="button"
@@ -561,8 +569,9 @@ export function TemplatesView({
                     {t('templates.deleteButton')}
                   </button>
                 </div>
+                )}
 
-                {isDeleting && (
+                {tpl.mode === 'fields' && isDeleting && (
                   <div className="dh-alert dh-alert-warning" role="alert">
                     <p className="dh-text-muted">{t('templates.deleteConfirmHint')}</p>
                     <div className="dh-actions">

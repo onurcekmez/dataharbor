@@ -25,6 +25,13 @@ import {
   type SaveListBatchInput,
   type SaveListBatchRowInput,
 } from '../core/contracts/storage';
+import {
+  MAX_PATH_PREFIX_CHARS,
+  MAX_TEMPLATE_NAME_CHARS,
+  normalizePathPrefix,
+  type ListTemplate,
+  type SiteRule,
+} from '../core/contracts/templates';
 
 export const NEW_LIST_DATASET_VALUE = '__new_list__';
 
@@ -161,6 +168,16 @@ interface ListScopeViewProps {
   newListDatasetName: string;
   savingList: boolean;
   listSaveFeedback: { kind: 'success' | 'error'; message: string; existingDatasetId?: string } | null;
+  matchingListTemplates: ListTemplate[];
+  selectedListTemplate: ListTemplate | null;
+  defaultSiteRule: SiteRule | null;
+  listTemplateOutdatedReason: 'deleted' | 'revised' | null;
+  listTplSaveOpen: boolean;
+  listTplName: string;
+  listTplPathPrefix: string;
+  listTplScopeConfirmed: boolean;
+  savingListTemplate: boolean;
+  listTplFeedback: { kind: 'success' | 'error'; message: string } | null;
   errorMessage: string | null;
   fieldsError: string | null;
   statusMessage: string | null;
@@ -188,6 +205,15 @@ interface ListScopeViewProps {
   onToggleListPartialSaveConfirm: (checked: boolean) => void;
   onToggleListStaleSaveConfirm: (checked: boolean) => void;
   onSaveListBatch: () => void;
+  onSelectListTemplate: (tpl: ListTemplate) => void;
+  onClearSelectedListTemplate: () => void;
+  onDetectListWithTemplate: () => void;
+  onOpenSaveListTemplate: () => void;
+  onCloseSaveListTemplate: () => void;
+  onChangeListTplName: (name: string) => void;
+  onChangeListTplPathPrefix: (prefix: string) => void;
+  onToggleListTplScopeConfirm: (checked: boolean) => void;
+  onSaveListTemplate: () => void;
 }
 
 function getListFieldNameIssue(
@@ -214,6 +240,16 @@ export function ListScopeView({
   newListDatasetName,
   savingList,
   listSaveFeedback,
+  matchingListTemplates,
+  selectedListTemplate,
+  defaultSiteRule,
+  listTemplateOutdatedReason,
+  listTplSaveOpen,
+  listTplName,
+  listTplPathPrefix,
+  listTplScopeConfirmed,
+  savingListTemplate,
+  listTplFeedback,
   errorMessage,
   fieldsError,
   statusMessage,
@@ -238,6 +274,15 @@ export function ListScopeView({
   onToggleListPartialSaveConfirm,
   onToggleListStaleSaveConfirm,
   onSaveListBatch,
+  onSelectListTemplate,
+  onClearSelectedListTemplate,
+  onDetectListWithTemplate,
+  onOpenSaveListTemplate,
+  onCloseSaveListTemplate,
+  onChangeListTplName,
+  onChangeListTplPathPrefix,
+  onToggleListTplScopeConfirm,
+  onSaveListTemplate,
 }: ListScopeViewProps) {
   const { t } = useTranslation();
 
@@ -266,6 +311,7 @@ export function ListScopeView({
     (hasPendingSave ||
       (!extractingRows &&
         !rowPreviewState!.fieldsChanged &&
+        listTemplateOutdatedReason === null &&
         batchSummary!.saveableRows.length > 0 &&
         (!batchSummary!.isPartial || rowPreviewState!.partialConfirmed) &&
         (!rowPreviewState!.pageChanged || rowPreviewState!.staleConfirmed) &&
@@ -277,7 +323,16 @@ export function ListScopeView({
 
   const snapshot = scope?.snapshot ?? null;
   const hasStaleCandidates = Boolean(scope && scope.staleCandidateIds.length > 0);
-  const scopeReadyForFields = Boolean(scope && scope.isConfirmed && !scope.isStale && canInteract);
+  const scopeIsManual = Boolean(snapshot && !snapshot.templateId);
+  const scopeMatchesSelectedTemplate = Boolean(
+    selectedListTemplate &&
+      snapshot &&
+      snapshot.templateId === selectedListTemplate.id &&
+      snapshot.templateRevision === selectedListTemplate.revision,
+  );
+  const scopeReadyForFields = Boolean(
+    scope && scope.isConfirmed && !scope.isStale && canInteract && scopeIsManual && !selectedListTemplate,
+  );
   const isPickingField = pickingListFieldId !== null;
   const isPickingAny = isPickingSample || isPickingField;
 
@@ -298,8 +353,29 @@ export function ListScopeView({
   const hasUnselectedOrStaleFields = listFields.some(
     (f) => !f.selection || f.selection.boundScopeSessionId !== snapshot?.scopeSessionId,
   );
-  const canExtractRows =
+  const canExtractRows = selectedListTemplate
+    ? Boolean(
+        canInteract &&
+          scope &&
+          scope.isConfirmed &&
+          !scope.isStale &&
+          scopeMatchesSelectedTemplate &&
+          !busy &&
+          !extractingRows &&
+          !saveLocked &&
+          !isPickingAny,
+      )
+    : scopeReadyForFields &&
+      !busy &&
+      !extractingRows &&
+      !saveLocked &&
+      !isPickingAny &&
+      listFields.length > 0 &&
+      !hasNameIssues &&
+      !hasUnselectedOrStaleFields;
+  const canSaveAsListTemplate =
     scopeReadyForFields &&
+    Boolean(defaultSiteRule) &&
     !busy &&
     !extractingRows &&
     !saveLocked &&
@@ -307,6 +383,10 @@ export function ListScopeView({
     listFields.length > 0 &&
     !hasNameIssues &&
     !hasUnselectedOrStaleFields;
+  const tplPrefixCheck = normalizePathPrefix(listTplPathPrefix || undefined);
+  const tplScopeLabel = defaultSiteRule
+    ? `${defaultSiteRule.origin}${tplPrefixCheck.ok && tplPrefixCheck.value ? tplPrefixCheck.value : ''}`
+    : '';
 
   const warningText = (code: string): string => {
     if (code === 'fragile-selector') return t('fields.warningFragile');
@@ -414,6 +494,112 @@ export function ListScopeView({
           </p>
         )}
       </section>
+
+      {!selectedListTemplate && matchingListTemplates.length > 0 && (
+        <section className="dh-card" aria-labelledby="dh-list-tpl-match-heading">
+          <h2 id="dh-list-tpl-match-heading" className="dh-card-title">
+            {t('listTemplates.matchingHeading')}
+          </h2>
+          <p className="dh-text-muted">{t('listTemplates.matchingHint')}</p>
+          <ul className="dh-list">
+            {matchingListTemplates.map((tpl) => (
+              <li key={tpl.id} className="dh-result-row">
+                <div className="dh-card-header">
+                  <div className="dh-badge-group">
+                    <span className="dh-list-item-title">{tpl.name}</span>
+                    <span className="dh-status dh-status-neutral">
+                      {t('templates.revisionLabel', { rev: tpl.revision })}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="dh-btn dh-btn-small"
+                    disabled={busy || saveLocked || extractingRows || isPickingAny}
+                    onClick={() => onSelectListTemplate(tpl)}
+                  >
+                    {t('templates.selectButton')}
+                  </button>
+                </div>
+                <span className="dh-list-item-meta">
+                  {tpl.siteRule.origin}
+                  {tpl.siteRule.pathPrefix ?? ''} ·{' '}
+                  {tpl.fields.length === 1
+                    ? t('templates.fieldCountOne')
+                    : t('templates.fieldCount', { count: tpl.fields.length })}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {selectedListTemplate && (
+        <section className="dh-card" aria-labelledby="dh-list-tpl-selected-heading">
+          <div className="dh-card-header">
+            <div className="dh-badge-group">
+              <h2 id="dh-list-tpl-selected-heading" className="dh-card-title">
+                {t('listTemplates.selectedHeading')}
+              </h2>
+              <span className="dh-status dh-status-neutral">
+                {t('templates.revisionLabel', { rev: selectedListTemplate.revision })}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="dh-btn dh-btn-small"
+              disabled={busy || saveLocked || extractingRows}
+              onClick={onClearSelectedListTemplate}
+            >
+              {t('listTemplates.backToManual')}
+            </button>
+          </div>
+          <dl className="dh-meta">
+            <dt>{t('templates.nameLabel')}</dt>
+            <dd className="dh-meta-plain">{selectedListTemplate.name}</dd>
+            <dt>{t('templates.scopeLabel')}</dt>
+            <dd className="dh-meta-plain">
+              {selectedListTemplate.siteRule.origin}
+              {selectedListTemplate.siteRule.pathPrefix ?? ''}
+            </dd>
+            <dt>{t('listTemplates.containerLabel')}</dt>
+            <dd className="dh-code-block">{selectedListTemplate.listContainer.selector}</dd>
+          </dl>
+          <ul className="dh-field-list">
+            {selectedListTemplate.fields.map((f) => (
+              <li key={f.id} className="dh-result-row">
+                <div className="dh-card-header">
+                  <strong className="dh-list-item-title">{f.name}</strong>
+                  <span className="dh-status dh-status-neutral">{f.dataType}</span>
+                </div>
+                <span className="dh-code-block">{f.selector}</span>
+              </li>
+            ))}
+          </ul>
+          <div className="dh-actions">
+            <button
+              type="button"
+              className="dh-btn dh-btn-primary"
+              disabled={!canInteract || busy || saveLocked || extractingRows || isPickingAny}
+              onClick={onDetectListWithTemplate}
+            >
+              {t('listTemplates.detectButton')}
+            </button>
+            <button
+              type="button"
+              className="dh-btn"
+              disabled={!canExtractRows}
+              onClick={onExtractRows}
+            >
+              {extractingRows ? t('fields.extracting') : t('list.extractRowsButton')}
+            </button>
+          </div>
+          {fieldsError && (
+            <p className="dh-alert dh-alert-error" role="alert">
+              {fieldsError}
+            </p>
+          )}
+        </section>
+      )}
 
       {scope && snapshot && (
         <section className="dh-card" aria-labelledby="dh-list-scope-heading">
@@ -600,7 +786,7 @@ export function ListScopeView({
         </section>
       )}
 
-      {(scopeReadyForFields || listFields.length > 0) && (
+      {!selectedListTemplate && (scopeReadyForFields || listFields.length > 0) && (
         <section className="dh-card" aria-labelledby="dh-list-fields-heading">
           <div className="dh-card-header">
             <h2 id="dh-list-fields-heading" className="dh-card-title">
@@ -852,6 +1038,106 @@ export function ListScopeView({
               })}
             </ul>
           )}
+
+          {!selectedListTemplate && (
+            <div className="dh-actions">
+              <button
+                type="button"
+                className="dh-btn dh-btn-small"
+                disabled={!canSaveAsListTemplate || savingListTemplate}
+                onClick={onOpenSaveListTemplate}
+              >
+                {t('listTemplates.saveOpenButton')}
+              </button>
+            </div>
+          )}
+
+          {listTplFeedback && (
+            <p
+              className={`dh-alert ${
+                listTplFeedback.kind === 'error' ? 'dh-alert-error' : 'dh-alert-success'
+              }`}
+              role={listTplFeedback.kind === 'error' ? 'alert' : 'status'}
+            >
+              {listTplFeedback.message}
+            </p>
+          )}
+
+          {listTplSaveOpen && !selectedListTemplate && (
+            <div className="dh-field-card">
+              <div className="dh-card-header">
+                <strong className="dh-list-item-title">{t('listTemplates.saveHeading')}</strong>
+                <button
+                  type="button"
+                  className="dh-btn dh-btn-small"
+                  disabled={savingListTemplate}
+                  onClick={onCloseSaveListTemplate}
+                >
+                  {t('templates.saveCancelButton')}
+                </button>
+              </div>
+              <label className="dh-field">
+                <span>{t('templates.nameLabel')}</span>
+                <input
+                  type="text"
+                  className="dh-input"
+                  maxLength={MAX_TEMPLATE_NAME_CHARS}
+                  placeholder={t('templates.namePlaceholder')}
+                  value={listTplName}
+                  disabled={savingListTemplate}
+                  onChange={(event) => onChangeListTplName(event.target.value)}
+                />
+              </label>
+              {defaultSiteRule && (
+                <dl className="dh-meta">
+                  <dt>{t('templates.originLabel')}</dt>
+                  <dd>{defaultSiteRule.origin}</dd>
+                </dl>
+              )}
+              <label className="dh-field">
+                <span>{t('templates.pathPrefixLabel')}</span>
+                <input
+                  type="text"
+                  className="dh-input"
+                  maxLength={MAX_PATH_PREFIX_CHARS}
+                  placeholder={t('templates.pathPrefixPlaceholder')}
+                  value={listTplPathPrefix}
+                  disabled={savingListTemplate}
+                  onChange={(event) => onChangeListTplPathPrefix(event.target.value)}
+                />
+              </label>
+              {!tplPrefixCheck.ok && (
+                <p className="dh-alert dh-alert-error" role="alert">
+                  {t('templates.errorInvalidScope')}
+                </p>
+              )}
+              <label className="dh-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={listTplScopeConfirmed}
+                  disabled={savingListTemplate || !tplPrefixCheck.ok}
+                  onChange={(event) => onToggleListTplScopeConfirm(event.target.checked)}
+                />
+                <span>{t('listTemplates.scopeConfirm', { scope: tplScopeLabel })}</span>
+              </label>
+              <button
+                type="button"
+                className="dh-btn dh-btn-primary dh-btn-small"
+                disabled={
+                  savingListTemplate ||
+                  !canSaveAsListTemplate ||
+                  !tplPrefixCheck.ok ||
+                  listTplName.trim().length === 0 ||
+                  !listTplScopeConfirmed
+                }
+                onClick={onSaveListTemplate}
+              >
+                {savingListTemplate
+                  ? t('templates.saving')
+                  : t('listTemplates.saveConfirmButton')}
+              </button>
+            </div>
+          )}
         </section>
       )}
 
@@ -872,6 +1158,14 @@ export function ListScopeView({
           {rowPreviewState.fieldsChanged && (
             <p className="dh-alert dh-alert-warning" role="status">
               {t('listSave.fieldsChangedBlocked')}
+            </p>
+          )}
+
+          {listTemplateOutdatedReason && !hasPendingSave && (
+            <p className="dh-alert dh-alert-error" role="alert">
+              {listTemplateOutdatedReason === 'deleted'
+                ? t('listTemplates.errorOutdatedDeleted')
+                : t('listTemplates.errorOutdatedRevised')}
             </p>
           )}
 

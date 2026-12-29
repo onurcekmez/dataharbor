@@ -1331,7 +1331,50 @@ test('background list scope detects job cards, renders Shadow DOM overlay, valid
     expect(saveBatchRes.dataset.kind).toBe('list');
     expect(saveBatchRes.savedCount).toBe(2);
 
-    // Clean up confirmed transient session via CLEAR_LIST_OVERLAY and verify content registry is cleared.
+    // Slice 4D.1: Build durable container rule, save list template, detect/extract with template,
+    // verify manual extraction is blocked on template scope, and append with provenance.
+    const ruleRes = await panel.evaluate(
+      async ({ ctx, scopeId }) => {
+        return chrome.runtime.sendMessage({
+          type: 'BUILD_LIST_CONTAINER_RULE',
+          scopeSessionId: scopeId,
+          context: ctx,
+        });
+      },
+      { ctx: token, scopeId: detectRes.snapshot.scopeSessionId },
+    );
+    expect(ruleRes.ok, JSON.stringify(ruleRes)).toBe(true);
+    expect(ruleRes.rule.selector).toBe('#jobs');
+
+    const saveListTplRes = await panel.evaluate(
+      async ({ url, rule, fieldRule }) => {
+        return chrome.runtime.sendMessage({
+          type: 'SAVE_LIST_TEMPLATE',
+          payload: {
+            name: 'E2E Jobs List Template',
+            siteRule: { origin: new URL(url).origin },
+            listContainer: rule,
+            fields: [
+              {
+                id: 'lf_title',
+                name: 'Title',
+                selector: fieldRule.selector,
+                strategy: fieldRule.strategy,
+                extractionType: 'visible-text',
+                dataType: 'text',
+                warnings: fieldRule.warnings ?? [],
+                positionalChecks: fieldRule.positionalChecks ?? [],
+              },
+            ],
+          },
+        });
+      },
+      { url: `${server.url}/jobs`, rule: ruleRes.rule, fieldRule: inResolve },
+    );
+    expect(saveListTplRes.ok, JSON.stringify(saveListTplRes)).toBe(true);
+    expect(saveListTplRes.template.mode).toBe('list');
+
+    // Clean up manual confirmed transient session, then re-detect via saved list template.
     const clearRes = await panel.evaluate(async (ctx) => {
       return chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: ctx });
     }, token);
@@ -1350,6 +1393,134 @@ test('background list scope detects job cards, renders Shadow DOM overlay, valid
     );
     expect(revalAfterClear).toMatchObject({ ok: false, status: 'stale-context' });
 
+    const tplToken = { ...token, requestId: 'e2e-ltpl-1' };
+    const tplDetectRes = await panel.evaluate(
+      async ({ ctx, id, rev }) => {
+        return chrome.runtime.sendMessage({
+          type: 'DETECT_LIST_WITH_TEMPLATE',
+          templateId: id,
+          templateRevision: rev,
+          context: ctx,
+        });
+      },
+      { ctx: tplToken, id: saveListTplRes.template.id, rev: saveListTplRes.template.revision },
+    );
+    expect(tplDetectRes.ok, JSON.stringify(tplDetectRes)).toBe(true);
+    expect(tplDetectRes.snapshot.templateId).toBe(saveListTplRes.template.id);
+    const tplMatchedIds = tplDetectRes.snapshot.candidates
+      .filter((c: { included: boolean }) => c.included)
+      .map((c: { candidateId: string }) => c.candidateId);
+    const tplConfirmRes = await panel.evaluate(
+      async ({ ctx, scopeId, incl }) => {
+        return chrome.runtime.sendMessage({
+          type: 'REVALIDATE_LIST_SCOPE',
+          scopeSessionId: scopeId,
+          includedIds: incl,
+          confirmAndClearOverlay: true,
+          context: ctx,
+        });
+      },
+      { ctx: tplToken, scopeId: tplDetectRes.snapshot.scopeSessionId, incl: tplMatchedIds },
+    );
+    expect(tplConfirmRes.ok).toBe(true);
+
+    // Manual EXTRACT_LIST_ROWS must be rejected against a template-detected scope.
+    const manualOnTpl = await panel.evaluate(
+      async ({ ctx, scopeId, ids, sel, strat, checks }) => {
+        return chrome.runtime.sendMessage({
+          type: 'EXTRACT_LIST_ROWS',
+          scopeSessionId: scopeId,
+          confirmedCandidateIds: ids,
+          fields: [
+            {
+              id: 'lf_title',
+              name: 'Title',
+              selector: sel,
+              strategy: strat,
+              extractionType: 'visible-text',
+              dataType: 'text',
+              positionalChecks: checks,
+            },
+          ],
+          context: ctx,
+        });
+      },
+      {
+        ctx: tplToken,
+        scopeId: tplDetectRes.snapshot.scopeSessionId,
+        ids: tplMatchedIds,
+        sel: inResolve.selector,
+        strat: inResolve.strategy,
+        checks: inResolve.positionalChecks,
+      },
+    );
+    expect(manualOnTpl).toMatchObject({ ok: false });
+
+    const tplExtractRes = await panel.evaluate(
+      async ({ ctx, id, rev, scopeId, ids }) => {
+        return chrome.runtime.sendMessage({
+          type: 'EXTRACT_LIST_WITH_TEMPLATE',
+          templateId: id,
+          templateRevision: rev,
+          scopeSessionId: scopeId,
+          confirmedCandidateIds: ids,
+          context: ctx,
+        });
+      },
+      {
+        ctx: tplToken,
+        id: saveListTplRes.template.id,
+        rev: saveListTplRes.template.revision,
+        scopeId: tplDetectRes.snapshot.scopeSessionId,
+        ids: tplMatchedIds,
+      },
+    );
+    expect(tplExtractRes.ok, JSON.stringify(tplExtractRes)).toBe(true);
+    expect(tplExtractRes.snapshot.template).toEqual({
+      templateId: saveListTplRes.template.id,
+      templateRevision: saveListTplRes.template.revision,
+      templateName: 'E2E Jobs List Template',
+    });
+
+    const appendRes = await panel.evaluate(
+      async ({ snap, dsId }) => {
+        return chrome.runtime.sendMessage({
+          type: 'SAVE_LIST_BATCH',
+          payload: {
+            operationId: 'e2e_lop_jobs_tpl_append',
+            target: { kind: 'existing', datasetId: dsId },
+            title: snap.pageTitle,
+            columns: snap.fields,
+            rows: snap.rows.map((r: { index: number; cells: Array<{ fieldId: string; value: string | number | null; status: string; rawValue: string | null; warnings: string[] }> }) => ({
+              rowIndex: r.index,
+              values: r.cells.map((c) => ({
+                fieldId: c.fieldId,
+                value: c.value,
+                status: c.status,
+                rawValue: c.rawValue,
+                warnings: c.warnings,
+              })),
+              warnings: [],
+            })),
+            confirmedCount: snap.rows.length,
+            skippedCount: 0,
+            warnings: [],
+            sanitizedUrl: snap.sanitizedUrl,
+            capturedAt: snap.extractedAt,
+            template: snap.template,
+          },
+        });
+      },
+      { snap: tplExtractRes.snapshot, dsId: saveBatchRes.dataset.id },
+    );
+    expect(appendRes.ok, JSON.stringify(appendRes)).toBe(true);
+    expect(appendRes.dataset.recordCount).toBe(4);
+
+    // Clean up template session before reload.
+    await panel.evaluate(async (ctx) => {
+      return chrome.runtime.sendMessage({ type: 'CLEAR_LIST_OVERLAY', context: ctx });
+    }, tplToken);
+
     // Panel reload check.
     await panel.reload();
     await expect(panel.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
@@ -1357,10 +1528,10 @@ test('background list scope detects job cards, renders Shadow DOM overlay, valid
       return chrome.runtime.sendMessage({ type: 'LIST_RECORDS', datasetId: dsId });
     }, saveBatchRes.dataset.id);
     expect(afterReload.ok).toBe(true);
-    expect(afterReload.records.map((r: { rowIndex: number; values: Array<{ value: string }> }) => [r.rowIndex, r.values[0]!.value])).toEqual([
-      [0, 'Frontend Engineer'],
-      [1, 'Data Analyst'],
-    ]);
+    expect(afterReload.records.length).toBe(4);
+    expect(
+      afterReload.records.filter((r: { template?: unknown }) => Boolean(r.template)).length,
+    ).toBe(2);
 
     // Full Chromium context restart persistence check against the same profile dir.
     await context.close();
@@ -1382,16 +1553,17 @@ test('background list scope detects job cards, renders Shadow DOM overlay, valid
         return chrome.runtime.sendMessage({ type: 'LIST_RECORDS', datasetId: dsId });
       }, saveBatchRes.dataset.id);
       expect(afterRestart.ok).toBe(true);
-      expect(afterRestart.records.map((r: { rowIndex: number; values: Array<{ value: string }> }) => [r.rowIndex, r.values[0]!.value])).toEqual([
-        [0, 'Frontend Engineer'],
-        [1, 'Data Analyst'],
-      ]);
+      expect(afterRestart.records.length).toBe(4);
+      const tplsAfterRestart = await panel2.evaluate(async () => {
+        return chrome.runtime.sendMessage({ type: 'LIST_TEMPLATES' });
+      });
+      expect(tplsAfterRestart.templates.some((t: { mode: string; name: string }) => t.mode === 'list' && t.name === 'E2E Jobs List Template')).toBe(true);
       // Open Datasets tab in UI and verify list dataset & rows render.
       await panel2.getByRole('button', { name: 'Datasets' }).click();
       await expect(panel2.getByRole('button', { name: /E2E Jobs List/ })).toBeVisible();
       await panel2.getByRole('button', { name: /E2E Jobs List/ }).click();
-      await expect(panel2.getByRole('button', { name: /Row #1/ })).toBeVisible();
-      await expect(panel2.getByRole('button', { name: /Row #2/ })).toBeVisible();
+      await expect(panel2.getByRole('button', { name: /Row #1/ }).first()).toBeVisible();
+      await expect(panel2.getByRole('button', { name: /Row #2/ }).first()).toBeVisible();
     } finally {
       await reopened.close().catch(() => undefined);
     }

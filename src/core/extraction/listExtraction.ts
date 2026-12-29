@@ -10,10 +10,17 @@ import {
 } from './fieldExtraction';
 import {
   extractElementPreview,
+  isStableListClass,
   isValidPersistedSelector,
 } from './selectorEngine';
 import { isNodeExcludedInLiveDom } from './visibility';
-import { MAX_LIST_CANDIDATES, MAX_LIST_PREVIEW_CHARS } from './listDetection';
+import {
+  MAX_LIST_CANDIDATES,
+  MAX_LIST_PREVIEW_CHARS,
+  isSafeSigAttrValue,
+  isSafeSigClassToken,
+  parseStructuralSignatureTokens,
+} from './listDetection';
 
 export const SELF_RELATIVE_SELECTOR = ':self';
 
@@ -22,13 +29,6 @@ const MAX_RELATIVE_SELECTOR_LENGTH = 256;
 const MAX_POSITIONAL_CHECKS = 10;
 const MAX_POSITIONAL_CHILDREN = 48;
 const MAX_CHILD_PATTERN_LENGTH = 512;
-const DYNAMIC_CLASS_PATTERNS = [
-  /^(css|sc|jsx|tw|chakra|Mui|radix|ng|svelte|astro)-/i,
-  /_[a-zA-Z0-9]{5,}$/,
-  /^[a-z0-9]{10,}$/i,
-  /^\d+$/,
-  /[0-9]{5,}/,
-];
 const SAFE_SEMANTIC_ATTRS = [
   'data-testid',
   'data-test',
@@ -146,6 +146,11 @@ export interface ListRowsExtractionResult {
   truncated: boolean;
   warnings: string[];
   extractedAt: string;
+  template?: {
+    templateId: string;
+    templateRevision: number;
+    templateName: string;
+  };
   message?: string;
 }
 
@@ -199,10 +204,10 @@ export function isSafeRelativeSelector(selector: string): boolean {
 
 function isStableClass(cls: string): boolean {
   const trimmed = cls.trim();
-  if (!trimmed || trimmed.length > 40 || trimmed.includes('[') || trimmed.includes(']')) {
+  if (!trimmed || trimmed.includes('[') || trimmed.includes(']')) {
     return false;
   }
-  return !DYNAMIC_CLASS_PATTERNS.some((pattern) => pattern.test(trimmed));
+  return isStableListClass(trimmed);
 }
 
 function getSafeAttrCandidates(el: Element): string[] {
@@ -304,7 +309,7 @@ function getDirectChildSignature(parent: Element): string | null {
     const clsLen = Math.min(child.classList.length, 32);
     for (let i = 0; i < clsLen && stableClasses.length < 4; i += 1) {
       const cls = child.classList.item(i);
-      if (cls && isStableClass(cls) && isSafeRelativeSelector(`.${escapeIdent(cls)}`)) {
+      if (cls && isStableClass(cls) && isSafeSigClassToken(cls) && isSafeRelativeSelector(`.${escapeIdent(cls)}`)) {
         stableClasses.push(cls);
       }
     }
@@ -315,7 +320,7 @@ function getDirectChildSignature(parent: Element): string | null {
       const raw = child.getAttribute(attr);
       if (!raw) continue;
       const trimmed = raw.trim();
-      if (!trimmed || trimmed.length > 32) continue;
+      if (!trimmed || !isSafeSigAttrValue(attr, trimmed)) continue;
       const testSel = `${tag.toLowerCase()}[${attr}="${escapeAttrValue(trimmed)}"]`;
       if (isSafeRelativeSelector(testSel)) {
         safeAttrs.push(`${attr}=${trimmed}`);
@@ -473,7 +478,7 @@ function hasClassOrAttrInCompound(compound: string): boolean {
  * structural fallback strategy, or a bare-tag leaf without a `.class` or `[attr]`
  * anchor — requiring a complete root-relative structural guard.
  */
-function selectorRequiresStructuralGuard(
+export function selectorRequiresStructuralGuard(
   selector: string,
   strategy?: ListRelativeSelectorStrategy,
 ): boolean {
@@ -744,6 +749,116 @@ export function resolveRelativeFieldSelector(
   return { ok: false, status: 'selector-failed', message: 'no-unique-relative-selector' };
 }
 
+function setsEqual(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const item of a) {
+    if (!b.has(item)) return false;
+  }
+  return true;
+}
+
+function mapsEqual(a: Map<string, string>, b: Map<string, string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) {
+    if (b.get(k) !== v) return false;
+  }
+  return true;
+}
+
+function getTargetSlotIndex(targetParent: Element, matchedElement: Element | null | undefined): number {
+  if (!matchedElement || !targetParent.contains(matchedElement) || matchedElement === targetParent) {
+    return -1;
+  }
+  let node: Element = matchedElement;
+  while (node.parentElement && node.parentElement !== targetParent) {
+    node = node.parentElement;
+  }
+  if (node.parentElement !== targetParent) {
+    return -1;
+  }
+  return getElementChildIndex(targetParent, node);
+}
+
+/**
+ * Compares a persisted expected child signature against a live DOM child signature.
+ * Tags, spans, semantic attributes, and the target-branch slot must match strictly.
+ * Non-target siblings may differ only on presentation modifier classes when they
+ * still share at least one base stable class and no class migrated/swapped across siblings.
+ */
+function matchesPositionalSignature(
+  expectedSig: string,
+  actualSig: string,
+  targetSlotIndex: number,
+): boolean {
+  const expected = parseStructuralSignatureTokens(expectedSig);
+  const actual = parseStructuralSignatureTokens(actualSig);
+  if (!expected || !actual || expected.length !== actual.length) {
+    return false;
+  }
+  if (expectedSig === actualSig) {
+    return true;
+  }
+  if (targetSlotIndex < 0) {
+    return false;
+  }
+
+  const mismatchedIndices: number[] = [];
+  const removedByIdx = new Map<number, Set<string>>();
+  const addedByIdx = new Map<number, Set<string>>();
+
+  for (let i = 0; i < expected.length; i += 1) {
+    const e = expected[i]!;
+    const a = actual[i]!;
+    if (
+      e.tag !== a.tag ||
+      e.colspan !== a.colspan ||
+      e.rowspan !== a.rowspan ||
+      !mapsEqual(e.attrs, a.attrs)
+    ) {
+      return false;
+    }
+    if (setsEqual(e.classes, a.classes)) {
+      continue;
+    }
+    if (i === targetSlotIndex) {
+      return false;
+    }
+    if (e.classes.size === 0 || a.classes.size === 0) {
+      return false;
+    }
+    let overlap = 0;
+    const removed = new Set<string>();
+    const added = new Set<string>();
+    for (const cls of e.classes) {
+      if (a.classes.has(cls)) overlap += 1;
+      else removed.add(cls);
+    }
+    for (const cls of a.classes) {
+      if (!e.classes.has(cls)) added.add(cls);
+    }
+    if (overlap === 0) {
+      return false;
+    }
+    mismatchedIndices.push(i);
+    removedByIdx.set(i, removed);
+    addedByIdx.set(i, added);
+  }
+
+  // Reject class swaps or migrations between siblings.
+  for (const i of mismatchedIndices) {
+    const added = addedByIdx.get(i)!;
+    for (const cls of added) {
+      for (let j = 0; j < expected.length; j += 1) {
+        if (j === i) continue;
+        if (expected[j]!.classes.has(cls) || removedByIdx.get(j)?.has(cls)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 function checkPositionalStructure(
   rowEl: Element,
   checks: ListPositionalCheck[] | undefined,
@@ -797,7 +912,14 @@ function checkPositionalStructure(
       return false;
     }
     const actualSignature = getDirectChildSignature(targetParent);
-    if (actualSignature === null || actualSignature !== check.childTagPattern) {
+    if (
+      actualSignature === null ||
+      !matchesPositionalSignature(
+        check.childTagPattern,
+        actualSignature,
+        getTargetSlotIndex(targetParent, matchedElement),
+      )
+    ) {
       return false;
     }
     coveredParents.add(targetParent);
@@ -1052,8 +1174,7 @@ export function extractListRows(
         field.selector,
         field.strategy,
       );
-      // Guard positional and bare-tag selectors against structural drift before extraction.
-      if (!checkPositionalStructure(rowEl, field.positionalChecks, requiresPositionalGuard)) {
+      if (requiresPositionalGuard && (!field.positionalChecks || field.positionalChecks.length === 0)) {
         cells.push(makeNullCell(field, 'missing', 'positional-structure-mismatch'));
         rowHasMissing = true;
         missingCellCount += 1;
@@ -1068,7 +1189,11 @@ export function extractListRows(
         continue;
       }
       if (check.status === 'missing') {
-        cells.push(makeNullCell(field, 'missing', 'missing-match'));
+        const warning =
+          requiresPositionalGuard && !checkPositionalStructure(rowEl, field.positionalChecks, true)
+            ? 'positional-structure-mismatch'
+            : 'missing-match';
+        cells.push(makeNullCell(field, 'missing', warning));
         rowHasMissing = true;
         missingCellCount += 1;
         continue;
@@ -1083,11 +1208,9 @@ export function extractListRows(
       }
 
       const matched = check.matchedElement;
-      // Confirm every ancestor from matched.parentElement up to rowEl is covered by the guard.
-      if (
-        requiresPositionalGuard &&
-        !checkPositionalStructure(rowEl, field.positionalChecks, true, matched)
-      ) {
+      // Guard positional and bare-tag selectors against structural drift, strictly checking
+      // the target-branch slot while allowing unrelated presentation modifiers on siblings.
+      if (!checkPositionalStructure(rowEl, field.positionalChecks, requiresPositionalGuard, matched)) {
         cells.push(makeNullCell(field, 'missing', 'positional-structure-mismatch'));
         rowHasMissing = true;
         missingCellCount += 1;

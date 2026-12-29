@@ -1,10 +1,12 @@
 # Project State
 
-Last reviewed: 2026-12-28.
+Last reviewed: 2026-12-29.
 
 ## Current phase
 
-**Slice 4C (List Batch Persistence and Export Compatibility) closed.** On top of Slice 4B (`a899d12`), List mode supports atomic batch persistence (1 dataset, 1 run, N rows preserving original `rowIndex`) without changing Dexie `v3` indexes, separated entity/export versions (`LIST_ENTITY_SCHEMA_VERSION = 1`, `LIST_EXPORT_SCHEMA_VERSION = 1`), strict `.strict()` ephemeral-field rejection, `invalid-number`-only row preservation, batch and derived row `operationId` collision checks, consistent idempotent retry verification, same-timestamp batch grouping in `listRecordsByDataset`, reviewed preview and `pendingSave` preservation across `lease-expired`/navigation/refresh, dataset-ID-bound duplicate-save locking across target switches (`savedDatasetIds`), strict `validateSaveListBatchSuccessResponse` checks, `DatasetsView` List support, and `List v1` JSON/Markdown exports while preserving `Text v1` and `Fields v2` unchanged.
+**Slice 4D.1 (Reusable List Templates — Creation, Application, and Persistence) closed.** On top of Slice 4C (`c4646e0`), List mode supports saving reusable list templates with durable container rules (including bounded `parentGuard` checks for fragile structural selectors) and canonical persisted structural profiles, applying matching templates strictly on explicit user interaction (including from fresh side panel sessions with zero manual fields), binding detected scopes to `templateId`/`templateRevision`/document context and live `containerRef` + `parentGuard`, preserving optional `template` provenance across batch persistence and `List v1` exports without breaking Slice 4C payload hashes, preserving ordinary semantic `snake_case`/word classes and tolerating unrelated sibling presentation-class variations without weakening structural drift guards, and isolating `Fields` vs `List` templates without adding a DB migration (`DB_SCHEMA_VERSION = 3`). Management actions (`Edit`/`Duplicate`/`Delete`) remain hidden on `List` templates until Slice 4D.2.
+
+*Legacy compatibility note:* pre-release list templates created prior to the semantic `snake_case` class-filter fix (whose persisted `positionalChecks` omitted ordinary semantic classes) fail closed against updated live signatures and should be recreated once; storage schemas, exports, and valid existing templates remain compatible.
 
 ## Verified baseline
 
@@ -14,10 +16,10 @@ Last reviewed: 2026-12-28.
 - Manifest permissions: `activeTab`, `scripting`, `sidePanel`, `storage` only (no `tabs`, `host_permissions`, `unlimitedStorage`, or automatic `content_scripts`).
 - Baseline before Slice 3C.2: `8a1ff1c` (CI run `52126319283` passed).
 
-## Verified checks (2026-12-28)
+## Verified checks (2026-12-29)
 
-- Automated checks: `npm run lint`, `npm run typecheck`, `npm test` (17 files, 144 tests), `npm run build` (`.output/chrome-mv3/`, 1.08 MB; `content-list.js` 42.30 kB, `content-fields.js` 12.76 kB, `content-picker.js` 15.56 kB unlisted), and `npm run test:e2e` (9/9 headless Chromium, including real Chromium `SAVE_LIST_BATCH`, panel reload, full Chromium restart persistence, `rowIndex` ordering, and `Datasets` UI rendering) all passed.
-- Native Chrome verification: **PASS** (8 candidates, 7 confirmed rows, 2 fields, 0 errors; 7 rows saved, `Saved` button disabled, `A → New → A` target switching preserved duplicate-save lock, dataset stayed at 7 records, and Turkish save form verified).
+- Automated checks: `npm run lint`, `npm run typecheck`, `npm test` (18 files, 156 tests), `npm run build` (`.output/chrome-mv3/`, 1.16 MB; `content-list.js` 56.81 kB, `content-fields.js` 12.76 kB, `content-picker.js` 15.56 kB unlisted), and `npm run test:e2e` (9/9 headless Chromium, including real Chromium `BUILD_LIST_CONTAINER_RULE`, `SAVE_LIST_TEMPLATE`, `DETECT_LIST_WITH_TEMPLATE`, manual-on-template rejection, `EXTRACT_LIST_WITH_TEMPLATE`, `SAVE_LIST_BATCH` provenance append, panel reload, and full Chromium restart persistence) all passed.
+- Native Chrome verification (`books.toscrape.com`): **PASS** (Page 1: 20/20 records extracted; Page 2: 20/20 records extracted using the saved template in a fresh side panel session; 80/80 cells extracted, 0 missing values, 0 errors; template persistence, dataset append to 40 records, template revision, and source provenance verified).
 - `npm audit`: 5 high-severity build-time advisories remain in `domutils <=4.0.2` via `wxt -> linkedom -> htmlparser2` (no fix available; not bundled into `.output/chrome-mv3/`).
 
 ## Key documents
@@ -30,4 +32,4 @@ Last reviewed: 2026-12-28.
 
 ## Next step
 
-Slice 4D planning (reusable list templates) — awaiting maintainer kickoff.
+Slice 4D.2 planning (list template management and visual selector repair) — awaiting maintainer kickoff.

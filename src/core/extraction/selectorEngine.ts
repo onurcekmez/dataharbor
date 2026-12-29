@@ -88,7 +88,7 @@ export function escapeCssAttrValue(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, ' ');
 }
 
-function isSuspiciousValue(value: string): boolean {
+export function isSuspiciousValue(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 64) {
     return true;
@@ -416,6 +416,14 @@ function isStableId(id: string): boolean {
   return !DYNAMIC_ID_PATTERNS.some((pattern) => pattern.test(trimmed));
 }
 
+const LIST_DYNAMIC_CLASS_PATTERNS = [
+  /^(css|sc|jsx|tw|chakra|Mui|radix|ng|svelte|astro)-/i,
+  /_[0-9a-f]{6,}$/i,
+  /^(?=.*\d)(?=.*[a-z])[a-z0-9]{8,}$/i,
+  /^\d+$/,
+  /[0-9]{5,}/,
+];
+
 function isStableClass(cls: string): boolean {
   const trimmed = cls.trim();
   if (!trimmed || trimmed.length > 40) {
@@ -428,6 +436,20 @@ function isStableClass(cls: string): boolean {
     return false;
   }
   return !isSuspiciousValue(trimmed);
+}
+
+/**
+ * Shared stability check for list detection, relative selectors, and structural signatures.
+ * Preserves ordinary semantic snake_case and word classes (e.g. `price_color`, `availability`)
+ * while rejecting framework-generated prefixes, hex-hash suffixes, mixed alphanumeric hashes,
+ * pure digits, long digit runs, and suspicious values.
+ */
+export function isStableListClass(cls: string): boolean {
+  const trimmed = cls.trim();
+  if (!trimmed || trimmed !== cls || !isStableClass(trimmed)) {
+    return false;
+  }
+  return !LIST_DYNAMIC_CLASS_PATTERNS.some((pattern) => pattern.test(trimmed));
 }
 
 function getSafeAttributeCandidates(el: Element): string[] {

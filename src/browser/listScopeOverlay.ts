@@ -2,9 +2,15 @@ import type { PageContextToken } from '../core/contracts/messages';
 import {
   MAX_LIST_CANDIDATES,
   MAX_LIST_SIBLINGS_SCANNED,
+  buildDurableContainerRule,
   detectRepeatedCandidates,
+  detectRepeatedCandidatesForRule,
+  verifyContainerRuleMatch,
+  type BuildContainerRuleResult,
+  type DurableListContainerRule,
   type ListCandidateStatus,
   type ListScanLimitReason,
+  type PersistedContainerParentGuard,
 } from '../core/extraction/listDetection';
 import { isNodeExcludedInLiveDom } from '../core/extraction/visibility';
 import {
@@ -67,6 +73,8 @@ export interface ListScopeSnapshotDTO {
   canStepUp: boolean;
   canStepDown: boolean;
   warnings: string[];
+  templateId?: string;
+  templateRevision?: number;
 }
 
 export interface ListScopeActionResult {
@@ -81,6 +89,12 @@ export interface ListScopeActionResult {
     | 'no-child-history'
     | 'target-removed'
     | 'target-hidden'
+    | 'container-invalid'
+    | 'container-missing'
+    | 'container-ambiguous'
+    | 'container-hidden'
+    | 'container-structure-mismatch'
+    | 'no-matching-items'
     | 'stale-context'
     | 'error';
   snapshot?: ListScopeSnapshotDTO;
@@ -143,7 +157,32 @@ export interface ListScopeOverlayController {
     fields: ListFieldRule[],
     baseUrl: string,
     pageTitle: string,
-  ) => ListRowsExtractionResult | { ok: false; status: 'not-confirmed' | 'stale-context' | 'error'; message: string };
+  ) => ListRowsExtractionResult | { ok: false; status: 'not-confirmed' | 'template-scope-mismatch' | 'stale-context' | 'error'; message: string };
+  detectByRule: (
+    rule: DurableListContainerRule,
+    templateBinding: { templateId: string; templateRevision: number },
+    token: PageContextToken,
+    messages?: ListOverlayMessages,
+  ) => ListScopeActionResult;
+  buildContainerRule: (expectedScopeSessionId: string) => BuildContainerRuleResult | { ok: false; status: 'not-confirmed' };
+  extractRowsForTemplate: (
+    expectedScopeSessionId: string,
+    confirmedCandidateIds: string[],
+    templateBinding: {
+      templateId: string;
+      templateRevision: number;
+      templateName: string;
+      containerSelector: string;
+      containerStrategy: DurableListContainerRule['strategy'];
+      containerWarnings: Array<'fragile-selector'>;
+      parentGuard?: PersistedContainerParentGuard;
+    },
+    fields: ListFieldRule[],
+    baseUrl: string,
+    pageTitle: string,
+  ) =>
+    | ListRowsExtractionResult
+    | { ok: false; status: 'not-confirmed' | 'template-scope-mismatch' | 'container-mismatch' | 'stale-context' | 'error'; message: string };
   isOverlayMounted: () => boolean;
   isScopeConfirmed: () => boolean;
   getBoxCount: () => number;
@@ -186,6 +225,7 @@ export function createListScopeOverlayController(
   let warnings: string[] = [];
   let isConfirmed = false;
   let confirmedCandidateIds = new Set<string>();
+  let scopeTemplateBinding: { templateId: string; templateRevision: number } | null = null;
 
   // Separate WeakRef registry isolated from elementPicker's 32-item Fields registry.
   const trackedCandidates = new Map<string, TrackedCandidate>();
@@ -341,6 +381,7 @@ export function createListScopeOverlayController(
     ancestorTrail = [];
     isConfirmed = false;
     confirmedCandidateIds = new Set<string>();
+    scopeTemplateBinding = null;
     activeToken = null;
   };
 
@@ -402,6 +443,12 @@ export function createListScopeOverlayController(
       canStepUp,
       canStepDown: ancestorTrail.length > 0,
       warnings: [...warnings],
+      ...(scopeTemplateBinding
+        ? {
+            templateId: scopeTemplateBinding.templateId,
+            templateRevision: scopeTemplateBinding.templateRevision,
+          }
+        : {}),
     };
   };
 
@@ -658,6 +705,7 @@ export function createListScopeOverlayController(
     sampleCandidateId = nextSampleCandidateId;
     isConfirmed = false;
     confirmedCandidateIds = new Set<string>();
+    scopeTemplateBinding = null;
 
     for (const [cid, entry] of nextCandidates.entries()) {
       trackedCandidates.set(cid, entry);
@@ -835,6 +883,10 @@ export function createListScopeOverlayController(
       if (!scopeSessionId || scopeSessionId !== expectedScopeSessionId || !isConfirmed) {
         return { ok: false, status: 'not-confirmed', message: 'scope-not-confirmed' };
       }
+      // Strict trust boundary: manual extraction must never run against a template-detected scope.
+      if (scopeTemplateBinding !== null) {
+        return { ok: false, status: 'template-scope-mismatch', message: 'expected-manual-scope' };
+      }
       const seenRequested = new Set<string>();
       for (const id of requestedIds) {
         if (seenRequested.has(id)) {
@@ -872,6 +924,164 @@ export function createListScopeOverlayController(
       }
 
       return extractListRows(rowTargets, fields, baseUrl, pageTitle, scopeSessionId);
+    },
+    detectByRule(rule, templateBinding, token, messages) {
+      const outcome = detectRepeatedCandidatesForRule(rule, document);
+      if (!outcome.ok) {
+        return { ok: false, status: outcome.status, message: outcome.status };
+      }
+      const detected = outcome.result;
+      const nextCandidates = new Map<string, TrackedCandidate>();
+      let nextSampleCandidateId = '';
+      for (let i = 0; i < detected.candidates.length; i += 1) {
+        const raw = detected.candidates[i]!;
+        const cid = nextScopeId('lc');
+        if (raw.element === detected.sampleElement) {
+          nextSampleCandidateId = cid;
+        }
+        nextCandidates.set(cid, {
+          candidateId: cid,
+          index: i,
+          ref: new WeakRef(raw.element),
+          tagName: raw.tagName,
+          textPreview: raw.textPreview,
+          matchStatus: raw.matchStatus,
+          included: raw.included,
+          score: raw.score,
+        });
+      }
+      if (!nextSampleCandidateId || !nextCandidates.has(nextSampleCandidateId)) {
+        return { ok: false, status: 'no-matching-items', message: 'sample-candidate-missing' };
+      }
+
+      unmountOverlayOnly();
+      trackedCandidates.clear();
+
+      scopeSessionId = nextScopeId('lscope');
+      parentRef = new WeakRef(detected.parentElement);
+      sampleRef = new WeakRef(detected.sampleElement);
+      parentSelector = detected.parentSelector;
+      parentTag = detected.parentTag;
+      itemTag = detected.itemTag;
+      hiddenSkippedCount = detected.hiddenSkippedCount;
+      scannedSiblingCount = detected.scannedSiblingCount;
+      truncated = detected.truncated;
+      scanLimitReason = detected.scanLimitReason;
+      canStepUp = false;
+      warnings = detected.warnings;
+      ancestorTrail = [];
+      sampleCandidateId = nextSampleCandidateId;
+      isConfirmed = false;
+      confirmedCandidateIds = new Set<string>();
+      scopeTemplateBinding = {
+        templateId: templateBinding.templateId,
+        templateRevision: templateBinding.templateRevision,
+      };
+
+      for (const [cid, entry] of nextCandidates.entries()) {
+        trackedCandidates.set(cid, entry);
+      }
+
+      mountOverlay(token, messages ?? activeMessages ?? DEFAULT_MESSAGES);
+      return {
+        ok: true,
+        status: 'detected',
+        snapshot: buildSnapshot(),
+      };
+    },
+    buildContainerRule(expectedScopeSessionId) {
+      if (!scopeSessionId || scopeSessionId !== expectedScopeSessionId || !isConfirmed) {
+        return { ok: false, status: 'not-confirmed' };
+      }
+      const parent = parentRef?.deref() ?? null;
+      const sample = sampleRef?.deref() ?? null;
+      if (!parent || !sample) {
+        return { ok: false, status: 'target-excluded' };
+      }
+      return buildDurableContainerRule(parent, sample, document);
+    },
+    extractRowsForTemplate(
+      expectedScopeSessionId,
+      requestedIds,
+      templateBinding,
+      fields,
+      baseUrl,
+      pageTitle,
+    ) {
+      if (!scopeSessionId || scopeSessionId !== expectedScopeSessionId || !isConfirmed) {
+        return { ok: false, status: 'not-confirmed', message: 'scope-not-confirmed' };
+      }
+      if (
+        !scopeTemplateBinding ||
+        scopeTemplateBinding.templateId !== templateBinding.templateId ||
+        scopeTemplateBinding.templateRevision !== templateBinding.templateRevision
+      ) {
+        return { ok: false, status: 'template-scope-mismatch', message: 'template-scope-mismatch' };
+      }
+      const seenRequested = new Set<string>();
+      for (const id of requestedIds) {
+        if (seenRequested.has(id)) {
+          return { ok: false, status: 'error', message: 'duplicate-candidate-id' };
+        }
+        seenRequested.add(id);
+      }
+      const parent = parentRef?.deref() ?? null;
+      if (!parent || !parent.isConnected || isNodeExcludedInLiveDom(parent, document.defaultView)) {
+        return { ok: false, status: 'container-mismatch', message: 'container-removed-or-hidden' };
+      }
+      // Re-verify the container DOM node uniquely matches the persisted selector AND
+      // satisfies any required parentGuard structural signature before extracting rows.
+      const containerCheck = verifyContainerRuleMatch(
+        {
+          selector: templateBinding.containerSelector,
+          strategy: templateBinding.containerStrategy,
+          warnings: templateBinding.containerWarnings,
+          ...(templateBinding.parentGuard ? { parentGuard: templateBinding.parentGuard } : {}),
+        },
+        parent,
+        document,
+      );
+      if (!containerCheck.ok) {
+        return { ok: false, status: 'container-mismatch', message: containerCheck.status };
+      }
+
+      const win = document.defaultView;
+      const rowTargets: ListRowTarget[] = [];
+      for (let i = 0; i < requestedIds.length; i += 1) {
+        const cid = requestedIds[i]!;
+        if (!confirmedCandidateIds.has(cid)) {
+          rowTargets.push({ rowId: cid, index: i, element: null, issue: 'unconfirmed' });
+          continue;
+        }
+        const tracked = trackedCandidates.get(cid);
+        const el = tracked?.ref.deref() ?? null;
+        if (!tracked || !el || !el.isConnected) {
+          rowTargets.push({ rowId: cid, index: i, element: null, issue: 'removed' });
+          continue;
+        }
+        if (el.parentElement !== parent) {
+          rowTargets.push({ rowId: cid, index: i, element: null, issue: 'moved' });
+          continue;
+        }
+        if (isNodeExcludedInLiveDom(el, win)) {
+          rowTargets.push({ rowId: cid, index: i, element: null, issue: 'hidden' });
+          continue;
+        }
+        rowTargets.push({ rowId: cid, index: i, element: el });
+      }
+
+      const res = extractListRows(rowTargets, fields, baseUrl, pageTitle, scopeSessionId);
+      if (!res.ok) {
+        return res;
+      }
+      return {
+        ...res,
+        template: {
+          templateId: templateBinding.templateId,
+          templateRevision: templateBinding.templateRevision,
+          templateName: templateBinding.templateName,
+        },
+      };
     },
     isOverlayMounted() {
       return Boolean(ownedHost && ownedHost.isConnected);

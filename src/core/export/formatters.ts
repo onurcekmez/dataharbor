@@ -91,6 +91,11 @@ export interface ExportedListRecord {
     capturedAt: string;
     savedAt: string;
   };
+  template?: {
+    templateId: string;
+    templateRevision: number;
+    templateName: string;
+  };
 }
 
 export interface ListDatasetJsonExport {
@@ -188,6 +193,7 @@ function toExportedListRecord(record: StoredListRecord): ExportedListRecord {
       capturedAt: record.provenance.capturedAt,
       savedAt: record.provenance.savedAt,
     },
+    ...(record.template ? { template: { ...record.template } } : {}),
   };
 }
 
@@ -327,6 +333,11 @@ export function formatExportMarkdown(
         lines.push(`- Source: \`${record.provenance.sanitizedUrl.replace(/`/g, '')}\``);
       }
       lines.push(`- Mode: list`);
+      if (record.template) {
+        lines.push(
+          `- Template: ${escapeMarkdownMetadata(record.template.templateName)} (rev ${record.template.templateRevision})`,
+        );
+      }
       lines.push(`- Row index: ${record.rowIndex}`);
       lines.push(`- Captured at: ${formatSafeTimestamp(record.provenance.capturedAt)}`);
       lines.push(`- Saved at: ${formatSafeTimestamp(record.provenance.savedAt)}`);

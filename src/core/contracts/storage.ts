@@ -303,6 +303,7 @@ export const StoredListRecordSchema = z.object({
   values: z.array(StoredFieldValueSchema).min(1).max(MAX_FIELDS),
   warnings: z.array(z.string()).max(20),
   provenance: RecordProvenanceSchema,
+  template: TemplateProvenanceSchema.optional(),
 });
 export type StoredListRecord = z.infer<typeof StoredListRecordSchema>;
 
@@ -616,6 +617,7 @@ export const SaveListBatchInputSchema = z
     warnings: z.array(z.string()).max(20),
     sanitizedUrl: z.string().nullable(),
     capturedAt: z.string().min(1),
+    template: TemplateProvenanceSchema.optional(),
   })
   .strict()
   .superRefine((data, ctx) => {
@@ -878,7 +880,7 @@ export async function computeFieldsSavePayloadHash(input: SaveFieldsRecordInput)
 }
 
 export async function computeListSavePayloadHash(input: SaveListBatchInput): Promise<string> {
-  const canonical = JSON.stringify({
+  const canonicalObj: Record<string, unknown> = {
     recordKind: 'list',
     target:
       input.target.kind === 'existing'
@@ -897,6 +899,14 @@ export async function computeListSavePayloadHash(input: SaveListBatchInput): Pro
     warnings: input.warnings,
     sanitizedUrl: sanitizeStoredProvenanceUrl(input.sanitizedUrl),
     capturedAt: input.capturedAt,
-  });
-  return digestCanonical(canonical);
+  };
+  // Include template provenance only when present so Slice 4C non-template hashes stay identical.
+  if (input.template) {
+    canonicalObj.template = {
+      templateId: input.template.templateId,
+      templateRevision: input.template.templateRevision,
+      templateName: input.template.templateName,
+    };
+  }
+  return digestCanonical(JSON.stringify(canonicalObj));
 }

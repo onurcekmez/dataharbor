@@ -7,6 +7,18 @@ import {
   type NumberLocale,
 } from '../extraction/fieldExtraction';
 import { MAX_SELECTOR_LENGTH, isSuspiciousSelector } from '../extraction/selectorEngine';
+import {
+  MAX_LIST_CONTAINER_CLASSES,
+  MAX_LIST_CONTAINER_PARENT_CHILDREN,
+  MAX_LIST_PROFILE_NODES,
+  MAX_LIST_PROFILE_TAGS,
+  MAX_LIST_SIGNATURE_LENGTH,
+  isSafeStructuralSignature,
+} from '../extraction/listDetection';
+import {
+  isSafeRelativeSelector,
+  selectorRequiresStructuralGuard,
+} from '../extraction/listExtraction';
 import { SelectorStrategySchema } from './selection';
 
 export const TEMPLATE_SCHEMA_VERSION = 1;
@@ -152,8 +164,11 @@ export function matchesSiteRule(rule: SiteRule, rawPageUrl: string | null | unde
 export function buildTemplateNormalizedKey(
   siteRule: SiteRule,
   normalizedName: string,
+  mode: 'fields' | 'list' = 'fields',
 ): string {
-  return `${siteRule.origin}|${siteRule.pathPrefix ?? ''}|${normalizedName.toLocaleLowerCase('en-US')}`;
+  const base = `${siteRule.origin}|${siteRule.pathPrefix ?? ''}|${normalizedName.toLocaleLowerCase('en-US')}`;
+  // Preserve legacy fields template normalizedKey unchanged; isolate list templates by prefix.
+  return mode === 'list' ? `list|${base}` : base;
 }
 
 export const SiteRuleSchema = z
@@ -209,11 +224,7 @@ export const TemplateFieldDefinitionSchema = z.object({
 });
 export type TemplateFieldDefinition = z.infer<typeof TemplateFieldDefinitionSchema>;
 
-/**
- * Reusable field extraction rule template. Intentionally excludes captured values,
- * raw page URLs, context tokens, ephemeral picker refs, and user session data.
- */
-export const TemplateSchema = z.object({
+export const FieldsTemplateSchema = z.object({
   id: z.string().min(1).max(128),
   schemaVersion: z.literal(TEMPLATE_SCHEMA_VERSION),
   revision: z.number().int().positive(),
@@ -225,7 +236,244 @@ export const TemplateSchema = z.object({
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
 });
+export type FieldsTemplate = z.infer<typeof FieldsTemplateSchema>;
+
+const TableRowSignatureSchema = z
+  .object({
+    cellCount: z.number().int().min(1).max(MAX_LIST_CONTAINER_PARENT_CHILDREN),
+    totalSpan: z.number().int().min(1).max(4800),
+    hasColspan: z.boolean(),
+    cellPattern: z
+      .string()
+      .min(2)
+      .max(256)
+      .regex(/^(?:TH|TD)(?:,(?:TH|TD))*$/),
+    spanPattern: z
+      .string()
+      .min(1)
+      .max(256)
+      .regex(/^\d+(?:,\d+)*$/),
+  })
+  .strict();
+
+export const PersistedStructuralProfileSchema = z
+  .object({
+    tagName: z.string().regex(/^[A-Z][A-Z0-9-]{0,31}$/),
+    childTagCounts: z
+      .array(
+        z.tuple([
+          z.string().regex(/^[A-Z][A-Z0-9-]{0,31}$/),
+          z.number().int().positive().max(MAX_LIST_PROFILE_NODES),
+        ]),
+      )
+      .max(MAX_LIST_PROFILE_TAGS),
+    maxDepth: z.number().int().min(0).max(4),
+    tableRow: TableRowSignatureSchema.nullable(),
+  })
+  .strict()
+  .superRefine((profile, ctx) => {
+    const seen = new Set<string>();
+    let total = 0;
+    for (let i = 0; i < profile.childTagCounts.length; i += 1) {
+      const [tag, count] = profile.childTagCounts[i]!;
+      if (seen.has(tag)) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'duplicate-profile-tag',
+          path: ['childTagCounts', i, 0],
+        });
+        return;
+      }
+      seen.add(tag);
+      total += count;
+      if (total > MAX_LIST_PROFILE_NODES) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'sample-profile-truncated',
+          path: ['childTagCounts'],
+        });
+        return;
+      }
+    }
+  });
+
+export const ContainerParentGuardSchema = z
+  .object({
+    parentTagName: z.string().regex(/^[A-Z][A-Z0-9-]{0,31}$/),
+    containerTagName: z.string().regex(/^[A-Z][A-Z0-9-]{0,31}$/),
+    containerChildIndex: z.number().int().min(0).max(MAX_LIST_CONTAINER_PARENT_CHILDREN - 1),
+    parentChildPattern: z
+      .string()
+      .min(1)
+      .max(MAX_LIST_SIGNATURE_LENGTH)
+      .refine((sig) => isSafeStructuralSignature(sig), { message: 'unsafe-structural-signature' }),
+  })
+  .strict();
+
+export const ListContainerRuleSchema = z
+  .object({
+    selector: z
+      .string()
+      .min(1)
+      .max(MAX_SELECTOR_LENGTH)
+      .refine((s) => !isSuspiciousSelector(s), { message: 'suspicious-selector' }),
+    strategy: SelectorStrategySchema,
+    itemTag: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/),
+    itemStableClasses: z
+      .array(
+        z
+          .string()
+          .min(1)
+          .max(40)
+          .refine((cls) => isSafeRelativeSelector(`.${cls}`), { message: 'unsafe-class-token' }),
+      )
+      .max(MAX_LIST_CONTAINER_CLASSES),
+    sampleProfile: PersistedStructuralProfileSchema,
+    parentGuard: ContainerParentGuardSchema.optional(),
+    warnings: z.array(z.enum(['fragile-selector'])).max(5),
+  })
+  .strict()
+  .superRefine((rule, ctx) => {
+    const trimmed = rule.selector.trim();
+    const parts = trimmed.split(/[\s>]+/).filter(Boolean);
+    const leaf = parts[parts.length - 1] ?? '';
+    const isFragile =
+      rule.strategy === 'nth-of-type' ||
+      rule.warnings.includes('fragile-selector') ||
+      trimmed.includes(':nth-of-type(') ||
+      (!leaf.includes('#') && !leaf.includes('.') && !leaf.includes('['));
+    if (isFragile && !rule.parentGuard) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'fragile-container-guard-required',
+        path: ['parentGuard'],
+      });
+    }
+    if (rule.itemTag.toUpperCase() !== rule.sampleProfile.tagName) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'sample-profile-tag-mismatch',
+        path: ['sampleProfile', 'tagName'],
+      });
+    }
+  });
+export type ListContainerRule = z.infer<typeof ListContainerRuleSchema>;
+
+export const PersistedListPositionalCheckSchema = z
+  .object({
+    parentSelector: z
+      .string()
+      .max(MAX_SELECTOR_LENGTH)
+      .refine((s) => s === '' || s === ':self' || isSafeRelativeSelector(s), {
+        message: 'unsafe-positional-parent',
+      }),
+    childTagPattern: z
+      .string()
+      .min(1)
+      .max(MAX_LIST_SIGNATURE_LENGTH)
+      .refine((sig) => isSafeStructuralSignature(sig), { message: 'unsafe-structural-signature' }),
+    parentChildIndices: z
+      .array(z.number().int().nonnegative().max(MAX_LIST_CONTAINER_PARENT_CHILDREN))
+      .max(6)
+      .optional(),
+  })
+  .strict();
+
+export const ListTemplateFieldDefinitionSchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    name: z
+      .string()
+      .transform(normalizeTemplateFieldName)
+      .refine((v) => v.length >= 1 && v.length <= MAX_FIELD_NAME_CHARS, {
+        message: 'invalid-field-name',
+      }),
+    selector: z
+      .string()
+      .min(1)
+      .max(MAX_SELECTOR_LENGTH)
+      .refine((s) => isSafeRelativeSelector(s), { message: 'unsafe-relative-selector' }),
+    strategy: z.enum(['self', 'attribute', 'class', 'parent-relative', 'nth-of-type']),
+    extractionType: TemplateExtractionTypeSchema,
+    dataType: TemplateDataTypeSchema,
+    numberLocale: TemplateNumberLocaleSchema.optional(),
+    warnings: z.array(z.enum(['fragile-selector'])).max(5),
+    positionalChecks: z.array(PersistedListPositionalCheckSchema).max(10),
+  })
+  .strict()
+  .superRefine((field, ctx) => {
+    if (
+      selectorRequiresStructuralGuard(field.selector, field.strategy) &&
+      field.positionalChecks.length === 0
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'positional-guard-required',
+        path: ['positionalChecks'],
+      });
+    }
+  });
+export type ListTemplateFieldDefinition = z.infer<typeof ListTemplateFieldDefinitionSchema>;
+
+/**
+ * Reusable list extraction rule template. Excludes captured values, raw page URLs,
+ * context tokens, ephemeral candidate IDs, selection refs, and session data.
+ */
+export const ListTemplateSchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    schemaVersion: z.literal(TEMPLATE_SCHEMA_VERSION),
+    revision: z.number().int().positive(),
+    name: z.string().min(1).max(MAX_TEMPLATE_NAME_CHARS),
+    normalizedKey: z.string().min(1),
+    mode: z.literal('list'),
+    siteRule: SiteRuleSchema,
+    listContainer: ListContainerRuleSchema,
+    fields: z.array(ListTemplateFieldDefinitionSchema).min(1).max(MAX_FIELDS),
+    createdAt: z.string().min(1),
+    updatedAt: z.string().min(1),
+  })
+  .strict();
+export type ListTemplate = z.infer<typeof ListTemplateSchema>;
+
+export const TemplateSchema = z.discriminatedUnion('mode', [
+  FieldsTemplateSchema,
+  ListTemplateSchema,
+]);
 export type Template = z.infer<typeof TemplateSchema>;
+
+export const SaveListTemplateInputSchema = z
+  .object({
+    name: z
+      .string()
+      .transform(normalizeTemplateName)
+      .refine((v) => v.length >= 1 && v.length <= MAX_TEMPLATE_NAME_CHARS, {
+        message: 'invalid-template-name',
+      }),
+    siteRule: SiteRuleSchema,
+    listContainer: ListContainerRuleSchema,
+    fields: z.array(ListTemplateFieldDefinitionSchema).min(1).max(MAX_FIELDS),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    const seenIds = new Set<string>();
+    const seenNames = new Set<string>();
+    for (let i = 0; i < data.fields.length; i += 1) {
+      const f = data.fields[i]!;
+      if (seenIds.has(f.id)) {
+        ctx.addIssue({ code: 'custom', message: 'duplicate-field-id', path: ['fields', i, 'id'] });
+        return;
+      }
+      seenIds.add(f.id);
+      const key = normalizeTemplateFieldName(f.name).toLocaleLowerCase('en-US');
+      if (seenNames.has(key)) {
+        ctx.addIssue({ code: 'custom', message: 'duplicate-field-name', path: ['fields', i, 'name'] });
+        return;
+      }
+      seenNames.add(key);
+    }
+  });
+export type SaveListTemplateInput = z.infer<typeof SaveListTemplateInputSchema>;
 
 export const TemplateProvenanceSchema = z.object({
   templateId: z.string().min(1).max(128),
@@ -379,7 +627,7 @@ export const DeleteTemplateResponseSchema = z.object({
 export type DeleteTemplateResponse = z.infer<typeof DeleteTemplateResponseSchema>;
 
 export function hasTemplateContentChanged(
-  existing: Template,
+  existing: FieldsTemplate,
   next: { name: string; siteRule: SiteRule; fields: TemplateFieldDefinition[] },
 ): boolean {
   if (existing.name !== next.name) {

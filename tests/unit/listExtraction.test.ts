@@ -735,4 +735,183 @@ describe('relative selector engine and list extraction', () => {
     expect(res.rows[0]!.cells.map((c) => c.value)).toEqual(['https://example.com/1', 100, 'Northwind']);
     expect(res.rows[1]!.cells.map((c) => c.value)).toEqual(['https://example.com/2', 200, 'Harbor']);
   });
+
+  it('preserves semantic snake_case and long-word classes instead of falling back to nth-of-type', () => {
+    const doc = mountFixture('catalog-grid.html');
+    const sample = doc.querySelector('article.product_pod')!;
+
+    const priceSel = resolveRelativeFieldSelector(
+      sample.querySelector('.price_color')!,
+      sample,
+      'https://example.com/catalog',
+    );
+    expect(priceSel.ok).toBe(true);
+    expect(priceSel.strategy).toBe('class');
+    expect(priceSel.selector).toBe('p.price_color');
+    expect(priceSel.positionalChecks).toEqual([]);
+    expect(priceSel.warnings).not.toContain('fragile-selector');
+
+    const availSel = resolveRelativeFieldSelector(
+      sample.querySelector('.availability')!,
+      sample,
+      'https://example.com/catalog',
+    );
+    expect(availSel.ok).toBe(true);
+    expect(availSel.strategy).toBe('class');
+    expect(availSel.positionalChecks).toEqual([]);
+
+    // Dynamic/hash classes must still be rejected in favor of safe selectors/fallbacks.
+    document.body.innerHTML = `
+      <section>
+        <article class="card">
+          <span class="css-9z8y7x">A</span>
+          <span class="card_a1b2c3">B</span>
+        </article>
+      </section>
+    `;
+    const dynCard = document.querySelector('article.card')!;
+    const dynSel1 = resolveRelativeFieldSelector(dynCard.children[0]!, dynCard, 'https://example.com/list');
+    const dynSel2 = resolveRelativeFieldSelector(dynCard.children[1]!, dynCard, 'https://example.com/list');
+    expect(dynSel1.selector).not.toContain('css-9z8y7x');
+    expect(dynSel2.selector).not.toContain('card_a1b2c3');
+  });
+
+  it('tolerates variable sibling presentation classes in guarded selectors without weakening drift guards', () => {
+    const doc = mountFixture('catalog-grid.html');
+    const cards = Array.from(doc.querySelectorAll('article.product_pod'));
+    expect(cards.length).toBe(5);
+    const sample = cards[0]!;
+
+    // Guarded bare-tag selector (h3 > a) must succeed across cards whose unrelated star-rating modifier varies.
+    const titleLinkSel = resolveRelativeFieldSelector(
+      sample.querySelector('h3 > a')!,
+      sample,
+      'https://example.com/catalog',
+    );
+    expect(titleLinkSel.ok).toBe(true);
+    expect(titleLinkSel.positionalChecks!.length).toBeGreaterThanOrEqual(2);
+
+    const extracted = extractListRows(
+      cards.map((el, index) => ({ rowId: `cat-${index}`, index, element: el })),
+      [
+        {
+          id: 'f-title',
+          name: 'Title',
+          selector: titleLinkSel.selector!,
+          strategy: titleLinkSel.strategy!,
+          extractionType: 'visible-text',
+          dataType: 'text',
+          warnings: titleLinkSel.warnings,
+          positionalChecks: titleLinkSel.positionalChecks,
+        },
+      ],
+      'https://example.com/catalog',
+      'Catalog',
+      'scope-catalog',
+    );
+    expect(extracted.ok).toBe(true);
+    expect(extracted.rows.map((r) => r.cells[0]!.value)).toEqual([
+      'Alpha Guide',
+      'Beta Handbook',
+      'Gamma Notes',
+      'Delta Manual',
+      'Epsilon Primer',
+    ]);
+
+    // Fail-closed protections: compound-class swap, non-target sibling swap, target-slot class change,
+    // disjoint sibling class replacement, and malformed persisted childTagPattern must all mismatch.
+    document.body.innerHTML = `
+      <section>
+        <article class="sw"><div class="cell col-a">A</div><div class="cell col-b">B</div><h3><a>T1</a></h3></article>
+        <article class="sw"><div class="cell col-b">B</div><div class="cell col-a">A</div><h3><a>T2</a></h3></article>
+        <article class="sw"><div class="cell col-a">A</div><div class="cell col-b">B</div><h3 class="alt"><a>T3</a></h3></article>
+      </section>
+    `;
+    const [s1, s2, s3] = Array.from(document.querySelectorAll('article.sw'));
+    const sLink = resolveRelativeFieldSelector(s1!.querySelector('h3 > a')!, s1!, 'https://example.com/list');
+    expect(sLink.ok).toBe(true);
+    const swapGuardRes = extractListRows(
+      [
+        { rowId: 's1', index: 0, element: s1! },
+        { rowId: 's2', index: 1, element: s2! },
+        { rowId: 's3', index: 2, element: s3! },
+      ],
+      [
+        {
+          id: 'f-t',
+          name: 'Title',
+          selector: sLink.selector!,
+          strategy: sLink.strategy!,
+          extractionType: 'visible-text',
+          dataType: 'text',
+          warnings: sLink.warnings,
+          positionalChecks: sLink.positionalChecks,
+        },
+      ],
+      'https://example.com/list',
+      'Swap',
+      'scope-sw',
+    );
+    expect(swapGuardRes.rows[0]!.cells[0]!.value).toBe('T1');
+    expect(swapGuardRes.rows[1]!.cells[0]!.value).toBeNull();
+    expect(swapGuardRes.rows[1]!.cells[0]!.warnings).toContain('positional-structure-mismatch');
+    expect(swapGuardRes.rows[2]!.cells[0]!.value).toBeNull();
+    expect(swapGuardRes.rows[2]!.cells[0]!.warnings).toContain('positional-structure-mismatch');
+
+    // Disjoint single-class sibling replacement and malformed persisted pattern.
+    document.body.innerHTML = `
+      <section>
+        <article class="dj"><p class="featured">F</p><h3><a>D1</a></h3></article>
+        <article class="dj"><p class="regular">R</p><h3><a>D2</a></h3></article>
+      </section>
+    `;
+    const [d1, d2] = Array.from(document.querySelectorAll('article.dj'));
+    const djLink = resolveRelativeFieldSelector(d1!.querySelector('h3 > a')!, d1!, 'https://example.com/list');
+    const djRes = extractListRows(
+      [
+        { rowId: 'd1', index: 0, element: d1! },
+        { rowId: 'd2', index: 1, element: d2! },
+      ],
+      [
+        {
+          id: 'f-d',
+          name: 'Title',
+          selector: djLink.selector!,
+          strategy: djLink.strategy!,
+          extractionType: 'visible-text',
+          dataType: 'text',
+          warnings: djLink.warnings,
+          positionalChecks: djLink.positionalChecks,
+        },
+      ],
+      'https://example.com/list',
+      'Disjoint',
+      'scope-dj',
+    );
+    expect(djRes.rows[0]!.cells[0]!.value).toBe('D1');
+    expect(djRes.rows[1]!.cells[0]!.value).toBeNull();
+    expect(djRes.rows[1]!.cells[0]!.warnings).toContain('positional-structure-mismatch');
+
+    const malformedRes = extractListRows(
+      [{ rowId: 'd1', index: 0, element: d1! }],
+      [
+        {
+          id: 'f-m',
+          name: 'Bad',
+          selector: 'h3 > a',
+          strategy: 'nth-of-type',
+          extractionType: 'visible-text',
+          dataType: 'text',
+          positionalChecks: [
+            { parentSelector: ':self', parentChildIndices: [], childTagPattern: 'DIV{value=Private text}' },
+          ],
+        },
+      ],
+      'https://example.com/list',
+      'Bad',
+      'scope-bad',
+    );
+    expect(malformedRes.rows[0]!.cells[0]!.value).toBeNull();
+    expect(malformedRes.rows[0]!.cells[0]!.warnings).toContain('positional-structure-mismatch');
+  });
 });

@@ -491,15 +491,16 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
                 </dd>
               </>
             )}
-            {selectedRecord.recordKind === 'fields' && selectedRecord.template && (
-              <>
-                <dt>{t('templates.provenanceLabel')}</dt>
-                <dd className="dh-meta-plain">
-                  {selectedRecord.template.templateName} (
-                  {t('templates.revisionLabel', { rev: selectedRecord.template.templateRevision })})
-                </dd>
-              </>
-            )}
+            {(selectedRecord.recordKind === 'fields' || selectedRecord.recordKind === 'list') &&
+              selectedRecord.template && (
+                <>
+                  <dt>{t('templates.provenanceLabel')}</dt>
+                  <dd className="dh-meta-plain">
+                    {selectedRecord.template.templateName} (
+                    {t('templates.revisionLabel', { rev: selectedRecord.template.templateRevision })})
+                  </dd>
+                </>
+              )}
             {selectedRecord.provenance.sanitizedUrl && (
               <>
                 <dt>{t('capture.sourceLabel')}</dt>

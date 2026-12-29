@@ -38,6 +38,7 @@ import {
   DuplicateTemplateInputSchema,
   DuplicateTemplateResponseSchema,
   MAX_TEMPLATE_NAME_CHARS,
+  SaveListTemplateInputSchema,
   SaveTemplateInputSchema,
   SaveTemplateResponseSchema,
   TEMPLATE_SCHEMA_VERSION,
@@ -51,6 +52,8 @@ import {
   normalizeTemplateName,
   type DeleteTemplateResponse,
   type DuplicateTemplateResponse,
+  type FieldsTemplate,
+  type ListTemplate,
   type SaveTemplateResponse,
   type SiteRule,
   type Template,
@@ -331,6 +334,14 @@ export async function saveFieldsRecord(
             message: 'template-not-found',
           });
         }
+        if (tpl.mode !== 'fields') {
+          return SaveFieldsRecordResponseSchema.parse({
+            ok: false,
+            status: 'validation-error',
+            operationId: input.operationId,
+            message: 'template-mode-mismatch',
+          });
+        }
         if (
           tpl.revision !== input.template.templateRevision ||
           tpl.name !== input.template.templateName
@@ -535,7 +546,7 @@ export async function saveListBatch(
   }));
 
   try {
-    return await db.transaction('rw', [db.datasets, db.runs, db.records], async () => {
+    return await db.transaction('rw', [db.datasets, db.runs, db.records, db.templates], async () => {
       const existingRun = await db.runs.where('operationId').equals(input.operationId).first();
       const existingBatchRecord = await db.records.where('operationId').equals(input.operationId).first();
 
@@ -630,6 +641,64 @@ export async function saveListBatch(
         }
       }
 
+      // Validate list template provenance strictly for NEW batches so past records remain
+      // idempotent even if templates are revised or deleted later.
+      if (input.template) {
+        const tpl = await db.templates.get(input.template.templateId);
+        if (!tpl) {
+          return SaveListBatchResponseSchema.parse({
+            ok: false,
+            status: 'validation-error',
+            operationId: input.operationId,
+            message: 'template-not-found',
+          });
+        }
+        if (tpl.mode !== 'list') {
+          return SaveListBatchResponseSchema.parse({
+            ok: false,
+            status: 'validation-error',
+            operationId: input.operationId,
+            message: 'template-mode-mismatch',
+          });
+        }
+        if (
+          tpl.revision !== input.template.templateRevision ||
+          tpl.name !== input.template.templateName
+        ) {
+          return SaveListBatchResponseSchema.parse({
+            ok: false,
+            status: 'validation-error',
+            operationId: input.operationId,
+            message: 'template-provenance-mismatch',
+          });
+        }
+        const expectedCols = normalizeFieldColumns(
+          tpl.fields.map((f) => ({
+            id: f.id,
+            name: f.name,
+            extractionType: f.extractionType,
+            dataType: f.dataType,
+            ...(f.dataType === 'number' ? { numberLocale: f.numberLocale ?? 'en' } : {}),
+          })),
+        );
+        if (!areFieldSchemasCompatible(expectedCols, input.columns)) {
+          return SaveListBatchResponseSchema.parse({
+            ok: false,
+            status: 'schema-mismatch',
+            operationId: input.operationId,
+            message: 'template-schema-mismatch',
+          });
+        }
+        if (!safeUrl || !matchesSiteRule(tpl.siteRule, safeUrl)) {
+          return SaveListBatchResponseSchema.parse({
+            ok: false,
+            status: 'validation-error',
+            operationId: input.operationId,
+            message: 'template-site-mismatch',
+          });
+        }
+      }
+
       const now = new Date().toISOString();
       let dataset: ListDataset;
 
@@ -702,6 +771,7 @@ export async function saveListBatch(
         status: 'completed',
         recordCount: input.rows.length,
         createdAt: now,
+        ...(input.template ? { template: { ...input.template } } : {}),
       };
 
       const records: StoredListRecord[] = input.rows.map((row) => ({
@@ -729,6 +799,7 @@ export async function saveListBatch(
           capturedAt: input.capturedAt,
           savedAt: now,
         },
+        ...(input.template ? { template: { ...input.template } } : {}),
       }));
 
       await db.runs.add(run);
@@ -870,6 +941,87 @@ export async function saveTemplate(
   }
 }
 
+export async function saveListTemplate(
+  rawInput: unknown,
+  db: DataHarborDB = getSharedDb(),
+): Promise<SaveTemplateResponse> {
+  const parsed = SaveListTemplateInputSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    return SaveTemplateResponseSchema.parse({
+      ok: false,
+      status: 'validation-error',
+      message: parsed.error.issues[0]?.message ?? 'invalid-template',
+    });
+  }
+
+  const input = parsed.data;
+  const normalizedKey = buildTemplateNormalizedKey(input.siteRule, input.name, 'list');
+
+  try {
+    return await db.transaction('rw', [db.templates], async () => {
+      const existing = await db.templates.where('normalizedKey').equals(normalizedKey).first();
+      if (existing) {
+        return SaveTemplateResponseSchema.parse({
+          ok: false,
+          status: 'name-conflict',
+          existingTemplateId: existing.id,
+          message: 'template-name-exists',
+        });
+      }
+
+      const now = new Date().toISOString();
+      const template: ListTemplate = {
+        id: generateId('ltpl'),
+        schemaVersion: TEMPLATE_SCHEMA_VERSION,
+        revision: 1,
+        name: input.name,
+        normalizedKey,
+        mode: 'list',
+        siteRule: input.siteRule,
+        listContainer: input.listContainer,
+        fields: input.fields.map((f) => ({
+          id: f.id,
+          name: normalizeTemplateFieldName(f.name),
+          selector: f.selector.trim(),
+          strategy: f.strategy,
+          extractionType: f.extractionType,
+          dataType: f.dataType,
+          ...(f.dataType === 'number' ? { numberLocale: f.numberLocale ?? 'en' } : {}),
+          warnings: f.warnings.filter((w): w is 'fragile-selector' => w === 'fragile-selector'),
+          positionalChecks: f.positionalChecks.map((c) => ({
+            parentSelector: c.parentSelector,
+            childTagPattern: c.childTagPattern,
+            ...(c.parentChildIndices ? { parentChildIndices: [...c.parentChildIndices] } : {}),
+          })),
+        })),
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      await db.templates.add(template);
+      return SaveTemplateResponseSchema.parse({
+        ok: true,
+        status: 'saved',
+        template,
+      });
+    });
+  } catch (error) {
+    const err = error as { name?: string; message?: string };
+    if (err?.name === 'ConstraintError') {
+      return SaveTemplateResponseSchema.parse({
+        ok: false,
+        status: 'name-conflict',
+        message: 'template-name-exists',
+      });
+    }
+    return SaveTemplateResponseSchema.parse({
+      ok: false,
+      status: 'storage-error',
+      message: err?.message ?? 'storage-failure',
+    });
+  }
+}
+
 export async function listTemplates(db: DataHarborDB = getSharedDb()): Promise<Template[]> {
   return db.templates.orderBy('updatedAt').reverse().toArray();
 }
@@ -927,6 +1079,13 @@ export async function updateTemplate(
           message: 'template-not-found',
         });
       }
+      if (existing.mode !== 'fields') {
+        return UpdateTemplateResponseSchema.parse({
+          ok: false,
+          status: 'validation-error',
+          message: 'list-template-management-not-enabled',
+        });
+      }
       if (existing.revision !== input.expectedRevision) {
         return UpdateTemplateResponseSchema.parse({
           ok: false,
@@ -963,7 +1122,7 @@ export async function updateTemplate(
       }
 
       const now = new Date().toISOString();
-      const updated: Template = {
+      const updated: FieldsTemplate = {
         id: existing.id,
         schemaVersion: existing.schemaVersion,
         revision: existing.revision + 1,
@@ -1030,6 +1189,13 @@ export async function duplicateTemplate(
           message: 'template-not-found',
         });
       }
+      if (existing.mode !== 'fields') {
+        return DuplicateTemplateResponseSchema.parse({
+          ok: false,
+          status: 'validation-error',
+          message: 'list-template-management-not-enabled',
+        });
+      }
 
       let candidateName: string;
       let normalizedKey: string;
@@ -1065,7 +1231,7 @@ export async function duplicateTemplate(
 
       const now = new Date().toISOString();
       // Preserve stable field IDs so duplicates stay schema-compatible with matching datasets.
-      const copy: Template = {
+      const copy: FieldsTemplate = {
         id: generateId('tpl'),
         schemaVersion: TEMPLATE_SCHEMA_VERSION,
         revision: 1,
@@ -1133,6 +1299,14 @@ export async function deleteTemplate(
           status: 'not-found',
           id: input.id,
           message: 'template-not-found',
+        });
+      }
+      if (existing.mode !== 'fields') {
+        return DeleteTemplateResponseSchema.parse({
+          ok: false,
+          status: 'storage-error',
+          id: input.id,
+          message: 'list-template-management-not-enabled',
         });
       }
       if (existing.revision !== input.expectedRevision) {
