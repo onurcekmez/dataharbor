@@ -1,0 +1,406 @@
+import {
+  checkContextMatch,
+  type PageContextToken,
+} from '../../core/contracts/messages';
+import {
+  SelectionActionResponseSchema,
+  SelectorValidationResponseSchema,
+  type PickerMessages,
+  type SelectionActionResponse,
+  type SelectorValidationResponse,
+} from '../../core/contracts/selection';
+import { classifyTabUrl } from '../permissions';
+import {
+  toSerializableContext,
+  buildInjectionTarget,
+} from './injection';
+
+export async function runPickerOnTab(
+  action: 'mount' | 'unmount',
+  context: PageContextToken,
+  messages?: PickerMessages,
+): Promise<SelectionActionResponse> {
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(context.tabId);
+  } catch {
+    return SelectionActionResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      message: 'tab-changed',
+    });
+  }
+
+  if (action === 'mount' && !tab.active) {
+    return SelectionActionResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      message: 'tab-not-active',
+    });
+  }
+
+  const check = classifyTabUrl(tab.url);
+  if (!check.supported) {
+    return SelectionActionResponseSchema.parse({
+      ok: false,
+      status: check.reason === 'permission-missing' ? 'permission-denied' : 'unsupported-page',
+      message: check.reason,
+    });
+  }
+
+  const currentPageUrl = tab.url ?? '';
+  if (action === 'mount') {
+    const urlCheck = checkContextMatch(context, {
+      tabId: tab.id ?? -1,
+      frameId: context.frameId,
+      documentId: context.documentId,
+      pageUrl: currentPageUrl,
+    });
+    if (!urlCheck.matches) {
+      return SelectionActionResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        message: urlCheck.reason,
+      });
+    }
+  }
+
+  try {
+    const target = buildInjectionTarget(context);
+
+    if (action === 'mount') {
+      const injected = await chrome.scripting.executeScript({
+        target,
+        files: ['content-picker.js'],
+      });
+      const firstInjection = injected[0] as
+        | (chrome.scripting.InjectionResult<unknown> & { documentId?: string })
+        | undefined;
+
+      const docCheck = checkContextMatch(context, {
+        tabId: tab.id ?? -1,
+        frameId: firstInjection?.frameId ?? context.frameId,
+        documentId: firstInjection?.documentId,
+        pageUrl: currentPageUrl,
+      });
+      if (!docCheck.matches) {
+        return SelectionActionResponseSchema.parse({
+          ok: false,
+          status: 'stale-context',
+          message: docCheck.reason,
+        });
+      }
+    }
+
+    const [dispatch] = await chrome.scripting.executeScript({
+      target,
+      func: (
+        op: 'mount' | 'unmount',
+        ctx: ReturnType<typeof toSerializableContext>,
+        pickerMsgs: PickerMessages | null,
+      ) => {
+        const normalizedCtx: PageContextToken = {
+          tabId: ctx.tabId,
+          frameId: ctx.frameId,
+          documentId: ctx.documentId ?? undefined,
+          pageUrl: ctx.pageUrl,
+          requestId: ctx.requestId,
+          sessionGen: ctx.sessionGen,
+        };
+        const api = (globalThis as Record<string, unknown>).__DATAHARBOR_PICKER__ as
+          | {
+              mount: (token: PageContextToken, msgs?: PickerMessages) => { ok: boolean; overlayId: string };
+              unmount: (expected?: { requestId?: string; sessionGen?: number; documentId?: string }) => {
+                ok: boolean;
+                removed: boolean;
+                reason?: string;
+              };
+            }
+          | undefined;
+        if (!api) {
+          return { ok: false, status: 'error' as const, message: 'picker-not-ready' };
+        }
+        if (op === 'mount') {
+          if (window.location.href !== normalizedCtx.pageUrl) {
+            return { ok: false, status: 'stale-context' as const, message: 'url-changed' };
+          }
+          const mounted = api.mount(normalizedCtx, pickerMsgs ?? undefined);
+          return { ok: mounted.ok, status: 'active' as const };
+        }
+        const result = api.unmount({
+          requestId: normalizedCtx.requestId,
+          sessionGen: normalizedCtx.sessionGen,
+          documentId: normalizedCtx.documentId,
+        });
+        if (!result.ok) {
+          return { ok: false, status: 'stale-context' as const, message: result.reason ?? 'token-mismatch' };
+        }
+        return { ok: true, status: 'cancelled' as const };
+      },
+      args: [action, toSerializableContext(context), messages ?? null],
+    });
+
+    const value = dispatch?.result;
+    if (!value) {
+      return SelectionActionResponseSchema.parse({
+        ok: false,
+        status: 'error',
+        message: 'empty-picker-result',
+      });
+    }
+
+    if (action === 'mount' && value.ok && value.status === 'active') {
+      const postTab = await chrome.tabs.get(context.tabId).catch(() => null);
+      const postCheck = postTab
+        ? checkContextMatch(context, {
+            tabId: postTab.id ?? -1,
+            frameId: context.frameId,
+            documentId: context.documentId,
+            pageUrl: postTab.url ?? '',
+          })
+        : { matches: false as const, reason: 'tab-changed' as const };
+      if (!postTab || !postTab.active || !postCheck.matches) {
+        await chrome.scripting
+          .executeScript({
+            target,
+            func: (ctx: ReturnType<typeof toSerializableContext>) => {
+              const api = (globalThis as Record<string, unknown>).__DATAHARBOR_PICKER__ as
+                | { unmount: (expected?: { requestId?: string; sessionGen?: number; documentId?: string }) => unknown }
+                | undefined;
+              api?.unmount({
+                requestId: ctx.requestId,
+                sessionGen: ctx.sessionGen,
+                documentId: ctx.documentId ?? undefined,
+              });
+            },
+            args: [toSerializableContext(context)],
+          })
+          .catch(() => {
+            // Document may already be closed.
+          });
+        return SelectionActionResponseSchema.parse({
+          ok: false,
+          status: 'stale-context',
+          message: !postTab || !postTab.active ? 'tab-changed' : postCheck.matches ? 'tab-changed' : postCheck.reason,
+        });
+      }
+    }
+
+    return SelectionActionResponseSchema.parse(value);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const isPermission =
+      msg.includes('Cannot access contents') ||
+      msg.includes('Extensions manifest must request permission') ||
+      msg.includes('Missing host permission');
+    return SelectionActionResponseSchema.parse({
+      ok: false,
+      status: isPermission ? 'permission-denied' : 'error',
+      message: msg,
+    });
+  }
+}
+
+
+export async function releaseSelectionRefOnTab(
+  selectionRefId: string,
+  context: PageContextToken,
+): Promise<{ ok: boolean }> {
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(context.tabId);
+  } catch {
+    return { ok: false };
+  }
+
+  const check = classifyTabUrl(tab.url);
+  if (!check.supported) {
+    return { ok: false };
+  }
+
+  const urlCheck = checkContextMatch(context, {
+    tabId: tab.id ?? -1,
+    frameId: context.frameId,
+    documentId: context.documentId,
+    pageUrl: tab.url ?? '',
+  });
+  if (!urlCheck.matches) {
+    return { ok: false };
+  }
+
+  try {
+    const target = buildInjectionTarget(context);
+    const [res] = await chrome.scripting.executeScript({
+      target,
+      func: (refId: string, expectedUrl: string) => {
+        if (window.location.href !== expectedUrl) {
+          return false;
+        }
+        const api = (globalThis as Record<string, unknown>).__DATAHARBOR_PICKER__ as
+          | { releaseRef?: (id: string) => void }
+          | undefined;
+        if (!api?.releaseRef) {
+          return false;
+        }
+        api.releaseRef(refId);
+        return true;
+      },
+      args: [selectionRefId, context.pageUrl],
+    });
+    const injectionDoc = (
+      res as (chrome.scripting.InjectionResult<unknown> & { documentId?: string }) | undefined
+    )?.documentId;
+    if (context.documentId && injectionDoc && injectionDoc !== context.documentId) {
+      return { ok: false };
+    }
+    return { ok: res?.result === true };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function validateSelectorOnTab(
+  selector: string,
+  selectionRefId: string | undefined,
+  context: PageContextToken,
+): Promise<SelectorValidationResponse> {
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(context.tabId);
+  } catch {
+    return SelectorValidationResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      selector,
+      message: 'tab-changed',
+    });
+  }
+
+  if (!tab.active) {
+    return SelectorValidationResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      selector,
+      message: 'tab-not-active',
+    });
+  }
+
+  const check = classifyTabUrl(tab.url);
+  if (!check.supported) {
+    return SelectorValidationResponseSchema.parse({
+      ok: false,
+      status: check.reason === 'permission-missing' ? 'permission-denied' : 'unsupported-page',
+      selector,
+      message: check.reason,
+    });
+  }
+
+  const urlCheck = checkContextMatch(context, {
+    tabId: tab.id ?? -1,
+    frameId: context.frameId,
+    documentId: context.documentId,
+    pageUrl: tab.url ?? '',
+  });
+  if (!urlCheck.matches) {
+    return SelectorValidationResponseSchema.parse({
+      ok: false,
+      status: 'stale-context',
+      selector,
+      message: urlCheck.reason,
+    });
+  }
+
+  try {
+    const target = buildInjectionTarget(context);
+    const [res] = await chrome.scripting.executeScript({
+      target,
+      func: (sel: string, refId: string | null, expectedUrl: string) => {
+        if (window.location.href !== expectedUrl) {
+          return { status: 'stale-context' as const, message: 'url-changed' };
+        }
+        const api = (globalThis as Record<string, unknown>).__DATAHARBOR_PICKER__ as
+          | {
+              validate: (
+                s: string,
+                r?: string,
+              ) => {
+                selector: string;
+                status: 'unique' | 'ambiguous' | 'missing' | 'invalid';
+                matchCount: number;
+                matchesTarget: boolean;
+                warnings: string[];
+              };
+            }
+          | undefined;
+        if (api) {
+          const checked = api.validate(sel, refId ?? undefined);
+          return {
+            status: 'validated' as const,
+            selectorStatus: checked.status,
+            matchCount: checked.matchCount,
+            matchesTarget: checked.matchesTarget,
+            warnings: checked.warnings,
+          };
+        }
+        // If picker controller is missing (e.g. after reload), the original element identity is lost.
+        return {
+          status: 'validated' as const,
+          selectorStatus: 'missing' as const,
+          matchCount: 0,
+          matchesTarget: false,
+          warnings: ['target-removed'],
+        };
+      },
+      args: [selector, selectionRefId ?? null, context.pageUrl],
+    });
+    const injectionDoc = (res as (chrome.scripting.InjectionResult<unknown> & { documentId?: string }) | undefined)
+      ?.documentId;
+    if (context.documentId && injectionDoc && injectionDoc !== context.documentId) {
+      return SelectorValidationResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        selector,
+        message: 'document-changed',
+      });
+    }
+    const result = res?.result;
+    if (!result) {
+      return SelectorValidationResponseSchema.parse({
+        ok: false,
+        status: 'error',
+        selector,
+        message: 'empty-validation-result',
+      });
+    }
+    if (result.status === 'stale-context') {
+      return SelectorValidationResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        selector,
+        message: result.message,
+      });
+    }
+    return SelectorValidationResponseSchema.parse({
+      ok: true,
+      status: 'validated',
+      selector,
+      selectorStatus: result.selectorStatus,
+      matchCount: result.matchCount,
+      matchesTarget: result.matchesTarget,
+      warnings: result.warnings,
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const isPermission =
+      msg.includes('Cannot access contents') ||
+      msg.includes('Extensions manifest must request permission') ||
+      msg.includes('Missing host permission');
+    return SelectorValidationResponseSchema.parse({
+      ok: false,
+      status: isPermission ? 'permission-denied' : 'error',
+      selector,
+      message: msg,
+    });
+  }
+}
+
