@@ -4,8 +4,10 @@ import { describe, expect, it } from 'vitest';
 import {
   MAX_PREVIEW_TEXT_CHARS,
   MAX_SELECTOR_LENGTH,
+  classifySelectorStrategy,
   extractElementPreview,
   generateAndVerifySelector,
+  isFragilePersistedSelector,
   validateSelector,
 } from '../../src/core/extraction/selectorEngine';
 
@@ -146,5 +148,23 @@ describe('selectorEngine', () => {
     const multiPreview = extractElementPreview(doc.getElementById('multi-links')!, 'https://example.com');
     expect(multiPreview.linkUrl).toBeNull();
     expect(multiPreview.warnings).toContain('multiple-links-skipped');
+  });
+
+  it('classifies persisted selector strategies and flags fragile selectors accurately', () => {
+    expect(classifySelectorStrategy('#title')).toBe('id');
+    expect(classifySelectorStrategy('h1[data-testid="job-title"]')).toBe('attribute');
+    expect(classifySelectorStrategy('.product-price')).toBe('class');
+    expect(classifySelectorStrategy('.card .name')).toBe('parent-relative');
+    expect(classifySelectorStrategy('div > span:nth-of-type(2)')).toBe('nth-of-type');
+    expect(classifySelectorStrategy('h1')).toBe('parent-relative');
+
+    expect(isFragilePersistedSelector('#title')).toBe(false);
+    expect(isFragilePersistedSelector('[data-testid="price"]')).toBe(false);
+    expect(isFragilePersistedSelector('.product-price')).toBe(false);
+    expect(isFragilePersistedSelector('.card .name')).toBe(false);
+    expect(isFragilePersistedSelector('h1')).toBe(true);
+    expect(isFragilePersistedSelector('.card h2')).toBe(true);
+    expect(isFragilePersistedSelector('ul > li > span')).toBe(true);
+    expect(isFragilePersistedSelector('div > span:nth-of-type(1)')).toBe(true);
   });
 });

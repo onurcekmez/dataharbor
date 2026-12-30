@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   MAX_FIELDS,
@@ -30,7 +31,11 @@ import {
   normalizePathPrefix,
   type Template,
 } from '../core/contracts/templates';
-import { isSuspiciousSelector } from '../core/extraction/selectorEngine';
+import {
+  MAX_SELECTOR_LENGTH,
+  isSuspiciousSelector,
+  isValidPersistedSelector,
+} from '../core/extraction/selectorEngine';
 import type { PageContextToken } from '../core/contracts/messages';
 import type { SelectionPreview } from '../core/contracts/selection';
 
@@ -91,6 +96,7 @@ interface FieldPickerViewProps {
   savingFields: boolean;
   saveFeedback: FieldsSaveFeedback | null;
   pickingFieldId: string | null;
+  resolvingFieldId: string | null;
   busy: boolean;
   extracting: boolean;
   structuredPreview: StructuredPreviewState | null;
@@ -108,6 +114,7 @@ interface FieldPickerViewProps {
   onStartSelection: (fieldId: string) => void;
   onCancelSelection: () => void;
   onValidateSelector: (fieldId: string) => void;
+  onApplyAdvancedSelector: (fieldId: string, selector: string) => void;
   onExtractFields: () => void;
   onSelectTarget: (target: string) => void;
   onChangeNewDatasetName: (name: string) => void;
@@ -160,6 +167,7 @@ export function FieldPickerView({
   savingFields,
   saveFeedback,
   pickingFieldId,
+  resolvingFieldId,
   busy,
   extracting,
   structuredPreview,
@@ -174,6 +182,7 @@ export function FieldPickerView({
   onStartSelection,
   onCancelSelection,
   onValidateSelector,
+  onApplyAdvancedSelector,
   onExtractFields,
   onSelectTarget,
   onChangeNewDatasetName,
@@ -195,9 +204,13 @@ export function FieldPickerView({
   onSelectFieldsAmbiguousAction,
 }: FieldPickerViewProps) {
   const { t } = useTranslation();
+  const [expandedAdvancedIds, setExpandedAdvancedIds] = useState<Set<string>>(() => new Set());
+  const [advancedDrafts, setAdvancedDrafts] = useState<Map<string, string>>(() => new Map());
   const isPicking = pickingFieldId !== null;
+  const isResolvingAdvanced = resolvingFieldId !== null;
   const fieldsSaveLocked = savingFields || Boolean(structuredPreview?.pendingSave);
-  const editLocked = extracting || saveLocked || fieldsSaveLocked || savingTemplate;
+  const editLocked =
+    extracting || saveLocked || fieldsSaveLocked || savingTemplate || isResolvingAdvanced;
   const hasNameIssues = fields.some((field) => getFieldNameIssue(fields, field) !== null);
   const hasUnselectedFields = fields.some((field) => !field.selection?.preview.selector);
   const hasStaleSelections = fields.some((field) => Boolean(field.selection?.isStale));
@@ -838,6 +851,99 @@ export function FieldPickerView({
                       </button>
                     )}
                   </div>
+
+                  {(() => {
+                    const isAdvancedOpen = expandedAdvancedIds.has(field.id);
+                    const draftSelector = advancedDrafts.has(field.id)
+                      ? advancedDrafts.get(field.id)!
+                      : sel?.preview.selector ?? '';
+                    const trimmedDraft = draftSelector.trim();
+                    const isDraftValid =
+                      trimmedDraft.length > 0 && isValidPersistedSelector(trimmedDraft);
+                    const isThisResolving = resolvingFieldId === field.id;
+                    const panelId = `dh-advanced-${field.id}`;
+                    return (
+                      <div className="dh-advanced-selector">
+                        <button
+                          type="button"
+                          className="dh-advanced-toggle"
+                          aria-expanded={isAdvancedOpen}
+                          aria-controls={panelId}
+                          disabled={isPicking || fieldsSaveLocked || saveLocked || savingTemplate}
+                          onClick={() => {
+                            setExpandedAdvancedIds((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(field.id)) {
+                                next.delete(field.id);
+                              } else {
+                                next.add(field.id);
+                                if (!advancedDrafts.has(field.id) && sel?.preview.selector) {
+                                  setAdvancedDrafts((prevDrafts) => {
+                                    const nextDrafts = new Map(prevDrafts);
+                                    nextDrafts.set(field.id, sel.preview.selector);
+                                    return nextDrafts;
+                                  });
+                                }
+                              }
+                              return next;
+                            });
+                          }}
+                        >
+                          {isAdvancedOpen ? '▾ ' : '▸ '}
+                          {t('fields.advancedSelectorToggle')}
+                        </button>
+                        {isAdvancedOpen && (
+                          <div id={panelId} className="dh-field">
+                            <label className="dh-field">
+                              <span>{t('fields.advancedSelectorInputLabel')}</span>
+                              <input
+                                type="text"
+                                className="dh-input dh-input-mono"
+                                maxLength={MAX_SELECTOR_LENGTH}
+                                placeholder={t('fields.advancedSelectorPlaceholder')}
+                                value={draftSelector}
+                                aria-invalid={trimmedDraft.length > 0 && !isDraftValid}
+                                disabled={editLocked || isPicking}
+                                onChange={(event) => {
+                                  const nextValue = event.target.value;
+                                  setAdvancedDrafts((prevDrafts) => {
+                                    const nextDrafts = new Map(prevDrafts);
+                                    nextDrafts.set(field.id, nextValue);
+                                    return nextDrafts;
+                                  });
+                                }}
+                              />
+                            </label>
+                            <p className="dh-text-muted">{t('fields.advancedSelectorHint')}</p>
+                            {trimmedDraft.length > 0 && !isDraftValid && (
+                              <p className="dh-field-inline-error" role="alert">
+                                {t('fields.advancedSelectorInvalid', { max: MAX_SELECTOR_LENGTH })}
+                              </p>
+                            )}
+                            <div className="dh-actions">
+                              <button
+                                type="button"
+                                className="dh-btn dh-btn-small"
+                                disabled={
+                                  !canInteract ||
+                                  busy ||
+                                  isPicking ||
+                                  editLocked ||
+                                  field.validating ||
+                                  !isDraftValid
+                                }
+                                onClick={() => onApplyAdvancedSelector(field.id, trimmedDraft)}
+                              >
+                                {isThisResolving
+                                  ? t('fields.advancedSelectorApplying')
+                                  : t('fields.advancedSelectorApply')}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </li>
               );
             })}

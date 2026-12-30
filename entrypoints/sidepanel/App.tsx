@@ -36,6 +36,8 @@ import {
 import {
   SelectionActionResponseSchema,
   SelectorValidationResponseSchema,
+  extractLeakedSelectionRefId,
+  validateResolveAdvancedSelectorResponse,
 } from '../../src/core/contracts/selection';
 import {
   CheckSaveDuplicatesResponseSchema,
@@ -94,7 +96,11 @@ import {
   type Template,
   type TemplateFieldDefinition,
 } from '../../src/core/contracts/templates';
-import { isSuspiciousSelector, isValidPersistedSelector } from '../../src/core/extraction/selectorEngine';
+import {
+  MAX_SELECTOR_LENGTH,
+  isSuspiciousSelector,
+  isValidPersistedSelector,
+} from '../../src/core/extraction/selectorEngine';
 import { i18next, saveLocale } from '../../src/i18n';
 import { applyTheme, saveTheme, type ThemeMode } from '../../src/ui/theme';
 import { DatasetsView } from '../../src/ui/DatasetsView';
@@ -108,9 +114,11 @@ import {
 } from '../../src/ui/ListScopeView';
 import {
   TemplatesView,
+  buildTemplateSiteScopeKey,
   type ListTemplateEditDraft,
   type ListTemplateRepairScope,
   type TemplateEditDraft,
+  type TemplateSelectorValidationState,
 } from '../../src/ui/TemplatesView';
 import {
   FieldPickerView,
@@ -242,6 +250,8 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const [listRepairPickingFieldId, setListRepairPickingFieldId] = useState<string | null>(null);
   const [listRepairClearFailed, setListRepairClearFailed] = useState(false);
   const [repairingFieldId, setRepairingFieldId] = useState<string | null>(null);
+  const [testingTemplateFieldId, setTestingTemplateFieldId] = useState<string | null>(null);
+  const [resolvingFieldId, setResolvingFieldId] = useState<string | null>(null);
   const [deletingTemplateId, setDeletingTemplateId] = useState<string | null>(null);
   const [templateManageBusy, setTemplateManageBusy] = useState(false);
   const [templateManageFeedback, setTemplateManageFeedback] = useState<{
@@ -363,6 +373,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   fieldsRef.current = fields;
   const fieldEpochsRef = useRef<Record<string, number>>({});
   const fieldValidationOpIdsRef = useRef<Record<string, string>>({});
+  const resolvingFieldOpRef = useRef<{ fieldId: string; opId: string } | null>(null);
+  const testingTemplateOpRef = useRef<{ fieldId: string; opId: string } | null>(null);
+  const testingTemplateOpIdsRef = useRef<Record<string, string>>(Object.create(null));
   const extractFieldsOpIdRef = useRef<string | null>(null);
   const structuredPreviewEpochRef = useRef(0);
   const activeViewRef = useRef<{ tab: PanelTab; mode: ExtractMode }>({
@@ -448,12 +461,18 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     listRepairOpSeqRef.current += 1;
     extractFieldsOpIdRef.current = null;
     fieldValidationOpIdsRef.current = {};
+    resolvingFieldOpRef.current = null;
+    testingTemplateOpRef.current = null;
+    testingTemplateOpIdsRef.current = Object.create(null);
     sessionGenRef.current += 1;
     activeOpIdRef.current = null;
     setBusy(false);
     setLoading(false);
     setPickingFieldId(null);
     setRepairingFieldId(null);
+    setTestingTemplateFieldId(null);
+    setResolvingFieldId(null);
+    setFields((prev) => prev.map((f) => (f.validating ? { ...f, validating: false } : f)));
     setPickingListFieldId(null);
     setListPickingSample(false);
     setListRepairPickingContainer(false);
@@ -861,8 +880,25 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
               if (!prev || prev.templateId !== repairTemplateId) {
                 return prev;
               }
+              const nextValidations: Record<string, TemplateSelectorValidationState> =
+                Object.create(null);
+              for (const key of Object.keys(prev.selectorValidations)) {
+                if (Object.prototype.hasOwnProperty.call(prev.selectorValidations, key)) {
+                  nextValidations[key] = prev.selectorValidations[key]!;
+                }
+              }
+              const prefixCheck = normalizePathPrefix(prev.pathPrefix || undefined);
+              if (prefixCheck.ok) {
+                nextValidations[repairFieldId] = {
+                  selector: nextPreview.selector.trim(),
+                  siteScope: buildTemplateSiteScopeKey(prev.origin, prefixCheck.value),
+                  status: 'valid',
+                  fragile: fragileWarnings.length > 0,
+                };
+              }
               return {
                 ...prev,
+                selectorValidations: nextValidations,
                 fields: prev.fields.map((field) =>
                   field.id === repairFieldId
                     ? {
@@ -1694,8 +1730,28 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     markFieldsPreviewChanged();
   };
 
+  const invalidatePendingAdvancedSelectorOps = useCallback(() => {
+    const active = resolvingFieldOpRef.current;
+    resolvingFieldOpRef.current = null;
+    if (active) {
+      if (fieldValidationOpIdsRef.current[active.fieldId] === active.opId) {
+        delete fieldValidationOpIdsRef.current[active.fieldId];
+      }
+      setFields((prev) =>
+        prev.map((f) => (f.id === active.fieldId && f.validating ? { ...f, validating: false } : f)),
+      );
+    }
+    setResolvingFieldId(null);
+  }, []);
+
+  const invalidatePendingTemplateSelectorTests = useCallback(() => {
+    testingTemplateOpRef.current = null;
+    testingTemplateOpIdsRef.current = Object.create(null);
+    setTestingTemplateFieldId(null);
+  }, []);
+
   const handleRemoveField = (fieldId: string) => {
-    if (savingFields || structuredPreview?.pendingSave) {
+    if (savingFields || structuredPreview?.pendingSave || resolvingFieldOpRef.current !== null) {
       return;
     }
     const removedField = fieldsRef.current.find((f) => f.id === fieldId);
@@ -1715,9 +1771,12 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const handleStartSelection = async (fieldId: string) => {
     if (
       pickerBusy ||
+      resolvingFieldOpRef.current !== null ||
       saving ||
       loading ||
       extractingFields ||
+      savingFields ||
+      structuredPreview?.pendingSave ||
       preview?.pendingSave ||
       activeSelectionTokenRef.current ||
       !context ||
@@ -2059,10 +2118,189 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     }
   };
 
+  const handleApplyAdvancedSelector = async (fieldId: string, rawSelector: string) => {
+    if (
+      pickerBusy ||
+      resolvingFieldOpRef.current !== null ||
+      saving ||
+      loading ||
+      extractingFields ||
+      savingFields ||
+      structuredPreview?.pendingSave ||
+      preview?.pendingSave ||
+      activeSelectionTokenRef.current ||
+      isContextStale ||
+      !context ||
+      context.status !== 'ready' ||
+      context.tabId === null ||
+      !context.pageUrl
+    ) {
+      return;
+    }
+    const existingField = fieldsRef.current.find((f) => f.id === fieldId);
+    if (!existingField) {
+      return;
+    }
+    const trimmed = rawSelector.trim();
+    if (!trimmed || !isValidPersistedSelector(trimmed)) {
+      setFields((prev) =>
+        prev.map((f) =>
+          f.id === fieldId
+            ? { ...f, error: t('fields.advancedSelectorInvalid', { max: MAX_SELECTOR_LENGTH }) }
+            : f,
+        ),
+      );
+      return;
+    }
+
+    const gen = sessionGenRef.current;
+    const epochAtStart = fieldEpochsRef.current[fieldId] ?? 0;
+    const opId = nextId('adv');
+    const token: PageContextToken = {
+      tabId: context.tabId,
+      frameId: context.frameId,
+      documentId: context.documentId,
+      pageUrl: context.pageUrl,
+      requestId: opId,
+      sessionGen: gen,
+    };
+
+    fieldValidationOpIdsRef.current[fieldId] = opId;
+    resolvingFieldOpRef.current = { fieldId, opId };
+    setResolvingFieldId(fieldId);
+    setPickerStatus(null);
+    setPickerError(null);
+    setFields((prev) =>
+      prev.map((f) => (f.id === fieldId ? { ...f, validating: true, error: null } : f)),
+    );
+
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'RESOLVE_ADVANCED_SELECTOR',
+        selector: trimmed,
+        bindRef: true,
+        context: token,
+      });
+      const leakedRefId = extractLeakedSelectionRefId(raw);
+      const viewLeftFields =
+        activeViewRef.current.tab !== 'extract' || activeViewRef.current.mode !== 'fields';
+      const fieldStillExists = fieldsRef.current.some((f) => f.id === fieldId);
+      const isStaleOp =
+        gen !== sessionGenRef.current ||
+        epochAtStart !== (fieldEpochsRef.current[fieldId] ?? 0) ||
+        resolvingFieldOpRef.current?.opId !== opId ||
+        fieldValidationOpIdsRef.current[fieldId] !== opId ||
+        activeSelectionTokenRef.current !== null ||
+        viewLeftFields ||
+        !fieldStillExists;
+
+      if (isStaleOp) {
+        if (leakedRefId) {
+          releaseSelectionRef(leakedRefId, token);
+        }
+        return;
+      }
+
+      const validated = validateResolveAdvancedSelectorResponse(raw, {
+        selector: trimmed,
+        bindRef: true,
+      });
+      if (!validated.ok) {
+        if (validated.leakedRefId) {
+          releaseSelectionRef(validated.leakedRefId, token);
+        }
+        setFields((prev) =>
+          prev.map((f) => (f.id === fieldId ? { ...f, error: t('fields.advancedSelectorError') } : f)),
+        );
+        return;
+      }
+
+      const res = validated.data;
+      if (res.ok && res.status === 'unique' && res.preview) {
+        const previewData = res.preview;
+        const latestField = fieldsRef.current.find((f) => f.id === fieldId);
+        const previousRefId = latestField?.selection?.preview.selectionRefId;
+        const previousSourceContext = latestField?.selection?.sourceContext;
+        const nextRefId = previewData.selectionRefId;
+
+        fieldEpochsRef.current[fieldId] = (fieldEpochsRef.current[fieldId] ?? 0) + 1;
+        delete fieldValidationOpIdsRef.current[fieldId];
+        setFields((prev) =>
+          prev.map((f) =>
+            f.id === fieldId
+              ? {
+                  ...f,
+                  validating: false,
+                  error: null,
+                  selection: {
+                    preview: previewData,
+                    sourceContext: token,
+                    isStale: false,
+                  },
+                }
+              : f,
+          ),
+        );
+        markFieldsPreviewChanged();
+        setPickerStatus(t('fields.advancedSelectorApplied'));
+
+        // Release superseded ref strictly after replacement selection is applied.
+        if (previousRefId && previousRefId !== nextRefId) {
+          releaseSelectionRef(previousRefId, previousSourceContext);
+        }
+        return;
+      }
+
+      let message = t('fields.advancedSelectorError');
+      if (res.status === 'invalid') {
+        message = t('fields.advancedSelectorInvalid', { max: MAX_SELECTOR_LENGTH });
+      } else if (res.status === 'missing') {
+        message = t('fields.advancedSelectorMissing');
+      } else if (res.status === 'ambiguous') {
+        message = t('fields.advancedSelectorAmbiguous', { count: res.matchCount ?? 2 });
+      } else if (res.status === 'excluded') {
+        message = t('fields.advancedSelectorExcluded');
+      } else if (res.status === 'stale-context') {
+        setIsContextStale(true);
+        message = t('fields.errorStale');
+      } else if (res.status === 'permission-denied') {
+        setContext((prev) => (prev ? { ...prev, status: 'permission-denied' } : prev));
+        message = t('context.permissionDenied');
+      }
+
+      setFields((prev) => prev.map((f) => (f.id === fieldId ? { ...f, error: message } : f)));
+    } catch {
+      if (
+        gen === sessionGenRef.current &&
+        resolvingFieldOpRef.current?.opId === opId &&
+        fieldValidationOpIdsRef.current[fieldId] === opId
+      ) {
+        setFields((prev) =>
+          prev.map((f) => (f.id === fieldId ? { ...f, error: t('fields.advancedSelectorError') } : f)),
+        );
+      }
+    } finally {
+      if (resolvingFieldOpRef.current?.opId === opId) {
+        resolvingFieldOpRef.current = null;
+        setResolvingFieldId(null);
+      }
+      if (
+        gen === sessionGenRef.current &&
+        fieldValidationOpIdsRef.current[fieldId] === opId
+      ) {
+        delete fieldValidationOpIdsRef.current[fieldId];
+        setFields((prev) =>
+          prev.map((f) => (f.id === fieldId ? { ...f, validating: false } : f)),
+        );
+      }
+    }
+  };
+
   const handleExtractFields = async () => {
     if (
       extractingFields ||
       pickingFieldId !== null ||
+      resolvingFieldOpRef.current !== null ||
       saving ||
       loading ||
       isContextStale ||
@@ -2921,6 +3159,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       name: tpl.name,
       pathPrefix: tpl.siteRule.pathPrefix ?? '',
       fields: tpl.fields.map((f) => ({ ...f, warnings: [...f.warnings] })),
+      selectorValidations: Object.create(null),
       pathScopeConfirmed: false,
       confirmDiscard: false,
     });
@@ -3235,6 +3474,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     if (
       templateManageBusy ||
       repairingFieldId !== null ||
+      testingTemplateOpRef.current !== null ||
       listRepairPickingContainer ||
       listRepairPickingFieldId !== null
     ) {
@@ -3255,15 +3495,275 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       });
       return;
     }
-    setEditingTemplateDraft((prev) =>
-      prev
-        ? {
-            ...prev,
-            confirmDiscard: false,
-            fields: prev.fields.filter((f) => f.id !== fieldId),
+    delete testingTemplateOpIdsRef.current[fieldId];
+    setEditingTemplateDraft((prev) => {
+      if (!prev) return null;
+      const nextValidations: Record<string, TemplateSelectorValidationState> = Object.create(null);
+      for (const key of Object.keys(prev.selectorValidations)) {
+        if (key !== fieldId && Object.prototype.hasOwnProperty.call(prev.selectorValidations, key)) {
+          nextValidations[key] = prev.selectorValidations[key]!;
+        }
+      }
+      return {
+        ...prev,
+        confirmDiscard: false,
+        selectorValidations: nextValidations,
+        fields: prev.fields.filter((f) => f.id !== fieldId),
+      };
+    });
+  };
+
+  const handleUpdateDraftFieldSelector = (fieldId: string, selector: string) => {
+    if (
+      templateManageBusy ||
+      repairingFieldId !== null ||
+      testingTemplateOpRef.current !== null ||
+      listRepairPickingContainer ||
+      listRepairPickingFieldId !== null
+    ) {
+      return;
+    }
+    setTemplateManageFeedback(null);
+    delete testingTemplateOpIdsRef.current[fieldId];
+    setEditingTemplateDraft((prev) => {
+      if (!prev) return null;
+      const nextValidations: Record<string, TemplateSelectorValidationState> = Object.create(null);
+      for (const key of Object.keys(prev.selectorValidations)) {
+        if (key !== fieldId && Object.prototype.hasOwnProperty.call(prev.selectorValidations, key)) {
+          nextValidations[key] = prev.selectorValidations[key]!;
+        }
+      }
+      return {
+        ...prev,
+        confirmDiscard: false,
+        selectorValidations: nextValidations,
+        fields: prev.fields.map((f) => (f.id === fieldId ? { ...f, selector } : f)),
+      };
+    });
+  };
+
+  const handleTestDraftFieldSelector = async (fieldId: string) => {
+    const draft = editingTemplateDraftRef.current;
+    if (
+      !draft ||
+      templateManageBusy ||
+      repairingFieldId !== null ||
+      testingTemplateOpRef.current !== null ||
+      activeSelectionTokenRef.current !== null ||
+      saveLocked ||
+      fieldsSaveLocked ||
+      listSaveLocked ||
+      isContextStale ||
+      !context ||
+      context.status !== 'ready' ||
+      context.tabId === null ||
+      !context.pageUrl
+    ) {
+      return;
+    }
+    const targetField = draft.fields.find((f) => f.id === fieldId);
+    if (!targetField) {
+      return;
+    }
+    const prefixCheck = normalizePathPrefix(draft.pathPrefix || undefined);
+    if (!prefixCheck.ok) {
+      return;
+    }
+    const testedScopeKey = buildTemplateSiteScopeKey(draft.origin, prefixCheck.value);
+    const siteRule = {
+      origin: draft.origin,
+      ...(prefixCheck.value ? { pathPrefix: prefixCheck.value } : {}),
+    };
+    if (!matchesSiteRule(siteRule, context.pageUrl)) {
+      return;
+    }
+    const trimmed = targetField.selector.trim();
+    if (!trimmed || !isValidPersistedSelector(trimmed)) {
+      return;
+    }
+
+    const gen = sessionGenRef.current;
+    const opId = nextId('tpltest');
+    const draftId = draft.templateId;
+    const token: PageContextToken = {
+      tabId: context.tabId,
+      frameId: context.frameId,
+      documentId: context.documentId,
+      pageUrl: context.pageUrl,
+      requestId: opId,
+      sessionGen: gen,
+    };
+
+    testingTemplateOpIdsRef.current[fieldId] = opId;
+    testingTemplateOpRef.current = { fieldId, opId };
+    setTestingTemplateFieldId(fieldId);
+    setTemplateManageFeedback(null);
+
+    try {
+      const raw = await chrome.runtime.sendMessage({
+        type: 'RESOLVE_ADVANCED_SELECTOR',
+        selector: trimmed,
+        bindRef: false,
+        context: token,
+      });
+      const leakedRefId = extractLeakedSelectionRefId(raw);
+      const currentDraft = editingTemplateDraftRef.current;
+      const currentField = currentDraft?.fields.find((f) => f.id === fieldId);
+      const currentPrefixCheck = currentDraft
+        ? normalizePathPrefix(currentDraft.pathPrefix || undefined)
+        : null;
+      const currentScopeKey =
+        currentDraft && currentPrefixCheck?.ok
+          ? buildTemplateSiteScopeKey(currentDraft.origin, currentPrefixCheck.value)
+          : null;
+      if (
+        gen !== sessionGenRef.current ||
+        activeViewRef.current.tab !== 'templates' ||
+        testingTemplateOpRef.current?.opId !== opId ||
+        testingTemplateOpIdsRef.current[fieldId] !== opId ||
+        !currentDraft ||
+        currentDraft.templateId !== draftId ||
+        currentScopeKey !== testedScopeKey ||
+        !currentField ||
+        currentField.selector.trim() !== trimmed
+      ) {
+        if (leakedRefId) {
+          releaseSelectionRef(leakedRefId, token);
+        }
+        return;
+      }
+
+      const validated = validateResolveAdvancedSelectorResponse(raw, {
+        selector: trimmed,
+        bindRef: false,
+      });
+      if (!validated.ok) {
+        if (validated.leakedRefId) {
+          releaseSelectionRef(validated.leakedRefId, token);
+        }
+        setEditingTemplateDraft((prev) => {
+          if (!prev || prev.templateId !== draftId) return prev;
+          const nextValidations: Record<string, TemplateSelectorValidationState> = Object.create(null);
+          for (const key of Object.keys(prev.selectorValidations)) {
+            if (Object.prototype.hasOwnProperty.call(prev.selectorValidations, key)) {
+              nextValidations[key] = prev.selectorValidations[key]!;
+            }
           }
-        : null,
-    );
+          nextValidations[fieldId] = {
+            selector: trimmed,
+            siteScope: testedScopeKey,
+            status: 'invalid',
+            message: t('templates.editSelectorError'),
+          };
+          return { ...prev, selectorValidations: nextValidations };
+        });
+        return;
+      }
+
+      const res = validated.data;
+      if (res.ok && res.status === 'unique' && res.preview) {
+        const fragileWarnings = res.preview.warnings.filter(
+          (w): w is 'fragile-selector' => w === 'fragile-selector',
+        );
+        setEditingTemplateDraft((prev) => {
+          if (!prev || prev.templateId !== draftId) return prev;
+          const nextValidations: Record<string, TemplateSelectorValidationState> = Object.create(null);
+          for (const key of Object.keys(prev.selectorValidations)) {
+            if (Object.prototype.hasOwnProperty.call(prev.selectorValidations, key)) {
+              nextValidations[key] = prev.selectorValidations[key]!;
+            }
+          }
+          nextValidations[fieldId] = {
+            selector: trimmed,
+            siteScope: testedScopeKey,
+            status: 'valid',
+            fragile: fragileWarnings.length > 0,
+          };
+          return {
+            ...prev,
+            selectorValidations: nextValidations,
+            fields: prev.fields.map((f) =>
+              f.id === fieldId
+                ? {
+                    ...f,
+                    selector: trimmed,
+                    selectorStrategy: res.preview!.strategy,
+                    warnings: fragileWarnings,
+                  }
+                : f,
+            ),
+          };
+        });
+        return;
+      }
+
+      let message = t('templates.editSelectorError');
+      if (res.status === 'invalid') {
+        message = t('templates.editSelectorInvalid');
+      } else if (res.status === 'missing') {
+        message = t('templates.editSelectorMissing');
+      } else if (res.status === 'ambiguous') {
+        message = t('templates.editSelectorAmbiguous', { count: res.matchCount ?? 2 });
+      } else if (res.status === 'excluded') {
+        message = t('templates.editSelectorExcluded');
+      } else if (res.status === 'stale-context') {
+        setIsContextStale(true);
+        message = t('fields.errorStale');
+      } else if (res.status === 'permission-denied') {
+        setContext((prev) => (prev ? { ...prev, status: 'permission-denied' } : prev));
+        message = t('context.permissionDenied');
+      }
+
+      setEditingTemplateDraft((prev) => {
+        if (!prev || prev.templateId !== draftId) return prev;
+        const nextValidations: Record<string, TemplateSelectorValidationState> = Object.create(null);
+        for (const key of Object.keys(prev.selectorValidations)) {
+          if (Object.prototype.hasOwnProperty.call(prev.selectorValidations, key)) {
+            nextValidations[key] = prev.selectorValidations[key]!;
+          }
+        }
+        nextValidations[fieldId] = {
+          selector: trimmed,
+          siteScope: testedScopeKey,
+          status: 'invalid',
+          message,
+        };
+        return { ...prev, selectorValidations: nextValidations };
+      });
+    } catch {
+      if (
+        gen === sessionGenRef.current &&
+        activeViewRef.current.tab === 'templates' &&
+        testingTemplateOpRef.current?.opId === opId &&
+        testingTemplateOpIdsRef.current[fieldId] === opId &&
+        editingTemplateDraftRef.current?.templateId === draftId
+      ) {
+        setEditingTemplateDraft((prev) => {
+          if (!prev || prev.templateId !== draftId) return prev;
+          const nextValidations: Record<string, TemplateSelectorValidationState> = Object.create(null);
+          for (const key of Object.keys(prev.selectorValidations)) {
+            if (Object.prototype.hasOwnProperty.call(prev.selectorValidations, key)) {
+              nextValidations[key] = prev.selectorValidations[key]!;
+            }
+          }
+          nextValidations[fieldId] = {
+            selector: trimmed,
+            siteScope: testedScopeKey,
+            status: 'invalid',
+            message: t('templates.editSelectorError'),
+          };
+          return { ...prev, selectorValidations: nextValidations };
+        });
+      }
+    } finally {
+      if (testingTemplateOpRef.current?.opId === opId) {
+        testingTemplateOpRef.current = null;
+        setTestingTemplateFieldId(null);
+      }
+      if (testingTemplateOpIdsRef.current[fieldId] === opId) {
+        delete testingTemplateOpIdsRef.current[fieldId];
+      }
+    }
   };
 
   const handleClearListRepairScope = async (): Promise<boolean> => {
@@ -4154,6 +4654,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       !draft ||
       templateManageBusy ||
       pickerBusy ||
+      testingTemplateOpRef.current !== null ||
       saving ||
       savingFields ||
       loading ||
@@ -4420,7 +4921,14 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     }
 
     const draft = editingTemplateDraft;
-    if (!draft || templateManageBusy || repairingFieldId !== null || saveLocked || fieldsSaveLocked) {
+    if (
+      !draft ||
+      templateManageBusy ||
+      repairingFieldId !== null ||
+      testingTemplateOpRef.current !== null ||
+      saveLocked ||
+      fieldsSaveLocked
+    ) {
       return;
     }
     const normName = normalizeTemplateName(draft.name);
@@ -4439,6 +4947,37 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     }
 
     const original = templatesRef.current.find((tpl) => tpl.id === draft.templateId);
+    const currentScopeKey = buildTemplateSiteScopeKey(draft.origin, prefixCheck.value);
+    const hasUnvalidatedSelector = draft.fields.some((f) => {
+      const trimmedSel = f.selector.trim();
+      if (!trimmedSel || !isValidPersistedSelector(trimmedSel)) {
+        return true;
+      }
+      if (!original || original.mode !== 'fields') {
+        return true;
+      }
+      const prevField = original.fields.find((item) => item.id === f.id);
+      const changedOrAdded = !prevField || prevField.selector.trim() !== trimmedSel;
+      if (!changedOrAdded) {
+        return false;
+      }
+      const validation = Object.prototype.hasOwnProperty.call(draft.selectorValidations, f.id)
+        ? draft.selectorValidations[f.id]
+        : undefined;
+      return (
+        !validation ||
+        validation.status !== 'valid' ||
+        validation.selector !== trimmedSel ||
+        validation.siteScope !== currentScopeKey
+      );
+    });
+    if (hasUnvalidatedSelector) {
+      setTemplateManageFeedback({
+        kind: 'error',
+        message: t('templates.editSelectorValidationRequired'),
+      });
+      return;
+    }
     const pathChanged =
       original !== undefined &&
       (original.siteRule.pathPrefix ?? '') !== (prefixCheck.value ?? '');
@@ -4555,6 +5094,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     if (activeSelectionTokenRef.current && activePickerOwnerRef.current === 'template-repair') {
       void handleCancelSelection();
     }
+    invalidatePendingTemplateSelectorTests();
     editingTemplateDraftRef.current = null;
     setEditingTemplateDraft(null);
     setTemplateManageFeedback(null);
@@ -4564,6 +5104,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
   const handleConfirmDiscardTemplateEdit = () => {
     const targetTab = pendingNavTab;
     // Clear refs synchronously so in-flight START_SELECTION / late responses see the draft is gone.
+    invalidatePendingTemplateSelectorTests();
     editingTemplateDraftRef.current = null;
     editingListTemplateDraftRef.current = null;
     setEditingTemplateDraft(null);
@@ -4633,6 +5174,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       } else {
         setListRepairScope(null);
       }
+      invalidatePendingTemplateSelectorTests();
       editingTemplateDraftRef.current = null;
       editingListTemplateDraftRef.current = null;
       setEditingTemplateDraft(null);
@@ -6394,6 +6936,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     if (activeSelectionTokenRef.current) {
       void handleCancelSelection();
     }
+    if (extractMode === 'fields') {
+      invalidatePendingAdvancedSelectorOps();
+    }
     if (extractMode === 'list' && activeListTokenRef.current) {
       void handleClearListOverlay(true);
     }
@@ -6421,8 +6966,14 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     if (activeSelectionTokenRef.current) {
       void handleCancelSelection();
     }
+    if (activeTab === 'extract') {
+      invalidatePendingAdvancedSelectorOps();
+    }
     if (activeTab === 'extract' && activeListTokenRef.current) {
       void handleClearListOverlay(true);
+    }
+    if (activeTab === 'templates') {
+      invalidatePendingTemplateSelectorTests();
     }
     if (activeTab === 'templates' && listRepairTokenRef.current) {
       void handleClearListRepairScope();
@@ -6689,6 +7240,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             savingFields={savingFields}
             saveFeedback={fieldsSaveFeedback}
             pickingFieldId={pickingFieldId}
+            resolvingFieldId={resolvingFieldId}
             busy={pickerBusy || busy}
             extracting={extractingFields}
             structuredPreview={structuredPreview}
@@ -6703,6 +7255,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             onStartSelection={(fieldId) => void handleStartSelection(fieldId)}
             onCancelSelection={() => void handleCancelSelection()}
             onValidateSelector={(fieldId) => void handleValidateSelector(fieldId)}
+            onApplyAdvancedSelector={(fieldId, selector) =>
+              void handleApplyAdvancedSelector(fieldId, selector)
+            }
             onExtractFields={() => void handleExtractFields()}
             onSelectTarget={(next) => {
               fieldsDedupeSeqRef.current += 1;
@@ -7191,6 +7746,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           listRepairPickingFieldId={listRepairPickingFieldId}
           listRepairClearFailed={listRepairClearFailed}
           repairingFieldId={repairingFieldId}
+          testingTemplateFieldId={testingTemplateFieldId}
           deletingTemplateId={deletingTemplateId}
           feedback={templateManageFeedback}
           onRefresh={handleRefreshTemplatesView}
@@ -7218,8 +7774,17 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
               );
               return;
             }
+            invalidatePendingTemplateSelectorTests();
             setEditingTemplateDraft((prev) =>
-              prev ? { ...prev, pathPrefix, pathScopeConfirmed: false, confirmDiscard: false } : null,
+              prev
+                ? {
+                    ...prev,
+                    pathPrefix,
+                    selectorValidations: Object.create(null),
+                    pathScopeConfirmed: false,
+                    confirmDiscard: false,
+                  }
+                : null,
             );
           }}
           onTogglePathScopeConfirm={(checked) => {
@@ -7238,6 +7803,8 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           onRemoveDraftField={handleRemoveDraftField}
           onStartRepairSelector={(fieldId) => void handleStartRepairSelector(fieldId)}
           onCancelRepairSelector={() => void handleCancelSelection()}
+          onUpdateDraftFieldSelector={handleUpdateDraftFieldSelector}
+          onTestDraftFieldSelector={(fieldId) => void handleTestDraftFieldSelector(fieldId)}
           onSaveDraft={() => void handleSaveTemplateDraft()}
           onRequestCancelEdit={handleRequestCancelEditTemplate}
           onConfirmDiscardEdit={handleConfirmDiscardTemplateEdit}

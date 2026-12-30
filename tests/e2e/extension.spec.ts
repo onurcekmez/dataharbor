@@ -956,7 +956,7 @@ test('templates view updates, duplicates, deletes, and preserves dataset provena
     await panel.getByRole('button', { name: 'Templates' }).click();
     await expect(panel.getByText('Jobs Manage Template')).toBeVisible();
     await panel.getByRole('button', { name: 'Edit' }).click();
-    await expect(panel.getByText('#title-old')).toBeVisible();
+    await expect(panel.getByLabel('CSS selector')).toHaveValue('#title-old');
 
     const repaired = await panel.evaluate(async (id) => {
       return chrome.runtime.sendMessage({
@@ -2892,5 +2892,119 @@ test('Slice 6B.1: secure template JSON export/import round-trip, conflict resolu
   } finally {
     await context.close().catch(() => undefined);
     fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});
+
+test('advanced CSS selector resolves on a fresh page without prior mouse pick, rejects invalid/ambiguous/excluded targets, and extracts with element identity', async () => {
+  const html = `<!doctype html>
+    <html lang="en">
+      <head><meta charset="utf-8"><title>Advanced Selector Fixture</title></head>
+      <body>
+        <main>
+          <h1 id="adv-title" data-testid="page-heading">Senior Platform Engineer</h1>
+          <p class="dup">First duplicate</p>
+          <p class="dup">Second duplicate</p>
+          <p id="hidden-node" hidden>Should not extract</p>
+        </main>
+      </body>
+    </html>`;
+  const server = await new Promise<{ url: string; close: () => Promise<void> }>((resolve) => {
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+    });
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      resolve({
+        url: `http://127.0.0.1:${port}`,
+        close: () => new Promise((done) => srv.close(() => done())),
+      });
+    });
+  });
+
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-adv-'));
+  const testExtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-adv-ext-'));
+  fs.cpSync(EXTENSION_DIR, testExtDir, { recursive: true });
+  const testManifestPath = path.join(testExtDir, 'manifest.json');
+  const testManifest = JSON.parse(fs.readFileSync(testManifestPath, 'utf8')) as {
+    host_permissions?: string[];
+  };
+  testManifest.host_permissions = ['http://127.0.0.1/*'];
+  fs.writeFileSync(testManifestPath, JSON.stringify(testManifest, null, 2));
+
+  const context = await chromium.launchPersistentContext(userDataDir, {
+    channel: 'chromium',
+    headless: true,
+    args: [`--disable-extensions-except=${testExtDir}`, `--load-extension=${testExtDir}`],
+  });
+
+  try {
+    let [sw] = context.serviceWorkers();
+    if (!sw) {
+      sw = await context.waitForEvent('serviceworker');
+    }
+    const extensionId = new URL(sw.url()).host;
+
+    const fixturePage = await context.newPage();
+    await fixturePage.goto(`${server.url}/posting`);
+    await fixturePage.bringToFront();
+
+    const panel = await context.newPage();
+    await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+    await expect(panel.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
+
+    // Make the fixture tab active inside the window, then refresh context in the panel.
+    const fixtureTabId = await sw.evaluate(async (targetUrl: string) => {
+      const tabs = await chrome.tabs.query({ url: targetUrl });
+      return tabs[0]?.id ?? -1;
+    }, `${server.url}/posting`);
+    expect(fixtureTabId).toBeGreaterThan(0);
+    await sw.evaluate(async (id: number) => {
+      await chrome.tabs.update(id, { active: true });
+    }, fixtureTabId);
+    await panel.getByRole('button', { name: 'Refresh context' }).click();
+    await expect(panel.getByText('Ready on current tab')).toBeVisible();
+
+    await panel.getByRole('button', { name: 'Fields' }).click();
+    await panel.getByRole('button', { name: 'Advanced CSS selector' }).click();
+
+    const input = panel.getByLabel('CSS selector');
+    const applyBtn = panel.getByRole('button', { name: 'Test & apply' });
+
+    // Invalid / disallowed selector keeps apply disabled and displays inline error.
+    await input.fill('input[value="123"]');
+    await expect(applyBtn).toBeDisabled();
+    await expect(panel.getByText(/valid, safe CSS selector/i)).toBeVisible();
+
+    // Ambiguous selector is rejected cleanly.
+    await input.fill('.dup');
+    await expect(applyBtn).toBeEnabled();
+    await applyBtn.click();
+    await expect(panel.getByText(/2 elements matched/i)).toBeVisible();
+
+    // Hidden excluded target is rejected cleanly.
+    await input.fill('#hidden-node');
+    await applyBtn.click();
+    await expect(panel.getByText(/hidden, editable, unsupported/i)).toBeVisible();
+
+    // Valid unique selector on a fresh page (no prior mouse pick) resolves and extracts via element identity.
+    await input.fill('h1[data-testid="page-heading"]');
+    await applyBtn.click();
+    await expect(panel.getByText('Selector resolved uniquely and applied.')).toBeVisible();
+    await expect(panel.getByText('Senior Platform Engineer')).toBeVisible();
+
+    await panel.getByRole('button', { name: 'Extract preview' }).click();
+    await expect(panel.locator('section[aria-labelledby="dh-structured-preview-heading"]')).toContainText(
+      'Senior Platform Engineer',
+    );
+    await expect(panel.locator('section[aria-labelledby="dh-structured-preview-heading"]')).toContainText(
+      'Extracted',
+    );
+  } finally {
+    await context.close().catch(() => undefined);
+    await server.close();
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+    fs.rmSync(testExtDir, { recursive: true, force: true });
   }
 });

@@ -21,6 +21,7 @@ import {
   type ListScopeResponse,
 } from '../src/core/contracts/list';
 import {
+  ResolveAdvancedSelectorResponseSchema,
   SelectionActionResponseSchema,
   SelectorValidationResponseSchema,
   type SelectionActionResponse,
@@ -68,6 +69,7 @@ import { runTextCaptureOnTab } from '../src/browser/handlers/captureHandlers';
 import {
   runPickerOnTab,
   releaseSelectionRefOnTab,
+  runResolveAdvancedSelectorOnTab,
   validateSelectorOnTab,
 } from '../src/browser/handlers/pickerHandlers';
 import {
@@ -505,6 +507,22 @@ export default defineBackground(() => {
         .catch((error) =>
           sendResponse(
             SelectorValidationResponseSchema.parse({
+              ok: false,
+              status: 'error',
+              selector: request.selector,
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'RESOLVE_ADVANCED_SELECTOR') {
+      runResolveAdvancedSelectorOnTab(request.selector, request.context, request.bindRef ?? true)
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            ResolveAdvancedSelectorResponseSchema.parse({
               ok: false,
               status: 'error',
               selector: request.selector,

@@ -24,8 +24,23 @@ import {
 } from '../core/extraction/listExtraction';
 import type { ListFieldValidationItem, ListScopeSnapshot } from '../core/contracts/list';
 import type { PageContextToken } from '../core/contracts/messages';
-import { isValidPersistedSelector } from '../core/extraction/selectorEngine';
+import {
+  MAX_SELECTOR_LENGTH,
+  isValidPersistedSelector,
+} from '../core/extraction/selectorEngine';
 import type { FieldDataType, FieldExtractionType, NumberLocale } from '../core/extraction/fieldExtraction';
+
+export function buildTemplateSiteScopeKey(origin: string, pathPrefix: string | undefined): string {
+  return `${origin}\n${pathPrefix ?? ''}`;
+}
+
+export interface TemplateSelectorValidationState {
+  selector: string;
+  siteScope: string;
+  status: 'valid' | 'invalid';
+  fragile?: boolean;
+  message?: string;
+}
 
 export interface TemplateEditDraft {
   templateId: string;
@@ -34,6 +49,7 @@ export interface TemplateEditDraft {
   name: string;
   pathPrefix: string;
   fields: TemplateFieldDefinition[];
+  selectorValidations: Record<string, TemplateSelectorValidationState>;
   pathScopeConfirmed: boolean;
   confirmDiscard: boolean;
 }
@@ -77,6 +93,7 @@ export interface TemplatesViewProps {
   listRepairPickingFieldId: string | null;
   listRepairClearFailed: boolean;
   repairingFieldId: string | null;
+  testingTemplateFieldId: string | null;
   deletingTemplateId: string | null;
   feedback: { kind: 'success' | 'error'; message: string; showRefresh?: boolean } | null;
   onRefresh: () => void;
@@ -98,6 +115,8 @@ export interface TemplatesViewProps {
   onRemoveDraftField: (fieldId: string) => void;
   onStartRepairSelector: (fieldId: string) => void;
   onCancelRepairSelector: () => void;
+  onUpdateDraftFieldSelector: (fieldId: string, selector: string) => void;
+  onTestDraftFieldSelector: (fieldId: string) => void;
   onSaveDraft: () => void;
   onRequestCancelEdit: () => void;
   onConfirmDiscardEdit: () => void;
@@ -150,6 +169,7 @@ export function TemplatesView({
   listRepairPickingFieldId,
   listRepairClearFailed,
   repairingFieldId,
+  testingTemplateFieldId,
   deletingTemplateId,
   feedback,
   onRefresh,
@@ -168,6 +188,8 @@ export function TemplatesView({
   onRemoveDraftField,
   onStartRepairSelector,
   onCancelRepairSelector,
+  onUpdateDraftFieldSelector,
+  onTestDraftFieldSelector,
   onSaveDraft,
   onRequestCancelEdit,
   onConfirmDiscardEdit,
@@ -898,6 +920,7 @@ export function TemplatesView({
       });
 
     const isRepairing = repairingFieldId !== null;
+    const isTestingSelector = testingTemplateFieldId !== null;
     const compatiblePage =
       canInteract &&
       prefixCheck.ok &&
@@ -909,16 +932,57 @@ export function TemplatesView({
     const hasInvalidSelectors = editingDraft.fields.some(
       (field) => !field.selector.trim() || !isValidPersistedSelector(field.selector),
     );
+    const fieldRequiresValidation = (field: TemplateFieldDefinition): boolean => {
+      if (!original) {
+        return true;
+      }
+      const prevField = original.fields.find((item) => item.id === field.id);
+      if (!prevField) {
+        return true;
+      }
+      return prevField.selector.trim() !== field.selector.trim();
+    };
+    const currentScopeKey = prefixCheck.ok
+      ? buildTemplateSiteScopeKey(editingDraft.origin, prefixCheck.value)
+      : null;
+    const isFieldValidated = (field: TemplateFieldDefinition): boolean => {
+      if (!fieldRequiresValidation(field)) {
+        return true;
+      }
+      if (currentScopeKey === null) {
+        return false;
+      }
+      const validation = Object.prototype.hasOwnProperty.call(
+        editingDraft.selectorValidations,
+        field.id,
+      )
+        ? editingDraft.selectorValidations[field.id]
+        : undefined;
+      return Boolean(
+        validation &&
+          validation.status === 'valid' &&
+          validation.selector === field.selector.trim() &&
+          validation.siteScope === currentScopeKey,
+      );
+    };
+    const hasUnvalidatedSelectors = editingDraft.fields.some(
+      (field) =>
+        Boolean(field.selector.trim()) &&
+        isValidPersistedSelector(field.selector) &&
+        !isFieldValidated(field),
+    );
     const canSave =
       !busy &&
       !saveLocked &&
       !isRepairing &&
+      !isTestingSelector &&
       isDirty &&
       prefixCheck.ok &&
       normalizeTemplateName(editingDraft.name).length >= 1 &&
       editingDraft.fields.length >= 1 &&
       !hasNameIssues &&
       !hasInvalidSelectors &&
+      !hasUnvalidatedSelectors &&
       (!pathChanged || editingDraft.pathScopeConfirmed);
 
     return (
@@ -1069,11 +1133,34 @@ export function TemplatesView({
           </p>
         )}
 
+        {hasUnvalidatedSelectors && (
+          <p className="dh-alert dh-alert-warning" role="status">
+            {t('templates.editSelectorValidationRequired')}
+          </p>
+        )}
+
         <ul className="dh-field-list">
           {editingDraft.fields.map((field, index) => {
             const nameIssue = getDraftFieldNameIssue(editingDraft.fields, field);
-            const selectorValid = Boolean(field.selector.trim()) && isValidPersistedSelector(field.selector);
+            const trimmedSelector = field.selector.trim();
+            const selectorValid =
+              Boolean(trimmedSelector) && isValidPersistedSelector(trimmedSelector);
+            const needsValidation = fieldRequiresValidation(field);
+            const validationState = Object.prototype.hasOwnProperty.call(
+              editingDraft.selectorValidations,
+              field.id,
+            )
+              ? editingDraft.selectorValidations[field.id]
+              : undefined;
+            const currentValidation =
+              validationState &&
+              validationState.selector === trimmedSelector &&
+              currentScopeKey !== null &&
+              validationState.siteScope === currentScopeKey
+                ? validationState
+                : undefined;
             const isThisRepairing = repairingFieldId === field.id;
+            const isThisTesting = testingTemplateFieldId === field.id;
             return (
               <li key={field.id} className="dh-field-card" data-template-field-id={field.id}>
                 <div className="dh-field-card-top">
@@ -1191,15 +1278,45 @@ export function TemplatesView({
                   </label>
                 )}
 
-                <dl className="dh-meta">
-                  <dt>{t('fields.selectorLabel')}</dt>
-                  <dd className="dh-code-block">{field.selector || '—'}</dd>
-                </dl>
+                <label className="dh-field">
+                  <span>{t('templates.editSelectorLabel')}</span>
+                  <input
+                    type="text"
+                    className="dh-input dh-input-mono"
+                    maxLength={MAX_SELECTOR_LENGTH}
+                    placeholder={t('templates.editSelectorPlaceholder')}
+                    aria-label={t('templates.editSelectorLabel')}
+                    aria-invalid={!selectorValid}
+                    value={field.selector}
+                    disabled={busy || isRepairing || isTestingSelector}
+                    onChange={(event) => onUpdateDraftFieldSelector(field.id, event.target.value)}
+                  />
+                </label>
 
                 {!selectorValid && (
                   <p className="dh-field-inline-error" role="alert">
-                    {t('templates.repairRequired')}
+                    {trimmedSelector
+                      ? t('templates.editSelectorInvalid')
+                      : t('templates.repairRequired')}
                   </p>
+                )}
+
+                {selectorValid && currentValidation?.status === 'valid' && (
+                  <p className="dh-alert dh-alert-success" role="status">
+                    {currentValidation.fragile
+                      ? t('templates.editSelectorValidatedFragile')
+                      : t('templates.editSelectorValidated')}
+                  </p>
+                )}
+
+                {selectorValid && currentValidation?.status === 'invalid' && currentValidation.message && (
+                  <p className="dh-field-inline-error" role="alert">
+                    {currentValidation.message}
+                  </p>
+                )}
+
+                {selectorValid && needsValidation && !currentValidation && (
+                  <p className="dh-text-muted">{t('templates.editSelectorValidationRequired')}</p>
                 )}
 
                 {field.warnings.includes('fragile-selector') && (
@@ -1220,12 +1337,31 @@ export function TemplatesView({
                     <button
                       type="button"
                       className="dh-btn dh-btn-small"
-                      disabled={!compatiblePage || busy || isRepairing || saveLocked}
+                      disabled={
+                        !compatiblePage || busy || isRepairing || isTestingSelector || saveLocked
+                      }
                       onClick={() => onStartRepairSelector(field.id)}
                     >
                       {t('templates.repairButton')}
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="dh-btn dh-btn-small"
+                    disabled={
+                      !compatiblePage ||
+                      !selectorValid ||
+                      busy ||
+                      isRepairing ||
+                      isTestingSelector ||
+                      saveLocked
+                    }
+                    onClick={() => onTestDraftFieldSelector(field.id)}
+                  >
+                    {isThisTesting
+                      ? t('templates.editSelectorTesting')
+                      : t('templates.editSelectorTestButton')}
+                  </button>
                 </div>
               </li>
             );

@@ -405,6 +405,51 @@ export function isSuspiciousSelector(selector: string): boolean {
   return !isValidPersistedSelector(selector);
 }
 
+/**
+ * Classifies a valid persisted CSS selector into the engine's strategy taxonomy.
+ */
+export function classifySelectorStrategy(selector: string): SelectorStrategy {
+  const trimmed = selector.trim();
+  const parts = splitPersistedSelectorParts(trimmed);
+  if (!parts || parts.length === 0) {
+    return 'nth-of-type';
+  }
+  if (trimmed.includes(':nth-of-type(')) {
+    return 'nth-of-type';
+  }
+  if (parts.length > 1) {
+    return 'parent-relative';
+  }
+  const single = parts[0]!;
+  if (single.includes('#')) {
+    return 'id';
+  }
+  if (single.includes('[')) {
+    return 'attribute';
+  }
+  if (single.includes('.')) {
+    return 'class';
+  }
+  return 'parent-relative';
+}
+
+/**
+ * Returns true when a persisted CSS selector relies on structural position,
+ * deep chains, or bare tag matching that is likely to break on layout changes.
+ */
+export function isFragilePersistedSelector(selector: string): boolean {
+  const trimmed = selector.trim();
+  const parts = splitPersistedSelectorParts(trimmed);
+  if (!parts || parts.length === 0) {
+    return true;
+  }
+  if (trimmed.includes(':nth-of-type(') || parts.length >= 3) {
+    return true;
+  }
+  const leaf = parts[parts.length - 1]!;
+  return /^[a-z][a-z0-9-]*$/i.test(leaf);
+}
+
 function isStableId(id: string): boolean {
   const trimmed = id.trim();
   if (!trimmed || trimmed.length > 48) {

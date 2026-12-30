@@ -1,8 +1,11 @@
 import type { PageContextToken } from '../core/contracts/messages';
 import type { PickerMessages, SelectionPreview } from '../core/contracts/selection';
 import {
+  classifySelectorStrategy,
   extractElementPreview,
   generateAndVerifySelector,
+  isFragilePersistedSelector,
+  isValidPersistedSelector,
   validateSelector,
   type SelectorValidationResult,
 } from '../core/extraction/selectorEngine';
@@ -10,6 +13,7 @@ import { isNodeExcludedInLiveDom } from '../core/extraction/visibility';
 import { createOwnedHost, isMatchingOverlayToken, removeOwnedHost } from './overlayLifecycle';
 
 export const PICKER_HOST_ID = 'dataharbor-picker-overlay-host';
+const EXTENSION_OVERLAY_HOST_IDS = new Set([PICKER_HOST_ID, 'dataharbor-list-overlay-host']);
 export const PICKER_LEASE_INTERVAL_MS = 5_000;
 export const MAX_PICKER_LEASE_CHECKS = 36;
 
@@ -32,6 +36,15 @@ export interface PickerCallbacks {
   onLeaseCheck?: (token: PageContextToken) => Promise<LeaseCheckResult>;
 }
 
+export interface ResolveAdvancedSelectorResult {
+  ok: boolean;
+  status: 'unique' | 'ambiguous' | 'missing' | 'invalid' | 'excluded';
+  selector: string;
+  matchCount: number;
+  preview?: SelectionPreview;
+  warnings: string[];
+}
+
 export interface ElementPickerController {
   mount: (token: PageContextToken, messages?: PickerMessages) => { ok: boolean; overlayId: string };
   unmount: (expectedToken?: Partial<Pick<PageContextToken, 'requestId' | 'sessionGen' | 'documentId'>>) => {
@@ -40,6 +53,10 @@ export interface ElementPickerController {
     reason?: 'token-mismatch';
   };
   validate: (selector: string, selectionRefId?: string) => SelectorValidationResult;
+  resolveSelector: (
+    selector: string,
+    options?: { bindRef?: boolean },
+  ) => ResolveAdvancedSelectorResult;
   resolveRef: (selectionRefId: string) => Element | null;
   releaseRef: (selectionRefId: string) => void;
   isMounted: () => boolean;
@@ -252,6 +269,53 @@ export function createElementPickerController(callbacks: PickerCallbacks): Eleme
     }
   };
 
+  const isExtensionOverlayNode = (node: Node): boolean => {
+    let current: Node | null = node;
+    while (current) {
+      if (ownedHost && (current === ownedHost || ownedHost.contains(current))) {
+        return true;
+      }
+      if (current instanceof Element && EXTENSION_OVERLAY_HOST_IDS.has(current.id)) {
+        return true;
+      }
+      if (current.parentNode) {
+        current = current.parentNode;
+        continue;
+      }
+      const root: Node | null =
+        typeof current.getRootNode === 'function' ? current.getRootNode() : null;
+      if (root instanceof ShadowRoot && root.host) {
+        current = root.host;
+        continue;
+      }
+      break;
+    }
+    return false;
+  };
+
+  type PickableClassification =
+    | { ok: true }
+    | { ok: false; reason: 'overlay' | 'root' | 'unsupported' | 'shadow-root' | 'excluded' };
+
+  const classifyPickableTarget = (target: Element): PickableClassification => {
+    if (isExtensionOverlayNode(target)) {
+      return { ok: false, reason: 'overlay' };
+    }
+    if (target.tagName === 'HTML' || target.tagName === 'BODY') {
+      return { ok: false, reason: 'root' };
+    }
+    if (UNSUPPORTED_TAGS.has(target.tagName)) {
+      return { ok: false, reason: 'unsupported' };
+    }
+    if (target.shadowRoot && target.shadowRoot.mode === 'open') {
+      return { ok: false, reason: 'shadow-root' };
+    }
+    if (isNodeExcludedInLiveDom(target, document.defaultView)) {
+      return { ok: false, reason: 'excluded' };
+    }
+    return { ok: true };
+  };
+
   const handleTargetSelection = (target: Element): void => {
     const token = activeToken;
     if (!token) {
@@ -259,22 +323,23 @@ export function createElementPickerController(callbacks: PickerCallbacks): Eleme
       return;
     }
 
-    if (target.tagName === 'HTML' || target.tagName === 'BODY') {
-      setBannerStatus(activeMessages.selectSpecific);
-      return;
-    }
-
-    if (UNSUPPORTED_TAGS.has(target.tagName)) {
-      setBannerStatus(activeMessages.unsupportedTarget);
-      return;
-    }
-
-    if (target.shadowRoot && target.shadowRoot.mode === 'open') {
-      setBannerStatus(activeMessages.shadowRootUnsupported);
-      return;
-    }
-
-    if (isNodeExcludedInLiveDom(target, document.defaultView)) {
+    const classification = classifyPickableTarget(target);
+    if (!classification.ok) {
+      if (classification.reason === 'overlay') {
+        return;
+      }
+      if (classification.reason === 'root') {
+        setBannerStatus(activeMessages.selectSpecific);
+        return;
+      }
+      if (classification.reason === 'unsupported') {
+        setBannerStatus(activeMessages.unsupportedTarget);
+        return;
+      }
+      if (classification.reason === 'shadow-root') {
+        setBannerStatus(activeMessages.shadowRootUnsupported);
+        return;
+      }
       setBannerStatus(activeMessages.excludedTarget);
       return;
     }
@@ -553,6 +618,116 @@ export function createElementPickerController(callbacks: PickerCallbacks): Eleme
       }
 
       return validateSelector(selector, document);
+    },
+    resolveSelector(
+      selector: string,
+      options?: { bindRef?: boolean },
+    ): ResolveAdvancedSelectorResult {
+      const trimmed = selector.trim();
+      if (!trimmed) {
+        return {
+          ok: false,
+          status: 'invalid',
+          selector: '',
+          matchCount: 0,
+          warnings: ['empty-selector'],
+        };
+      }
+      if (!isValidPersistedSelector(trimmed)) {
+        return {
+          ok: false,
+          status: 'invalid',
+          selector: trimmed.slice(0, 512),
+          matchCount: 0,
+          warnings: ['invalid-selector'],
+        };
+      }
+
+      let nodes: NodeListOf<Element>;
+      try {
+        nodes = document.querySelectorAll(trimmed);
+      } catch {
+        return {
+          ok: false,
+          status: 'invalid',
+          selector: trimmed,
+          matchCount: 0,
+          warnings: ['invalid-selector-syntax'],
+        };
+      }
+
+      if (nodes.length === 0) {
+        return {
+          ok: false,
+          status: 'missing',
+          selector: trimmed,
+          matchCount: 0,
+          warnings: ['no-match'],
+        };
+      }
+      if (nodes.length > 1) {
+        return {
+          ok: false,
+          status: 'ambiguous',
+          selector: trimmed,
+          matchCount: nodes.length,
+          warnings: ['multiple-matches'],
+        };
+      }
+
+      const target = nodes[0]!;
+      const classification = classifyPickableTarget(target);
+      if (!classification.ok) {
+        const warning =
+          classification.reason === 'overlay'
+            ? 'excluded-overlay'
+            : classification.reason === 'root'
+              ? 'excluded-root'
+              : classification.reason === 'unsupported'
+                ? 'excluded-unsupported-tag'
+                : classification.reason === 'shadow-root'
+                  ? 'excluded-shadow-root'
+                  : 'excluded-target';
+        return {
+          ok: false,
+          status: 'excluded',
+          selector: trimmed,
+          matchCount: 1,
+          warnings: [warning],
+        };
+      }
+
+      const bindRef = options?.bindRef !== false;
+      const selectionRefId = bindRef ? rememberElement(target) : undefined;
+      const previewData = extractElementPreview(target, window.location.href);
+      const strategy = classifySelectorStrategy(trimmed);
+      const warnings = Array.from(
+        new Set([
+          ...(isFragilePersistedSelector(trimmed) ? ['fragile-selector'] : []),
+          ...previewData.warnings,
+        ]),
+      );
+      const preview: SelectionPreview = {
+        ...(selectionRefId ? { selectionRefId } : {}),
+        selector: trimmed,
+        strategy,
+        status: 'unique',
+        matchCount: 1,
+        matchesTarget: true,
+        tagName: previewData.tagName,
+        textPreview: previewData.textPreview,
+        linkUrl: previewData.linkUrl,
+        imageUrl: previewData.imageUrl,
+        warnings,
+      };
+      return {
+        ok: true,
+        status: 'unique',
+        selector: trimmed,
+        matchCount: 1,
+        preview,
+        warnings,
+      };
     },
     resolveRef(selectionRefId: string): Element | null {
       const el = elementRefs.get(selectionRefId)?.deref() ?? null;

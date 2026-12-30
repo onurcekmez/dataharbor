@@ -122,6 +122,13 @@ export const ValidateSelectorRequestSchema = z.object({
   context: PageContextTokenSchema,
 });
 
+export const ResolveAdvancedSelectorRequestSchema = z.object({
+  type: z.literal('RESOLVE_ADVANCED_SELECTOR'),
+  selector: z.string().max(MAX_SELECTOR_LENGTH),
+  bindRef: z.boolean().optional(),
+  context: PageContextTokenSchema,
+});
+
 export const ExtractFieldsRequestSchema = z.object({
   type: z.literal('EXTRACT_FIELDS'),
   fields: z.array(FieldExtractionRequestItemSchema).min(1).max(MAX_FIELDS),
@@ -316,6 +323,7 @@ export const RuntimeRequestSchema = z.discriminatedUnion('type', [
   StartSelectionRequestSchema,
   CancelSelectionRequestSchema,
   ValidateSelectorRequestSchema,
+  ResolveAdvancedSelectorRequestSchema,
   ExtractFieldsRequestSchema,
   SaveTemplateRequestSchema,
   SaveListTemplateRequestSchema,

@@ -2960,7 +2960,9 @@ describe('Quick Capture side panel UI', () => {
         ),
       );
     });
-    expect(container.textContent).toContain('h1.old-title');
+    expect(
+      (container.querySelector('input[aria-label="CSS selector"]') as HTMLInputElement).value,
+    ).toBe('h1.old-title');
 
     // Valid repair event updates draft ONLY (preserving stable field ID, not persisting yet).
     await act(async () => {
@@ -2988,7 +2990,9 @@ describe('Quick Capture side panel UI', () => {
         ),
       );
     });
-    expect(container.textContent).toContain('h1[data-testid="job-title"]');
+    expect(
+      (container.querySelector('input[aria-label="CSS selector"]') as HTMLInputElement).value,
+    ).toBe('h1[data-testid="job-title"]');
     expect(tplStore[0]!.revision).toBe(1);
 
     // Save changes bumps template to rev 2.
@@ -6727,5 +6731,807 @@ describe('Quick Capture side panel UI', () => {
     expect(cancelCalls[0]?.context.requestId).toBe(startCalls[0]?.context.requestId);
     // Unsaved draft edit must remain untouched.
     expect((container.querySelector('section[aria-labelledby="dh-template-edit-heading"] input.dh-input') as HTMLInputElement).value).toBe('Unsaved Draft Name');
+  });
+
+  it('resolves advanced CSS selectors on a fresh page, preserves old refs on failure, swaps/releases on success, and releases stale late refs', async () => {
+    const releasedRefs: string[] = [];
+    const resolveCalls: Array<{ selector: string; bindRef?: boolean; requestId: string }> = [];
+    const extractCalls: Array<Record<string, unknown>> = [];
+    let deferredResolve:
+      | {
+          resolve: (val: unknown) => void;
+          selector: string;
+        }
+      | null = null;
+    let resolveMode: 'unique-1' | 'ambiguous' | 'unique-2' | 'deferred' = 'unique-1';
+
+    mockChrome.runtime.sendMessage.mockImplementation((raw: unknown) => {
+      const msg = raw as { type: string; requestId?: string; sessionGen?: number; selector?: string; bindRef?: boolean; selectionRefId?: string; context?: Record<string, unknown>; fields?: Array<Record<string, unknown>> };
+      if (msg.type === 'GET_ACTIVE_CONTEXT') {
+        return Promise.resolve({
+          status: 'ready',
+          tabId: 110,
+          frameId: 0,
+          documentId: 'doc-110',
+          pageUrl: 'https://example.com/item',
+          sanitizedUrl: 'https://example.com/item',
+          origin: 'https://example.com',
+          requestId: msg.requestId,
+          sessionGen: msg.sessionGen,
+        });
+      }
+      if (msg.type === 'LIST_DATASETS') return Promise.resolve({ ok: true, datasets: [] });
+      if (msg.type === 'LIST_TEMPLATES') return Promise.resolve({ ok: true, templates: [] });
+      if (msg.type === 'RELEASE_SELECTION_REF') {
+        if (msg.selectionRefId) releasedRefs.push(msg.selectionRefId);
+        return Promise.resolve({ ok: true });
+      }
+      if (msg.type === 'RESOLVE_ADVANCED_SELECTOR') {
+        resolveCalls.push({
+          selector: msg.selector ?? '',
+          bindRef: msg.bindRef,
+          requestId: String((msg as { context?: { requestId?: string } }).context?.requestId ?? ''),
+        });
+        if (resolveMode === 'deferred') {
+          return new Promise((resolve) => {
+            deferredResolve = { resolve, selector: msg.selector ?? '' };
+          });
+        }
+        if (resolveMode === 'ambiguous') {
+          return Promise.resolve({
+            ok: false,
+            status: 'ambiguous',
+            selector: msg.selector ?? '',
+            matchCount: 3,
+            warnings: ['multiple-matches'],
+          });
+        }
+        const refId = resolveMode === 'unique-1' ? 'ref-adv-1' : 'ref-adv-2';
+        return Promise.resolve({
+          ok: true,
+          status: 'unique',
+          selector: msg.selector ?? '',
+          matchCount: 1,
+          warnings: [],
+          preview: {
+            selectionRefId: refId,
+            selector: msg.selector ?? '',
+            strategy: 'id',
+            status: 'unique',
+            matchCount: 1,
+            matchesTarget: true,
+            tagName: 'h1',
+            textPreview: resolveMode === 'unique-1' ? 'Alpha Title' : 'Beta Title',
+            linkUrl: null,
+            imageUrl: null,
+            warnings: [],
+          },
+        });
+      }
+      if (msg.type === 'EXTRACT_FIELDS') {
+        extractCalls.push(msg as Record<string, unknown>);
+        return Promise.resolve({
+          ok: true,
+          status: 'extracted',
+          context: msg.context,
+          snapshot: {
+            pageTitle: 'Item Page',
+            sanitizedUrl: 'https://example.com/item',
+            extractedAt: '2026-12-30T12:00:00.000Z',
+            totalChars: 11,
+            maxTotalChars: 100000,
+            maxFieldChars: 20000,
+            maxFields: 25,
+            warnings: [],
+            fields: [
+              {
+                fieldId: String(msg.fields?.[0]?.id ?? 'f1'),
+                name: 'Field 1',
+                selector: String(msg.fields?.[0]?.selector ?? '#title'),
+                extractionType: 'visible-text',
+                dataType: 'text',
+                status: 'ok',
+                value: 'Alpha Title',
+                rawValue: null,
+                matchCount: 1,
+                warnings: [],
+              },
+            ],
+          },
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    // Switch to Fields mode (starts with 1 default field) without any mouse pick.
+    act(() => {
+      getButton('Fields').click();
+    });
+    await flushPromises();
+
+    // Expand Advanced CSS selector and apply #title.
+    act(() => {
+      getButton('Advanced CSS selector').click();
+    });
+    const setAdvInput = (val: string) => {
+      const input = container.querySelector('.dh-advanced-selector input') as HTMLInputElement;
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, val);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    };
+
+    setAdvInput('#title');
+    await act(async () => {
+      getButton('Test & apply').click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await flushPromises();
+    expect(resolveCalls[0]).toMatchObject({ selector: '#title', bindRef: true });
+    expect(container.textContent).toContain('Alpha Title');
+
+    // Extract preview uses bound ref (requireElementIdentity preserved on background).
+    expect(container.textContent).toContain('Selector resolved uniquely and applied.');
+    expect(getButton('Test & apply').textContent).toBe('Test & apply');
+    expect(getButton('Extract preview').disabled).toBe(false);
+    await act(async () => {
+      getButton('Extract preview').click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await flushPromises();
+    expect(extractCalls).toHaveLength(1);
+    expect((extractCalls[0]?.fields as Array<{ selectionRefId?: string }>)[0]?.selectionRefId).toBe('ref-adv-1');
+
+    // Ambiguous attempt keeps ref-adv-1 intact and does not release it.
+    resolveMode = 'ambiguous';
+    setAdvInput('.multi');
+    await act(async () => {
+      getButton('Test & apply').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('3 elements matched');
+    expect(container.textContent).toContain('Alpha Title');
+    expect(releasedRefs).toEqual([]);
+
+    // Successful replacement swaps to ref-adv-2 and releases ref-adv-1 strictly after swap.
+    resolveMode = 'unique-2';
+    setAdvInput('#title-v2');
+    await act(async () => {
+      getButton('Test & apply').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Beta Title');
+    expect(container.textContent).toContain('Fields changed');
+    expect(releasedRefs).toEqual(['ref-adv-1']);
+
+    // While advanced resolve is in flight, conflicting actions (Remove, Pick, Extract) are disabled.
+    resolveMode = 'deferred';
+    setAdvInput('#late');
+    await act(async () => {
+      getButton('Test & apply').click();
+    });
+    expect(getButton('Remove').disabled).toBe(true);
+    expect(getButton('Extract preview').disabled).toBe(true);
+
+    // Context change mid-flight invalidates the op; when the late response arrives with a bound ref,
+    // App immediately releases that discarded ref without applying it.
+    await act(async () => {
+      activatedListeners.forEach((cb) => cb());
+    });
+    await flushPromises();
+    await act(async () => {
+      deferredResolve!.resolve({
+        ok: true,
+        status: 'unique',
+        selector: '#late',
+        matchCount: 1,
+        warnings: [],
+        preview: {
+          selectionRefId: 'ref-adv-stale',
+          selector: '#late',
+          strategy: 'id',
+          status: 'unique',
+          matchCount: 1,
+          matchesTarget: true,
+          tagName: 'h1',
+          textPreview: 'Late Superseded Value',
+          linkUrl: null,
+          imageUrl: null,
+          warnings: [],
+        },
+      });
+    });
+    await flushPromises();
+    expect(releasedRefs).toContain('ref-adv-stale');
+    expect(container.textContent).not.toContain('Late Superseded Value');
+    expect(container.textContent).toContain('Beta Title');
+  });
+
+  it('requires live validation (bindRef:false) for changed Fields template selectors while preserving offline metadata-only edits', async () => {
+    const savedTpl = {
+      id: 'tpl-adv-edit',
+      schemaVersion: 1 as const,
+      revision: 1,
+      name: 'Job Detail',
+      normalizedKey: 'https://example.com/jobs::job detail',
+      mode: 'fields' as const,
+      siteRule: { origin: 'https://example.com', pathPrefix: '/jobs' },
+      fields: [
+        {
+          id: 'f-title',
+          name: 'Title',
+          selector: '#old-title',
+          selectorStrategy: 'id' as const,
+          extractionType: 'visible-text' as const,
+          dataType: 'text' as const,
+          warnings: [],
+        },
+      ],
+      createdAt: '2026-12-30T12:00:00.000Z',
+      updatedAt: '2026-12-30T12:00:00.000Z',
+    };
+
+    let pageUrl = 'chrome://settings';
+    let contextStatus: 'ready' | 'unsupported-page' = 'unsupported-page';
+    const resolveCalls: Array<{ selector: string; bindRef?: boolean }> = [];
+    const updateCalls: Array<Record<string, unknown>> = [];
+    let testStatus: 'unique' | 'missing' = 'missing';
+
+    mockChrome.runtime.sendMessage.mockImplementation((raw: unknown) => {
+      const msg = raw as { type: string; requestId?: string; sessionGen?: number; selector?: string; bindRef?: boolean; payload?: Record<string, unknown> };
+      if (msg.type === 'GET_ACTIVE_CONTEXT') {
+        return Promise.resolve({
+          status: contextStatus,
+          tabId: contextStatus === 'ready' ? 111 : null,
+          frameId: 0,
+          documentId: contextStatus === 'ready' ? 'doc-111' : undefined,
+          pageUrl: contextStatus === 'ready' ? pageUrl : null,
+          sanitizedUrl: contextStatus === 'ready' ? pageUrl : null,
+          origin: contextStatus === 'ready' ? 'https://example.com' : null,
+          requestId: msg.requestId,
+          sessionGen: msg.sessionGen,
+        });
+      }
+      if (msg.type === 'LIST_DATASETS') return Promise.resolve({ ok: true, datasets: [] });
+      if (msg.type === 'LIST_TEMPLATES') return Promise.resolve({ ok: true, templates: [savedTpl] });
+      if (msg.type === 'RESOLVE_ADVANCED_SELECTOR') {
+        resolveCalls.push({ selector: msg.selector ?? '', bindRef: msg.bindRef });
+        if (testStatus === 'missing') {
+          return Promise.resolve({
+            ok: false,
+            status: 'missing',
+            selector: msg.selector ?? '',
+            matchCount: 0,
+            warnings: ['no-match'],
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 'unique',
+          selector: msg.selector ?? '',
+          matchCount: 1,
+          warnings: [],
+          preview: {
+            selector: msg.selector ?? '',
+            strategy: 'id',
+            status: 'unique',
+            matchCount: 1,
+            matchesTarget: true,
+            tagName: 'h1',
+            textPreview: 'New Title',
+            linkUrl: null,
+            imageUrl: null,
+            warnings: [],
+          },
+        });
+      }
+      if (msg.type === 'UPDATE_TEMPLATE') {
+        updateCalls.push(msg.payload ?? {});
+        return Promise.resolve({
+          ok: true,
+          status: 'saved',
+          template: {
+            ...savedTpl,
+            revision: 2,
+            name: String(msg.payload?.name ?? savedTpl.name),
+            fields: msg.payload?.fields ?? savedTpl.fields,
+          },
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    // Offline metadata-only rename on unsupported page must remain savable without selector testing.
+    act(() => {
+      getButton('Templates').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Edit').click();
+    });
+    const nameInput = container.querySelector('section[aria-labelledby="dh-template-edit-heading"] input.dh-input') as HTMLInputElement;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(nameInput, 'Job Detail Renamed');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(getButton('Save changes').disabled).toBe(false);
+    await act(async () => {
+      getButton('Save changes').click();
+    });
+    await flushPromises();
+    expect(updateCalls).toHaveLength(1);
+    expect(resolveCalls).toHaveLength(0);
+
+    // Switch to compatible authorized page and edit selector -> save blocked until Test selector passes.
+    contextStatus = 'ready';
+    pageUrl = 'https://example.com/jobs/123';
+    await act(async () => {
+      getButton('Refresh context').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Edit').click();
+    });
+    const selInput = container.querySelector('input[aria-label="CSS selector"]') as HTMLInputElement;
+    const setSel = (val: string) => {
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(selInput, val);
+        selInput.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    };
+
+    setSel('#new-title');
+    expect(getButton('Save changes').disabled).toBe(true);
+    expect(container.textContent).toContain('Test changed selectors');
+
+    // Failed test keeps save blocked.
+    testStatus = 'missing';
+    await act(async () => {
+      getButton('Test selector').click();
+    });
+    await flushPromises();
+    expect(resolveCalls[0]).toEqual({ selector: '#new-title', bindRef: false });
+    expect(getButton('Save changes').disabled).toBe(true);
+    expect(container.textContent).toContain('No element matched');
+
+    // Passing test unblocks save.
+    testStatus = 'unique';
+    await act(async () => {
+      getButton('Test selector').click();
+    });
+    await flushPromises();
+    expect(getButton('Save changes').disabled).toBe(false);
+
+    // Editing selector again invalidates validation and re-blocks save.
+    setSel('#new-title-2');
+    expect(getButton('Save changes').disabled).toBe(true);
+
+    // Reverting to the original persisted selector matches baseline (no changes -> disabled because unchanged).
+    setSel('#old-title');
+    expect(container.textContent).not.toContain('Test changed selectors');
+  });
+
+  it('invalidates pending advanced-selector ops on Fields->Text->Fields and A->B->A tab switches and keeps newer op lock scoped to opId', async () => {
+    const releasedRefs: string[] = [];
+    const deferreds: Array<{ selector: string; resolve: (val: unknown) => void }> = [];
+
+    mockChrome.runtime.sendMessage.mockImplementation((raw: unknown) => {
+      const msg = raw as {
+        type: string;
+        requestId?: string;
+        sessionGen?: number;
+        selector?: string;
+        selectionRefId?: string;
+      };
+      if (msg.type === 'GET_ACTIVE_CONTEXT') {
+        return Promise.resolve({
+          status: 'ready',
+          tabId: 120,
+          frameId: 0,
+          documentId: 'doc-120',
+          pageUrl: 'https://example.com/item',
+          sanitizedUrl: 'https://example.com/item',
+          origin: 'https://example.com',
+          requestId: msg.requestId,
+          sessionGen: msg.sessionGen,
+        });
+      }
+      if (msg.type === 'LIST_DATASETS') return Promise.resolve({ ok: true, datasets: [] });
+      if (msg.type === 'LIST_TEMPLATES') return Promise.resolve({ ok: true, templates: [] });
+      if (msg.type === 'RELEASE_SELECTION_REF') {
+        if (msg.selectionRefId) releasedRefs.push(msg.selectionRefId);
+        return Promise.resolve({ ok: true });
+      }
+      if (msg.type === 'RESOLVE_ADVANCED_SELECTOR') {
+        return new Promise((resolve) => {
+          deferreds.push({ selector: msg.selector ?? '', resolve });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('Fields').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Advanced CSS selector').click();
+    });
+
+    const setAdvInput = (val: string) => {
+      const input = container.querySelector('.dh-advanced-selector input') as HTMLInputElement;
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, val);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    };
+
+    // 1. Start op1 on field, leave Fields -> Text -> Fields, start op2 on same field.
+    setAdvInput('#op1');
+    await act(async () => {
+      getButton('Test & apply').click();
+    });
+    expect(deferreds).toHaveLength(1);
+
+    await act(async () => {
+      getButton('Text').click();
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Fields').click();
+    });
+    await flushPromises();
+
+    // After leaving Fields, op2 must be startable on the same field.
+    act(() => {
+      getButton('Advanced CSS selector').click();
+    });
+    setAdvInput('#op2');
+    expect(getButton('Test & apply').disabled).toBe(false);
+    await act(async () => {
+      getButton('Test & apply').click();
+    });
+    expect(deferreds).toHaveLength(2);
+    expect(getButton('Remove').disabled).toBe(true);
+
+    // Resolving op1 MUST release op1's ref, MUST NOT apply op1, and MUST NOT unlock op2!
+    await act(async () => {
+      deferreds[0]!.resolve({
+        ok: true,
+        status: 'unique',
+        selector: '#op1',
+        matchCount: 1,
+        warnings: [],
+        preview: {
+          selectionRefId: 'ref-op1-discarded',
+          selector: '#op1',
+          strategy: 'id',
+          status: 'unique',
+          matchCount: 1,
+          matchesTarget: true,
+          tagName: 'h1',
+          textPreview: 'Op1 Value',
+          linkUrl: null,
+          imageUrl: null,
+          warnings: [],
+        },
+      });
+    });
+    await flushPromises();
+    expect(releasedRefs).toContain('ref-op1-discarded');
+    expect(container.textContent).not.toContain('Op1 Value');
+    expect(getButton('Remove').disabled).toBe(true);
+
+    // Resolving op2 applies op2 cleanly and unlocks controls.
+    await act(async () => {
+      deferreds[1]!.resolve({
+        ok: true,
+        status: 'unique',
+        selector: '#op2',
+        matchCount: 1,
+        warnings: [],
+        preview: {
+          selectionRefId: 'ref-op2-active',
+          selector: '#op2',
+          strategy: 'id',
+          status: 'unique',
+          matchCount: 1,
+          matchesTarget: true,
+          tagName: 'h1',
+          textPreview: 'Op2 Value',
+          linkUrl: null,
+          imageUrl: null,
+          warnings: [],
+        },
+      });
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Op2 Value');
+    expect(getButton('Remove').disabled).toBe(false);
+
+    // 2. Start op3, switch tab Extract -> Datasets -> Extract, resolve op3 -> discarded & released.
+    setAdvInput('#op3');
+    await act(async () => {
+      getButton('Test & apply').click();
+    });
+    expect(deferreds).toHaveLength(3);
+    await act(async () => {
+      getButton('Datasets').click();
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Extract').click();
+    });
+    await flushPromises();
+    await act(async () => {
+      deferreds[2]!.resolve({
+        ok: true,
+        status: 'unique',
+        selector: '#op3',
+        matchCount: 1,
+        warnings: [],
+        preview: {
+          selectionRefId: 'ref-op3-discarded',
+          selector: '#op3',
+          strategy: 'id',
+          status: 'unique',
+          matchCount: 1,
+          matchesTarget: true,
+          tagName: 'h1',
+          textPreview: 'Op3 Value',
+          linkUrl: null,
+          imageUrl: null,
+          warnings: [],
+        },
+      });
+    });
+    await flushPromises();
+    expect(releasedRefs).toContain('ref-op3-discarded');
+    expect(container.textContent).not.toContain('Op3 Value');
+
+    // 3. Contradictory response at UI boundary is rejected and releases leaked ref.
+    setAdvInput('#bad');
+    await act(async () => {
+      getButton('Test & apply').click();
+    });
+    expect(deferreds).toHaveLength(4);
+    await act(async () => {
+      deferreds[3]!.resolve({
+        ok: true,
+        status: 'unique',
+        selector: '#bad',
+        matchCount: 2,
+        warnings: [],
+        preview: {
+          selectionRefId: 'ref-contradictory',
+          selector: '#bad',
+          strategy: 'id',
+          status: 'unique',
+          matchCount: 1,
+          matchesTarget: true,
+          tagName: 'h1',
+          textPreview: 'Contradictory',
+          linkUrl: null,
+          imageUrl: null,
+          warnings: [],
+        },
+      });
+    });
+    await flushPromises();
+    expect(releasedRefs).toContain('ref-contradictory');
+    expect(container.textContent).not.toContain('Contradictory');
+    expect(container.textContent).toContain('Op2 Value');
+  });
+
+  it('binds Fields template selector validation to pathPrefix, guards in-flight pathPrefix changes and opId lock, and rejects leaked refs', async () => {
+    const savedTpl = {
+      id: 'tpl-scope-bind',
+      schemaVersion: 1 as const,
+      revision: 1,
+      name: 'Scoped Job',
+      normalizedKey: 'https://example.com/jobs::scoped job',
+      mode: 'fields' as const,
+      siteRule: { origin: 'https://example.com', pathPrefix: '/jobs' },
+      fields: [
+        {
+          id: 'f-title',
+          name: 'Title',
+          selector: '#old-title',
+          selectorStrategy: 'id' as const,
+          extractionType: 'visible-text' as const,
+          dataType: 'text' as const,
+          warnings: [],
+        },
+      ],
+      createdAt: '2026-12-30T12:00:00.000Z',
+      updatedAt: '2026-12-30T12:00:00.000Z',
+    };
+
+    const releasedRefs: string[] = [];
+    const deferreds: Array<{ selector: string; resolve: (val: unknown) => void }> = [];
+
+    mockChrome.runtime.sendMessage.mockImplementation((raw: unknown) => {
+      const msg = raw as {
+        type: string;
+        requestId?: string;
+        sessionGen?: number;
+        selector?: string;
+        selectionRefId?: string;
+      };
+      if (msg.type === 'GET_ACTIVE_CONTEXT') {
+        return Promise.resolve({
+          status: 'ready',
+          tabId: 121,
+          frameId: 0,
+          documentId: 'doc-121',
+          pageUrl: 'https://example.com/jobs/1',
+          sanitizedUrl: 'https://example.com/jobs/1',
+          origin: 'https://example.com',
+          requestId: msg.requestId,
+          sessionGen: msg.sessionGen,
+        });
+      }
+      if (msg.type === 'LIST_DATASETS') return Promise.resolve({ ok: true, datasets: [] });
+      if (msg.type === 'LIST_TEMPLATES') return Promise.resolve({ ok: true, templates: [savedTpl] });
+      if (msg.type === 'RELEASE_SELECTION_REF') {
+        if (msg.selectionRefId) releasedRefs.push(msg.selectionRefId);
+        return Promise.resolve({ ok: true });
+      }
+      if (msg.type === 'RESOLVE_ADVANCED_SELECTOR') {
+        return new Promise((resolve) => {
+          deferreds.push({ selector: msg.selector ?? '', resolve });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('Templates').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Edit').click();
+    });
+
+    const getSelInput = () =>
+      container.querySelector('input[aria-label="CSS selector"]') as HTMLInputElement;
+    const getPathInput = () =>
+      container.querySelector('input[placeholder="/jobs"], input[placeholder*="jobs"]') as HTMLInputElement;
+    const setInputValue = (el: HTMLInputElement, val: string) => {
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, val);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    };
+
+    // Change selector and validate under /jobs.
+    setInputValue(getSelInput(), '#new-title');
+    await act(async () => {
+      getButton('Test selector').click();
+    });
+    await act(async () => {
+      deferreds[0]!.resolve({
+        ok: true,
+        status: 'unique',
+        selector: '#new-title',
+        matchCount: 1,
+        warnings: [],
+        preview: {
+          selector: '#new-title',
+          strategy: 'id',
+          status: 'unique',
+          matchCount: 1,
+          matchesTarget: true,
+          tagName: 'h1',
+          textPreview: 'Title',
+          linkUrl: null,
+          imageUrl: null,
+          warnings: [],
+        },
+      });
+    });
+    await flushPromises();
+    expect(getButton('Save changes').disabled).toBe(false);
+
+    // Changing pathPrefix to another compatible scope invalidates prior validation for changed selector.
+    setInputValue(getPathInput(), '/jobs/1');
+    const confirmCheckbox = container.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    act(() => {
+      confirmCheckbox.click();
+    });
+    expect(getButton('Save changes').disabled).toBe(true);
+    expect(container.textContent).toContain('Test changed selectors');
+
+    // Start test1 on /jobs/1, change pathPrefix while in flight -> stale test1 must NOT unlock Save.
+    expect(getButton('Test selector').disabled).toBe(false);
+    await act(async () => {
+      getButton('Test selector').click();
+    });
+    expect(deferreds).toHaveLength(2);
+    // Unlocking via pathPrefix change while test1 is in flight must invalidate test1 and allow test2 on same field.
+    setInputValue(getPathInput(), '/jobs');
+    expect(getButton('Test selector').disabled).toBe(false);
+
+    // Start test2 on same field while test1 is still pending.
+    await act(async () => {
+      getButton('Test selector').click();
+    });
+    expect(deferreds).toHaveLength(3);
+    expect(getButton('Testing...').disabled).toBe(true);
+
+    // Resolving test1 MUST NOT validate selector or unlock test2!
+    await act(async () => {
+      deferreds[1]!.resolve({
+        ok: true,
+        status: 'unique',
+        selector: '#new-title',
+        matchCount: 1,
+        warnings: [],
+        preview: {
+          selector: '#new-title',
+          strategy: 'id',
+          status: 'unique',
+          matchCount: 1,
+          matchesTarget: true,
+          tagName: 'h1',
+          textPreview: 'Old Scope',
+          linkUrl: null,
+          imageUrl: null,
+          warnings: [],
+        },
+      });
+    });
+    await flushPromises();
+    expect(getButton('Testing...').disabled).toBe(true);
+    expect(getButton('Save changes').disabled).toBe(true);
+
+    // Contradictory bindRef:false response leaking selectionRefId is rejected and released.
+    await act(async () => {
+      deferreds[2]!.resolve({
+        ok: true,
+        status: 'unique',
+        selector: '#new-title',
+        matchCount: 1,
+        warnings: [],
+        preview: {
+          selectionRefId: 'ref-tpl-leak',
+          selector: '#new-title',
+          strategy: 'id',
+          status: 'unique',
+          matchCount: 1,
+          matchesTarget: true,
+          tagName: 'h1',
+          textPreview: 'Leaked Ref',
+          linkUrl: null,
+          imageUrl: null,
+          warnings: [],
+        },
+      });
+    });
+    await flushPromises();
+    expect(releasedRefs).toContain('ref-tpl-leak');
+    expect(getButton('Save changes').disabled).toBe(true);
   });
 });

@@ -384,6 +384,42 @@
   word-break: break-all;
 }
 
+.dh-input-mono {
+  font-family: var(--dh-font-mono);
+  font-size: 11px;
+}
+
+.dh-advanced-selector {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--dh-border);
+}
+
+.dh-advanced-toggle {
+  align-self: flex-start;
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--dh-text-muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 550;
+  padding: 2px 0;
+  cursor: pointer;
+}
+
+.dh-advanced-toggle:hover:not(:disabled) {
+  color: var(--dh-text);
+  text-decoration: underline;
+}
+
+.dh-advanced-toggle:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .dh-mode-switch {
   display: grid;
   grid-template-columns: 1fr 1fr 1fr;

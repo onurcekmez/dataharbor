@@ -326,4 +326,105 @@ describe('elementPicker controller', () => {
     expect(picker.resolveRef(removedRef)).toBeNull();
     expect(picker.resolveRef(activeRefIds[0]!)).toBe(elements[0]);
   });
+
+  it('resolveSelector resolves fresh unique selectors, supports bindRef:false, rejects invalid/ambiguous/excluded targets, and preserves safe CSS escapes', () => {
+    document.body.innerHTML = `
+      <main>
+        <h1 id="main-title">Hello World</h1>
+        <h2 id="başlık">Türkçe Başlık</h2>
+        <h3 id="1title">Escaped Start</h3>
+        <span class="dup-item">One</span>
+        <span class="dup-item">Two</span>
+        <p id="hidden-node" hidden>Hidden secret</p>
+        <p id="styled-hidden" style="display: none">Hidden style</p>
+        <input id="pw-field" type="password" value="secret" />
+        <div id="editable-node" contenteditable="true">Edit me</div>
+        <details id="closed-details"><summary>More</summary><p id="inside-details">Collapsed</p></details>
+        <iframe id="frame-el"></iframe>
+        <canvas id="canvas-el"></canvas>
+        <div id="shadow-host"></div>
+        <div id="dataharbor-picker-overlay-host"><span id="ov-inner">Picker</span></div>
+        <div id="dataharbor-list-overlay-host"><span id="list-ov-inner">List</span></div>
+        <article class="card"><span>Fragile</span></article>
+      </main>
+    `;
+
+    const shadowHost = document.getElementById('shadow-host')!;
+    const openShadow = shadowHost.attachShadow({ mode: 'open' });
+    const shadowInner = document.createElement('span');
+    shadowInner.id = 'shadow-inner';
+    openShadow.appendChild(shadowInner);
+
+    const picker = createElementPickerController({
+      onSelect: vi.fn(),
+      onCancel: vi.fn(),
+    });
+
+    // Fresh controller without mount() resolves uniquely and binds WeakRef.
+    const uniqueRes = picker.resolveSelector('#main-title');
+    expect(uniqueRes.ok).toBe(true);
+    expect(uniqueRes.status).toBe('unique');
+    expect(uniqueRes.matchCount).toBe(1);
+    expect(uniqueRes.preview?.selectionRefId).toBeTruthy();
+    expect(uniqueRes.preview?.strategy).toBe('id');
+    expect(uniqueRes.preview?.textPreview).toBe('Hello World');
+    expect(picker.resolveRef(uniqueRes.preview!.selectionRefId!)).toBe(document.getElementById('main-title'));
+    expect(picker.validate('#main-title', uniqueRes.preview!.selectionRefId!).matchesTarget).toBe(true);
+
+    // bindRef: false resolves without consuming an ephemeral WeakRef slot.
+    const unboundRes = picker.resolveSelector('#main-title', { bindRef: false });
+    expect(unboundRes.ok).toBe(true);
+    expect(unboundRes.status).toBe('unique');
+    expect(unboundRes.preview?.selectionRefId).toBeUndefined();
+
+    // Legitimate Unicode and CSS.escape selectors work.
+    const unicodeRes = picker.resolveSelector('#başlık', { bindRef: false });
+    expect(unicodeRes.ok).toBe(true);
+    expect(unicodeRes.preview?.textPreview).toBe('Türkçe Başlık');
+    const escapedRes = picker.resolveSelector('#\\31 title', { bindRef: false });
+    expect(escapedRes.ok).toBe(true);
+    expect(escapedRes.preview?.textPreview).toBe('Escaped Start');
+
+    // Fragile bare-tag leaf carries fragile-selector warning.
+    const fragileRes = picker.resolveSelector('.card span', { bindRef: false });
+    expect(fragileRes.ok).toBe(true);
+    expect(fragileRes.warnings).toContain('fragile-selector');
+
+    // Missing and ambiguous matches.
+    expect(picker.resolveSelector('#does-not-exist')).toMatchObject({ ok: false, status: 'missing', matchCount: 0 });
+    expect(picker.resolveSelector('.dup-item')).toMatchObject({ ok: false, status: 'ambiguous', matchCount: 2 });
+
+    // Invalid, oversized, escaped-sensitive, and disallowed selectors rejected without binding.
+    expect(picker.resolveSelector('')).toMatchObject({ ok: false, status: 'invalid' });
+    expect(picker.resolveSelector('div[')).toMatchObject({ ok: false, status: 'invalid' });
+    expect(picker.resolveSelector(`.a${'b'.repeat(520)}`)).toMatchObject({ ok: false, status: 'invalid' });
+    expect(picker.resolveSelector('#to\\6b en')).toMatchObject({ ok: false, status: 'invalid' });
+    expect(picker.resolveSelector('input[value="123"]')).toMatchObject({ ok: false, status: 'invalid' });
+    expect(picker.resolveSelector('javascript:alert(1)')).toMatchObject({ ok: false, status: 'invalid' });
+
+    // Excluded targets rejected without registering refs.
+    for (const sel of [
+      'html',
+      'body',
+      '#frame-el',
+      '#canvas-el',
+      '#shadow-host',
+      '#hidden-node',
+      '#styled-hidden',
+      '#editable-node',
+      '#inside-details',
+      '#ov-inner',
+      '#list-ov-inner',
+    ]) {
+      const res = picker.resolveSelector(sel);
+      expect(res.ok, sel).toBe(false);
+      expect(res.status, sel).toBe('excluded');
+      expect(res.preview, sel).toBeUndefined();
+    }
+    // Host IDs themselves are already rejected as invalid/suspicious (long hyphenated IDs).
+    expect(picker.resolveSelector('#dataharbor-picker-overlay-host')).toMatchObject({ ok: false, status: 'invalid' });
+    expect(picker.resolveSelector('#dataharbor-list-overlay-host')).toMatchObject({ ok: false, status: 'invalid' });
+    // Note: input tag itself is already blocked by isValidPersistedSelector.
+    expect(picker.resolveSelector('#pw-field')).toMatchObject({ ok: false, status: 'excluded' });
+  });
 });
