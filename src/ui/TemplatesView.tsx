@@ -1,4 +1,6 @@
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { TemplateTransferPanel } from './TemplateTransferPanel';
 import { MAX_FIELDS, MAX_FIELD_NAME_CHARS } from '../core/contracts/fields';
 import {
   MAX_PATH_PREFIX_CHARS,
@@ -182,6 +184,11 @@ export function TemplatesView({
   onCancelRepairListField,
 }: TemplatesViewProps) {
   const { t } = useTranslation();
+  const [selectedExportIds, setSelectedExportIds] = useState<Set<string>>(() => new Set());
+  const [singleExportRequest, setSingleExportRequest] = useState<{
+    seq: number;
+    templateId: string;
+  } | null>(null);
 
   if (editingListDraft) {
     const found = templates.find((tpl) => tpl.id === editingListDraft.templateId);
@@ -249,10 +256,14 @@ export function TemplatesView({
     const allFieldsSampleValid =
       editingListDraft.fields.length > 0 &&
       editingListDraft.fields.every(
-        (field) => editingListDraft.fieldValidations[field.id]?.status === 'ok',
+        (field) =>
+          Object.prototype.hasOwnProperty.call(editingListDraft.fieldValidations, field.id) &&
+          editingListDraft.fieldValidations[field.id]?.status === 'ok',
       );
     const hasFailingValidatedField = editingListDraft.fields.some((field) => {
-      const v = editingListDraft.fieldValidations[field.id];
+      const v = Object.prototype.hasOwnProperty.call(editingListDraft.fieldValidations, field.id)
+        ? editingListDraft.fieldValidations[field.id]
+        : undefined;
       return v !== undefined && v.status !== 'ok';
     });
     const blockedByContainerRepair =
@@ -650,7 +661,9 @@ export function TemplatesView({
               (!isSafeRelativeSelector(field.selector) ||
                 (selectorRequiresStructuralGuard(field.selector, field.strategy) &&
                   field.positionalChecks.length === 0));
-            const val = editingListDraft.fieldValidations[field.id];
+            const val = Object.prototype.hasOwnProperty.call(editingListDraft.fieldValidations, field.id)
+              ? editingListDraft.fieldValidations[field.id]
+              : undefined;
             const valMeta = val ? validationLabel(val) : null;
             const isThisPicking = listRepairPickingFieldId === field.id;
             return (
@@ -1233,7 +1246,25 @@ export function TemplatesView({
     );
   }
 
+  const visibleSelectedExportIds = new Set(
+    templates.filter((tpl) => selectedExportIds.has(tpl.id)).map((tpl) => tpl.id),
+  );
+
+  const toggleExportSelection = (templateId: string) => {
+    setSelectedExportIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(templateId)) next.delete(templateId);
+      else next.add(templateId);
+      return next;
+    });
+  };
+
+  const requestSingleExport = (templateId: string) => {
+    setSingleExportRequest((prev) => ({ seq: (prev?.seq ?? 0) + 1, templateId }));
+  };
+
   return (
+    <>
     <section className="dh-card" aria-labelledby="dh-templates-heading">
       <div className="dh-card-header">
         <h2 id="dh-templates-heading" className="dh-card-title">
@@ -1272,6 +1303,13 @@ export function TemplatesView({
               <li key={tpl.id} className="dh-result-row">
                 <div className="dh-card-header">
                   <div className="dh-badge-group">
+                    <input
+                      type="checkbox"
+                      aria-label={t('templateTransfer.selectForExport', { name: tpl.name })}
+                      checked={visibleSelectedExportIds.has(tpl.id)}
+                      disabled={busy}
+                      onChange={() => toggleExportSelection(tpl.id)}
+                    />
                     <span className="dh-list-item-title">{tpl.name}</span>
                     <span className="dh-status dh-status-ready">
                       {tpl.mode === 'list' ? t('datasets.kindList') : t('datasets.kindFields')}
@@ -1305,6 +1343,14 @@ export function TemplatesView({
                     onClick={() => onDuplicate(tpl)}
                   >
                     {t('templates.duplicateButton')}
+                  </button>
+                  <button
+                    type="button"
+                    className="dh-btn dh-btn-small"
+                    disabled={busy}
+                    onClick={() => requestSingleExport(tpl.id)}
+                  >
+                    {t('templateTransfer.exportSingleButton')}
                   </button>
                   <button
                     type="button"
@@ -1345,5 +1391,15 @@ export function TemplatesView({
         </ul>
       )}
     </section>
+
+    <TemplateTransferPanel
+      templates={templates}
+      selectedIds={visibleSelectedExportIds}
+      busy={busy || saveLocked}
+      singleExportRequest={singleExportRequest}
+      onTemplatesImported={onRefresh}
+      onClearSelection={() => setSelectedExportIds(new Set())}
+    />
+    </>
   );
 }

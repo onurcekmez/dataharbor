@@ -26,6 +26,10 @@ import {
   UpdateTemplateInputSchema,
 } from './templates';
 import {
+  ExportTemplatesInputSchema,
+  ImportTemplatesInputSchema,
+} from './templateTransfer';
+import {
   ListFieldRuleRequestSchema,
   ListOverlayMessagesSchema,
   MAX_LIST_CANDIDATES,
@@ -141,6 +145,16 @@ export const UpdateTemplateRequestSchema = z.object({
 export const DuplicateTemplateRequestSchema = z.object({
   type: z.literal('DUPLICATE_TEMPLATE'),
   payload: DuplicateTemplateInputSchema,
+});
+
+export const ExportTemplatesRequestSchema = z.object({
+  type: z.literal('EXPORT_TEMPLATES'),
+  payload: ExportTemplatesInputSchema,
+});
+
+export const ImportTemplatesRequestSchema = z.object({
+  type: z.literal('IMPORT_TEMPLATES'),
+  payload: ImportTemplatesInputSchema,
 });
 
 export const DeleteTemplateRequestSchema = z.object({
@@ -313,6 +327,8 @@ export const RuntimeRequestSchema = z.discriminatedUnion('type', [
   UpdateListTemplateRequestSchema,
   DuplicateTemplateRequestSchema,
   DeleteTemplateRequestSchema,
+  ExportTemplatesRequestSchema,
+  ImportTemplatesRequestSchema,
   DetectListForRepairRequestSchema,
   RevalidateListTemplateFieldsRequestSchema,
   ExtractWithTemplateRequestSchema,

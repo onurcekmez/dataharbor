@@ -743,3 +743,26 @@
   border: 1px solid var(--dh-border-strong);
   border-radius: var(--dh-radius-sm);
 }
+
+.dh-divider {
+  border: 0;
+  border-top: 1px solid var(--dh-border);
+  margin: 8px 0;
+}
+
+.dh-fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 8px;
+  border: 1px solid var(--dh-border-strong);
+  border-radius: var(--dh-radius-sm);
+}
+
+.dh-fieldset legend {
+  padding: 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dh-text);
+}

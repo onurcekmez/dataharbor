@@ -32,6 +32,18 @@ import {
   type DataHarborDB,
   getSharedDb,
 } from '../db';
+import {
+  ExportTemplatesInputSchema,
+  ExportTemplatesResponseSchema,
+  ImportTemplatesInputSchema,
+  ImportTemplatesResponseSchema,
+  serializeTemplateExportBundle,
+  validateTemplateImportJson,
+  type ExportTemplatesResponse,
+  type ImportTemplatesResponse,
+  type TemplateImportConflict,
+  type TemplateImportDecision,
+} from '../../core/contracts/templateTransfer';
 import { generateId } from './shared';
 
 export async function saveTemplate(
@@ -661,6 +673,388 @@ export async function deleteTemplate(
       ok: false,
       status: 'storage-error',
       id: input.id,
+      message: err?.message ?? 'storage-failure',
+    });
+  }
+}
+
+export async function exportTemplates(
+  rawInput: unknown,
+  db: DataHarborDB = getSharedDb(),
+): Promise<ExportTemplatesResponse> {
+  const parsed = ExportTemplatesInputSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    const code = parsed.error.issues[0]?.message ?? 'invalid-export-request';
+    const isCountLimit = code.includes('too_big') || parsed.error.issues[0]?.code === 'too_big';
+    return ExportTemplatesResponseSchema.parse({
+      ok: false,
+      status: isCountLimit ? 'count-limit-exceeded' : 'validation-error',
+      message: code,
+    });
+  }
+
+  try {
+    const templates = await db.transaction('r', [db.templates], async () => {
+      const found: Template[] = [];
+      for (const id of parsed.data.templateIds) {
+        const tpl = await db.templates.get(id);
+        if (!tpl) {
+          return null;
+        }
+        found.push(tpl);
+      }
+      return found;
+    });
+
+    if (!templates) {
+      return ExportTemplatesResponseSchema.parse({
+        ok: false,
+        status: 'not-found',
+        message: 'template-not-found',
+      });
+    }
+
+    const serialized = serializeTemplateExportBundle(templates);
+    if (!serialized.ok) {
+      return ExportTemplatesResponseSchema.parse({
+        ok: false,
+        status: serialized.status,
+        message: serialized.message,
+      });
+    }
+
+    return ExportTemplatesResponseSchema.parse({
+      ok: true,
+      status: 'exported',
+      bundle: serialized.bundle,
+      json: serialized.json,
+      byteLength: serialized.byteLength,
+      templateCount: serialized.templateCount,
+      totalFields: serialized.totalFields,
+      filename: serialized.filename,
+    });
+  } catch (error) {
+    const err = error as { message?: string };
+    return ExportTemplatesResponseSchema.parse({
+      ok: false,
+      status: 'storage-error',
+      message: err?.message ?? 'storage-failure',
+    });
+  }
+}
+
+function buildCopyNameForImport(
+  baseName: string,
+  takenKeys: Map<string, string | null>,
+  siteRule: SiteRule,
+  mode: 'fields' | 'list',
+): { name: string; normalizedKey: string } | null {
+  for (let attempt = 1; attempt <= 200; attempt += 1) {
+    const name = buildDuplicateName(baseName, attempt);
+    const key = buildTemplateNormalizedKey(siteRule, name, mode);
+    if (!takenKeys.has(key)) {
+      return { name, normalizedKey: key };
+    }
+  }
+  return null;
+}
+
+export async function importTemplates(
+  rawInput: unknown,
+  db: DataHarborDB = getSharedDb(),
+): Promise<ImportTemplatesResponse> {
+  const parsedInput = ImportTemplatesInputSchema.safeParse(rawInput);
+  if (!parsedInput.success) {
+    return ImportTemplatesResponseSchema.parse({
+      ok: false,
+      status: 'validation-error',
+      importedCount: 0,
+      skippedCount: 0,
+      importedTemplateIds: [],
+      message: parsedInput.error.issues[0]?.message ?? 'invalid-import-request',
+    });
+  }
+
+  const { rawJson, expectedBundleFingerprint, decisions } = parsedInput.data;
+  const validated = await validateTemplateImportJson(rawJson);
+  if (!validated.ok) {
+    return ImportTemplatesResponseSchema.parse({
+      ok: false,
+      status: validated.status,
+      importedCount: 0,
+      skippedCount: 0,
+      importedTemplateIds: [],
+      message: validated.message,
+    });
+  }
+
+  if (validated.bundleFingerprint !== expectedBundleFingerprint) {
+    return ImportTemplatesResponseSchema.parse({
+      ok: false,
+      status: 'fingerprint-mismatch',
+      importedCount: 0,
+      skippedCount: 0,
+      importedTemplateIds: [],
+      bundleFingerprint: validated.bundleFingerprint,
+      message: 'preview-fingerprint-mismatch',
+    });
+  }
+
+  const { bundle } = validated;
+  const decisionMap = new Map<number, TemplateImportDecision>();
+  for (const decision of decisions) {
+    if (decision.index < 0 || decision.index >= bundle.templates.length) {
+      return ImportTemplatesResponseSchema.parse({
+        ok: false,
+        status: 'validation-error',
+        importedCount: 0,
+        skippedCount: 0,
+        importedTemplateIds: [],
+        bundleFingerprint: validated.bundleFingerprint,
+        message: 'decision-index-out-of-range',
+      });
+    }
+    decisionMap.set(decision.index, decision);
+  }
+  if (decisionMap.size !== bundle.templates.length) {
+    return ImportTemplatesResponseSchema.parse({
+      ok: false,
+      status: 'validation-error',
+      importedCount: 0,
+      skippedCount: 0,
+      importedTemplateIds: [],
+      bundleFingerprint: validated.bundleFingerprint,
+      message: 'incomplete-decisions',
+    });
+  }
+
+  try {
+    return await db.transaction('rw', [db.templates], async () => {
+      const existingAll = await db.templates.toArray();
+      // Keep pre-existing DB keys separate from keys staged earlier in this batch.
+      const existingKeys = new Map<string, string>();
+      const stagedKeys = new Set<string>();
+      for (const existing of existingAll) {
+        existingKeys.set(existing.normalizedKey, existing.id);
+      }
+
+      const conflicts: TemplateImportConflict[] = [];
+      const toInsert: Template[] = [];
+      let skippedCount = 0;
+      const now = new Date().toISOString();
+
+      for (let i = 0; i < bundle.templates.length; i += 1) {
+        const item = bundle.templates[i]!;
+        const decision = decisionMap.get(i)!;
+        const originalKey = buildTemplateNormalizedKey(item.siteRule, item.name, item.mode);
+        const actualExistingId = existingKeys.get(originalKey) ?? null;
+
+        if (decision.action === 'skip') {
+          if (actualExistingId !== decision.expectedExistingTemplateId) {
+            conflicts.push({
+              index: i,
+              name: item.name,
+              mode: item.mode,
+              origin: item.siteRule.origin,
+              ...(item.siteRule.pathPrefix ? { pathPrefix: item.siteRule.pathPrefix } : {}),
+              ...(actualExistingId !== null ? { existingTemplateId: actualExistingId } : {}),
+              reason: 'stale-conflict',
+            });
+            continue;
+          }
+          skippedCount += 1;
+          continue;
+        }
+
+        let targetName = item.name;
+        let targetKey = originalKey;
+
+        if (decision.action === 'import') {
+          if (existingKeys.has(originalKey) || stagedKeys.has(originalKey)) {
+            const existingOwner = existingKeys.get(originalKey);
+            conflicts.push({
+              index: i,
+              name: item.name,
+              mode: item.mode,
+              origin: item.siteRule.origin,
+              ...(item.siteRule.pathPrefix ? { pathPrefix: item.siteRule.pathPrefix } : {}),
+              ...(existingOwner !== undefined ? { existingTemplateId: existingOwner } : {}),
+              reason: existingOwner !== undefined ? 'existing-name' : 'intra-bundle-conflict',
+            });
+            continue;
+          }
+        } else if (decision.action === 'rename') {
+          if (actualExistingId !== decision.expectedExistingTemplateId) {
+            conflicts.push({
+              index: i,
+              name: item.name,
+              mode: item.mode,
+              origin: item.siteRule.origin,
+              ...(item.siteRule.pathPrefix ? { pathPrefix: item.siteRule.pathPrefix } : {}),
+              ...(actualExistingId !== null ? { existingTemplateId: actualExistingId } : {}),
+              reason: 'stale-conflict',
+            });
+            continue;
+          }
+          targetName = decision.newName;
+          targetKey = buildTemplateNormalizedKey(item.siteRule, targetName, item.mode);
+          if (existingKeys.has(targetKey) || stagedKeys.has(targetKey)) {
+            const targetOwner = existingKeys.get(targetKey);
+            conflicts.push({
+              index: i,
+              name: targetName,
+              mode: item.mode,
+              origin: item.siteRule.origin,
+              ...(item.siteRule.pathPrefix ? { pathPrefix: item.siteRule.pathPrefix } : {}),
+              ...(actualExistingId !== null ? { existingTemplateId: actualExistingId } : {}),
+              ...(targetOwner !== undefined ? { targetExistingTemplateId: targetOwner } : {}),
+              reason: targetOwner !== undefined ? 'rename-conflict' : 'intra-bundle-conflict',
+            });
+            continue;
+          }
+        } else if (decision.action === 'save-as-copy') {
+          if (actualExistingId !== decision.expectedExistingTemplateId) {
+            conflicts.push({
+              index: i,
+              name: item.name,
+              mode: item.mode,
+              origin: item.siteRule.origin,
+              ...(item.siteRule.pathPrefix ? { pathPrefix: item.siteRule.pathPrefix } : {}),
+              ...(actualExistingId !== null ? { existingTemplateId: actualExistingId } : {}),
+              reason: 'stale-conflict',
+            });
+            continue;
+          }
+          const combinedTaken = new Map<string, string | null>();
+          for (const [k, v] of existingKeys.entries()) combinedTaken.set(k, v);
+          for (const k of stagedKeys.values()) combinedTaken.set(k, null);
+          const copyTarget = buildCopyNameForImport(item.name, combinedTaken, item.siteRule, item.mode);
+          if (!copyTarget) {
+            conflicts.push({
+              index: i,
+              name: item.name,
+              mode: item.mode,
+              origin: item.siteRule.origin,
+              ...(item.siteRule.pathPrefix ? { pathPrefix: item.siteRule.pathPrefix } : {}),
+              ...(actualExistingId !== null ? { existingTemplateId: actualExistingId } : {}),
+              reason: 'rename-conflict',
+            });
+            continue;
+          }
+          targetName = copyTarget.name;
+          targetKey = copyTarget.normalizedKey;
+        }
+
+        // Reserve key inside batch to detect intra-bundle rename/copy collisions atomically.
+        stagedKeys.add(targetKey);
+
+        const siteRule: SiteRule = {
+          origin: item.siteRule.origin,
+          ...(item.siteRule.pathPrefix ? { pathPrefix: item.siteRule.pathPrefix } : {}),
+        };
+
+        const template: Template =
+          item.mode === 'list'
+            ? {
+                id: generateId('ltpl'),
+                schemaVersion: TEMPLATE_SCHEMA_VERSION,
+                revision: 1,
+                name: targetName,
+                normalizedKey: targetKey,
+                mode: 'list',
+                siteRule,
+                listContainer: cloneListContainerRule(item.listContainer),
+                fields: item.fields.map((f) => ({
+                  id: f.id,
+                  name: normalizeTemplateFieldName(f.name),
+                  selector: f.selector.trim(),
+                  strategy: f.strategy,
+                  extractionType: f.extractionType,
+                  dataType: f.dataType,
+                  ...(f.dataType === 'number' ? { numberLocale: f.numberLocale ?? 'en' } : {}),
+                  warnings: f.warnings.filter((w): w is 'fragile-selector' => w === 'fragile-selector'),
+                  positionalChecks: f.positionalChecks.map((check) => ({
+                    parentSelector: check.parentSelector,
+                    childTagPattern: check.childTagPattern,
+                    ...(check.parentChildIndices !== undefined
+                      ? { parentChildIndices: [...check.parentChildIndices] }
+                      : {}),
+                  })),
+                })),
+                createdAt: now,
+                updatedAt: now,
+              }
+            : {
+                id: generateId('tpl'),
+                schemaVersion: TEMPLATE_SCHEMA_VERSION,
+                revision: 1,
+                name: targetName,
+                normalizedKey: targetKey,
+                mode: 'fields',
+                siteRule,
+                fields: item.fields.map((f) => ({
+                  id: f.id,
+                  name: normalizeTemplateFieldName(f.name),
+                  selector: f.selector.trim(),
+                  selectorStrategy: f.selectorStrategy,
+                  extractionType: f.extractionType,
+                  dataType: f.dataType,
+                  ...(f.dataType === 'number' ? { numberLocale: f.numberLocale ?? 'en' } : {}),
+                  warnings: f.warnings.filter((w): w is 'fragile-selector' => w === 'fragile-selector'),
+                })),
+                createdAt: now,
+                updatedAt: now,
+              };
+
+        toInsert.push(template);
+      }
+
+      if (conflicts.length > 0) {
+        return ImportTemplatesResponseSchema.parse({
+          ok: false,
+          status: 'conflict',
+          importedCount: 0,
+          skippedCount: 0,
+          importedTemplateIds: [],
+          conflicts,
+          bundleFingerprint: validated.bundleFingerprint,
+          message: 'template-import-conflict',
+        });
+      }
+
+      if (toInsert.length > 0) {
+        await db.templates.bulkAdd(toInsert);
+      }
+
+      return ImportTemplatesResponseSchema.parse({
+        ok: true,
+        status: 'imported',
+        importedCount: toInsert.length,
+        skippedCount,
+        importedTemplateIds: toInsert.map((t) => t.id),
+        bundleFingerprint: validated.bundleFingerprint,
+      });
+    });
+  } catch (error) {
+    const err = error as { name?: string; message?: string };
+    if (err?.name === 'ConstraintError') {
+      return ImportTemplatesResponseSchema.parse({
+        ok: false,
+        status: 'conflict',
+        importedCount: 0,
+        skippedCount: 0,
+        importedTemplateIds: [],
+        bundleFingerprint: validated.bundleFingerprint,
+        message: 'template-name-exists',
+      });
+    }
+    return ImportTemplatesResponseSchema.parse({
+      ok: false,
+      status: 'storage-error',
+      importedCount: 0,
+      skippedCount: 0,
+      importedTemplateIds: [],
+      bundleFingerprint: validated.bundleFingerprint,
       message: err?.message ?? 'storage-failure',
     });
   }

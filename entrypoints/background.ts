@@ -29,6 +29,8 @@ import {
   checkSaveDuplicates,
   deleteTemplate,
   duplicateTemplate,
+  exportTemplates,
+  importTemplates,
   listDatasets,
   listRecordsByDataset,
   listTemplates,
@@ -40,6 +42,10 @@ import {
   updateListTemplate,
   updateTemplate,
 } from '../src/storage/repository';
+import {
+  ExportTemplatesResponseSchema,
+  ImportTemplatesResponseSchema,
+} from '../src/core/contracts/templateTransfer';
 import {
   DeleteTemplateResponseSchema,
   DuplicateTemplateResponseSchema,
@@ -788,6 +794,39 @@ export default defineBackground(() => {
             DuplicateTemplateResponseSchema.parse({
               ok: false,
               status: 'storage-error',
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'EXPORT_TEMPLATES') {
+      exportTemplates(request.payload)
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            ExportTemplatesResponseSchema.parse({
+              ok: false,
+              status: 'storage-error',
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
+      return true;
+    }
+
+    if (request.type === 'IMPORT_TEMPLATES') {
+      importTemplates(request.payload)
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse(
+            ImportTemplatesResponseSchema.parse({
+              ok: false,
+              status: 'storage-error',
+              importedCount: 0,
+              skippedCount: 0,
+              importedTemplateIds: [],
               message: error instanceof Error ? error.message : String(error),
             }),
           ),

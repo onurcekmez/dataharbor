@@ -10,7 +10,9 @@ export { saveTextRecord } from './repos/saveText';
 export {
   deleteTemplate,
   duplicateTemplate,
+  exportTemplates,
   getTemplateById,
+  importTemplates,
   listTemplates,
   saveListTemplate,
   saveTemplate,

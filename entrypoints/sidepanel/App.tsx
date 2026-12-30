@@ -3372,7 +3372,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         setTemplateManageFeedback({ kind: 'error', message: t('list.errorExtractMismatch') });
         return;
       }
-      const nextMap: Record<string, typeof parsed.data.results[number]> = {};
+      const nextMap: Record<string, typeof parsed.data.results[number]> = Object.create(null);
       for (const item of parsed.data.results) {
         if (seenIds.has(item.fieldId) || !expectedIds.has(item.fieldId)) {
           setTemplateManageFeedback({ kind: 'error', message: t('list.errorExtractMismatch') });
@@ -4304,7 +4304,11 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         const allOk =
           Boolean(repairScope && repairScope.isConfirmed && !repairScope.isStale) &&
           !listDraft.validationsOutdated &&
-          listDraft.fields.every((f) => listDraft.fieldValidations[f.id]?.status === 'ok');
+          listDraft.fields.every(
+            (f) =>
+              Object.prototype.hasOwnProperty.call(listDraft.fieldValidations, f.id) &&
+              listDraft.fieldValidations[f.id]?.status === 'ok',
+          );
         if (!allOk) {
           setTemplateManageFeedback({
             kind: 'error',
@@ -4315,7 +4319,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       }
       if (
         listDraft.fields.some((f) => {
-          const v = listDraft.fieldValidations[f.id];
+          const v = Object.prototype.hasOwnProperty.call(listDraft.fieldValidations, f.id)
+            ? listDraft.fieldValidations[f.id]
+            : undefined;
           return v !== undefined && v.status !== 'ok';
         })
       ) {

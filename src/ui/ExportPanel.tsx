@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { Dataset, StoredRecord } from '../core/contracts/storage';
 import {
@@ -7,35 +7,13 @@ import {
   type ExportArtifact,
   type ExportFormat,
 } from '../core/export/formatters';
+import {
+  releaseClipboardWrite,
+  tryAcquireClipboardWrite,
+  useSharedClipboardBusy,
+} from './clipboardCoordinator';
 
 export const EXPORT_PREVIEW_MAX_CHARS = 16_000;
-
-/**
- * Module-level clipboard write coordinator.
- * Invalidating UI feedback on context change does NOT cancel an underlying OS
- * `navigator.clipboard.writeText()` call, so we prevent overlapping writes across
- * dataset/record/format/instruction transitions and unmount/remount cycles.
- */
-let clipboardWriteInFlight = false;
-let clipboardWriteCounter = 0;
-const clipboardListeners = new Set<() => void>();
-
-function emitClipboardState(): void {
-  for (const listener of clipboardListeners) {
-    listener();
-  }
-}
-
-function subscribeClipboardBusy(listener: () => void): () => void {
-  clipboardListeners.add(listener);
-  return () => {
-    clipboardListeners.delete(listener);
-  };
-}
-
-function getClipboardBusySnapshot(): boolean {
-  return clipboardWriteInFlight;
-}
 
 interface ExportPanelProps {
   dataset: Dataset;
@@ -100,11 +78,7 @@ export function ExportPanel({
   });
   const [feedback, setFeedback] = useState<ScopedFeedback | null>(null);
 
-  const isClipboardBusy = useSyncExternalStore(
-    subscribeClipboardBusy,
-    getClipboardBusySnapshot,
-    getClipboardBusySnapshot,
-  );
+  const isClipboardBusy = useSharedClipboardBusy();
 
   const effectiveInstructions =
     instructionsState.scopeKey === scopeKey ? instructionsState.text : '';
@@ -196,18 +170,18 @@ export function ExportPanel({
   };
 
   const handleCopy = async () => {
-    if (artifactState.status !== 'ready' || clipboardWriteInFlight) {
+    if (artifactState.status !== 'ready') {
+      return;
+    }
+    const writeId = tryAcquireClipboardWrite();
+    if (writeId === null) {
       return;
     }
     const targetContextKey = contextKey;
     const seq = actionSeqRef.current + 1;
     actionSeqRef.current = seq;
-    const writeId = clipboardWriteCounter + 1;
-    clipboardWriteCounter = writeId;
     const artifact = artifactState.artifact;
 
-    clipboardWriteInFlight = true;
-    emitClipboardState();
     setFeedback(null);
 
     try {
@@ -236,10 +210,7 @@ export function ExportPanel({
         });
       }
     } finally {
-      if (clipboardWriteCounter === writeId) {
-        clipboardWriteInFlight = false;
-        emitClipboardState();
-      }
+      releaseClipboardWrite(writeId);
     }
   };
 

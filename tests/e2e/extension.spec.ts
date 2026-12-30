@@ -2685,3 +2685,212 @@ test('Slice 5C: keyboard navigation, accessible focus/labels, onboarding note, a
     fs.rmSync(userDataDir, { recursive: true, force: true });
   }
 });
+
+test('Slice 6B.1: secure template JSON export/import round-trip, conflict resolution, and restart persistence', async () => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-6b1-'));
+  const externalRequests: string[] = [];
+
+  const launch = () =>
+    chromium.launchPersistentContext(userDataDir, {
+      channel: 'chromium',
+      headless: true,
+      acceptDownloads: true,
+      args: [
+        `--disable-extensions-except=${EXTENSION_DIR}`,
+        `--load-extension=${EXTENSION_DIR}`,
+      ],
+    });
+
+  let context = await launch();
+  try {
+    let [sw] = context.serviceWorkers();
+    if (!sw) sw = await context.waitForEvent('serviceworker');
+    const extensionId = new URL(sw.url()).host;
+
+    const panel = await context.newPage();
+    await panel.setViewportSize({ width: 360, height: 800 });
+    panel.on('request', (req) => {
+      const reqUrl = req.url();
+      if (!reqUrl.startsWith('chrome-extension://') && !reqUrl.startsWith('data:') && !reqUrl.startsWith('blob:')) {
+        externalRequests.push(reqUrl);
+      }
+    });
+
+    await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+    await expect(panel.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
+
+    // Seed 1 Fields template, 1 List template, and 1 dataset record referencing the Fields template.
+    const seeded = await panel.evaluate(async () => {
+      const fieldsTpl = await chrome.runtime.sendMessage({
+        type: 'SAVE_TEMPLATE',
+        payload: {
+          name: 'Job Card',
+          siteRule: { origin: 'https://example.com', pathPrefix: '/jobs' },
+          fields: [
+            {
+              id: 'f_job_title',
+              name: 'Title',
+              selector: 'h1.job-title',
+              selectorStrategy: 'class',
+              extractionType: 'visible-text',
+              dataType: 'text',
+              warnings: [],
+            },
+          ],
+        },
+      });
+      const listTpl = await chrome.runtime.sendMessage({
+        type: 'SAVE_LIST_TEMPLATE',
+        payload: {
+          name: 'Product Grid',
+          siteRule: { origin: 'https://shop.example', pathPrefix: '/catalog' },
+          listContainer: {
+            selector: 'section.products',
+            strategy: 'class',
+            itemTag: 'article',
+            itemStableClasses: ['product-card'],
+            sampleProfile: {
+              tagName: 'ARTICLE',
+              childTagCounts: [['H3', 1]],
+              maxDepth: 1,
+              tableRow: null,
+            },
+            warnings: [],
+          },
+          fields: [
+            {
+              id: 'lf_name',
+              name: 'Name',
+              selector: 'h3.title',
+              strategy: 'class',
+              extractionType: 'visible-text',
+              dataType: 'text',
+              warnings: [],
+              positionalChecks: [],
+            },
+          ],
+        },
+      });
+      const savedRec = await chrome.runtime.sendMessage({
+        type: 'SAVE_FIELDS_RECORD',
+        payload: {
+          operationId: 'op_6b1_seed',
+          target: { kind: 'new', name: 'Provenance Check' },
+          title: 'Role 1',
+          columns: [
+            { id: 'f_job_title', name: 'Title', extractionType: 'visible-text', dataType: 'text' },
+          ],
+          values: [
+            { fieldId: 'f_job_title', value: 'Engineer', status: 'ok', rawValue: null, warnings: [] },
+          ],
+          warnings: [],
+          sanitizedUrl: 'https://example.com/jobs/1',
+          capturedAt: '2026-12-30T12:00:00.000Z',
+          template: {
+            templateId: fieldsTpl.template.id,
+            templateRevision: 1,
+            templateName: 'Job Card',
+          },
+        },
+      });
+      return { fieldsTpl, listTpl, savedRec };
+    });
+
+    expect(seeded.fieldsTpl.ok).toBe(true);
+    expect(seeded.listTpl.ok).toBe(true);
+    expect(seeded.savedRec.ok).toBe(true);
+    const originalFieldsTplId = seeded.fieldsTpl.template.id as string;
+    const originalListTplId = seeded.listTpl.template.id as string;
+    const originalDatasetId = seeded.savedRec.dataset.id as string;
+
+    await panel.getByRole('button', { name: 'Templates' }).click();
+    await expect(panel.getByText('Job Card')).toBeVisible();
+    await expect(panel.getByText('Product Grid')).toBeVisible();
+
+    // Select both templates and export via EXPORT_TEMPLATES IPC.
+    await panel.getByLabel('Select template Job Card for export').check();
+    await panel.getByLabel('Select template Product Grid for export').check();
+    await panel.getByRole('button', { name: 'Export selected (2)' }).click();
+    await expect(panel.getByText(/may themselves contain sensitive information/i)).toBeVisible();
+
+    const [download] = await Promise.all([
+      panel.waitForEvent('download'),
+      panel.getByRole('button', { name: 'Download' }).click(),
+    ]);
+    expect(download.suggestedFilename()).toBe('dataharbor-templates-2.json');
+    const downloadPath = await download.path();
+    const exportedJson = fs.readFileSync(downloadPath!, 'utf8');
+    const parsedBundle = JSON.parse(exportedJson) as {
+      format: string;
+      schemaVersion: number;
+      templates: Array<Record<string, unknown>>;
+    };
+    expect(parsedBundle.format).toBe('dataharbor-templates');
+    expect(parsedBundle.schemaVersion).toBe(1);
+    expect(parsedBundle.templates).toHaveLength(2);
+    for (const tpl of parsedBundle.templates) {
+      expect(tpl).not.toHaveProperty('id');
+      expect(tpl).not.toHaveProperty('normalizedKey');
+      expect(tpl).not.toHaveProperty('revision');
+    }
+
+    // Close the export summary panel, delete the List template, and keep Job Card
+    // so import exercises both new + conflict resolution cleanly.
+    await panel.getByRole('button', { name: 'Close' }).click();
+    await panel.evaluate(async (id) => {
+      return chrome.runtime.sendMessage({
+        type: 'DELETE_TEMPLATE',
+        payload: { id, expectedRevision: 1 },
+      });
+    }, originalListTplId);
+    await panel.getByRole('button', { name: 'Refresh' }).click();
+    await expect(panel.getByText('Product Grid')).toHaveCount(0);
+
+    // Import exported file via file input -> inspect preview -> choose Save as copy for Job Card.
+    await panel.getByLabel('Import template JSON file').setInputFiles(downloadPath!);
+    await expect(panel.getByText(/never grants site permissions/i)).toBeVisible();
+    await expect(panel.getByText('Name conflict')).toBeVisible();
+    await panel.getByRole('radio', { name: 'Save as copy' }).check();
+    await panel.getByRole('button', { name: 'Import approved (2)' }).click();
+    await expect(panel.getByText('Import completed: 2 imported, 0 skipped.')).toBeVisible();
+    await expect(panel.getByText('Job Card (copy)')).toBeVisible();
+    await expect(panel.getByText('Product Grid')).toBeVisible();
+
+    // Verify invalid / extra-field JSON is safely rejected without importing anything.
+    await panel.getByRole('button', { name: 'Paste JSON instead' }).click();
+    await panel.getByLabel('Template bundle JSON').fill(
+      JSON.stringify({
+        format: 'dataharbor-templates',
+        schemaVersion: 1,
+        exportedAt: '2026-12-30T12:00:00.000Z',
+        permissions: ['<all_urls>'],
+        templates: parsedBundle.templates,
+      }),
+    );
+    await panel.getByRole('button', { name: "Preview pasted JSON" }).click();
+    await expect(panel.getByText(/Invalid template bundle JSON/i)).toBeVisible();
+
+    // Confirm zero horizontal overflow at 360px and zero external requests.
+    const hasOverflow = await panel.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+    expect(hasOverflow).toBe(false);
+    expect(externalRequests).toEqual([]);
+
+    // Full Chromium context restart -> confirm persistence and untouched dataset provenance.
+    await context.close();
+    context = await launch();
+    [sw] = context.serviceWorkers();
+    if (!sw) sw = await context.waitForEvent('serviceworker');
+    const panel2 = await context.newPage();
+    await panel2.goto(`chrome-extension://${new URL(sw.url()).host}/sidepanel.html`);
+    const persisted = await panel2.evaluate(async (dsId) => {
+      const tpls = await chrome.runtime.sendMessage({ type: 'LIST_TEMPLATES' });
+      const recs = await chrome.runtime.sendMessage({ type: 'LIST_RECORDS', datasetId: dsId });
+      return { tpls, recs };
+    }, originalDatasetId);
+    expect(persisted.tpls.templates).toHaveLength(3);
+    expect(persisted.recs.records[0].template.templateId).toBe(originalFieldsTplId);
+  } finally {
+    await context.close().catch(() => undefined);
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});
