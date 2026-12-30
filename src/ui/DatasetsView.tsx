@@ -8,11 +8,7 @@ import {
   type StoredListRecord,
   type StoredRecord,
 } from '../core/contracts/storage';
-import {
-  buildSafeExportFilename,
-  formatExportJson,
-  formatExportMarkdown,
-} from '../core/export/formatters';
+import { ExportPanel } from './ExportPanel';
 
 interface DatasetsViewProps {
   datasets: Dataset[];
@@ -21,26 +17,14 @@ interface DatasetsViewProps {
   onRefresh: () => Promise<void>;
 }
 
-function triggerDownload(content: string, filename: string, mimeType: string): void {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 export function DatasetsView({ datasets, loading, loadError, onRefresh }: DatasetsViewProps) {
   const { t } = useTranslation();
   const [selectedDatasetId, setSelectedDatasetId] = useState<string | null>(null);
   const [records, setRecords] = useState<StoredRecord[]>([]);
   const [recordsLoading, setRecordsLoading] = useState(false);
   const [recordsError, setRecordsError] = useState<string | null>(null);
+  const [recordsVersion, setRecordsVersion] = useState(0);
   const [selectedRecordId, setSelectedRecordId] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<{ kind: 'success' | 'error'; message: string } | null>(null);
 
   const selectedDatasetIdRef = useRef<string | null>(null);
   const recordsRequestIdRef = useRef(0);
@@ -65,7 +49,6 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
       setSelectedRecordId(null);
       setRecordsError(null);
       setRecordsLoading(true);
-      setFeedback(null);
 
       try {
         const raw = await chrome.runtime.sendMessage({
@@ -91,6 +74,7 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
         }
 
         setRecords(parsed.data.records);
+        setRecordsVersion((prev) => prev + 1);
       } catch {
         if (reqId !== recordsRequestIdRef.current || selectedDatasetIdRef.current !== datasetId) {
           return;
@@ -118,28 +102,6 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
       setRecordsLoading(false);
     }
   }, [loadRecords, selectedDatasetId]);
-
-  const handleCopy = async (content: string) => {
-    setFeedback(null);
-    try {
-      await navigator.clipboard.writeText(content);
-      setFeedback({ kind: 'success', message: t('datasets.copied') });
-    } catch {
-      setFeedback({ kind: 'error', message: t('datasets.copyFailed') });
-    }
-  };
-
-  const handleDownload = (content: string, extension: 'json' | 'md', datasetName: string) => {
-    setFeedback(null);
-    try {
-      const mimeType =
-        extension === 'json' ? 'application/json;charset=utf-8' : 'text/markdown;charset=utf-8';
-      triggerDownload(content, buildSafeExportFilename(datasetName, extension), mimeType);
-      setFeedback({ kind: 'success', message: t('datasets.downloaded') });
-    } catch {
-      setFeedback({ kind: 'error', message: t('datasets.downloadFailed') });
-    }
-  };
 
   const formatRecordCount = (count: number) =>
     count === 1 ? t('datasets.recordCountOne') : t('datasets.recordCount', { count });
@@ -324,7 +286,6 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
 
   const exportRecords = selectedRecord ? [selectedRecord] : scopedRecords;
   const exportScope = selectedRecord ? 'record' : 'dataset';
-  const canExport = !recordsLoading && !recordsError && exportRecords.length > 0;
 
   return (
     <section className="dh-card" aria-labelledby="dh-dataset-detail-heading">
@@ -341,14 +302,12 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
           onClick={() => {
             if (selectedRecord) {
               setSelectedRecordId(null);
-              setFeedback(null);
             } else {
               recordsRequestIdRef.current += 1;
               selectedDatasetIdRef.current = null;
               setRecords([]);
               setRecordsError(null);
               setSelectedDatasetId(null);
-              setFeedback(null);
             }
           }}
         >
@@ -370,69 +329,19 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
             : t('datasets.scopeDataset', { name: selectedDataset.name, count: scopedRecords.length })}
       </p>
 
-      <div className="dh-actions">
-        <button
-          type="button"
-          className="dh-btn dh-btn-small"
-          disabled={!canExport}
-          onClick={() =>
-            void handleCopy(formatExportJson(selectedDataset, exportRecords, exportScope))
-          }
-        >
-          {t('datasets.copyJson')}
-        </button>
-        <button
-          type="button"
-          className="dh-btn dh-btn-small"
-          disabled={!canExport}
-          onClick={() =>
-            handleDownload(
-              formatExportJson(selectedDataset, exportRecords, exportScope),
-              'json',
-              selectedDataset.name,
-            )
-          }
-        >
-          {t('datasets.downloadJson')}
-        </button>
-        <button
-          type="button"
-          className="dh-btn dh-btn-small"
-          disabled={!canExport}
-          onClick={() =>
-            void handleCopy(formatExportMarkdown(selectedDataset, exportRecords, exportScope))
-          }
-        >
-          {t('datasets.copyMarkdown')}
-        </button>
-        <button
-          type="button"
-          className="dh-btn dh-btn-small"
-          disabled={!canExport}
-          onClick={() =>
-            handleDownload(
-              formatExportMarkdown(selectedDataset, exportRecords, exportScope),
-              'md',
-              selectedDataset.name,
-            )
-          }
-        >
-          {t('datasets.downloadMarkdown')}
-        </button>
-      </div>
+      <ExportPanel
+        dataset={selectedDataset}
+        records={exportRecords}
+        scope={exportScope}
+        selectedRecordId={selectedRecord?.id ?? null}
+        recordsLoading={recordsLoading}
+        recordsError={recordsError}
+        recordsVersion={recordsVersion}
+      />
 
       {recordsError && (
         <p className="dh-alert dh-alert-error" role="alert">
           {recordsError}
-        </p>
-      )}
-
-      {feedback && (
-        <p
-          className={`dh-alert ${feedback.kind === 'error' ? 'dh-alert-error' : 'dh-alert-success'}`}
-          role={feedback.kind === 'error' ? 'alert' : 'status'}
-        >
-          {feedback.message}
         </p>
       )}
 
@@ -450,7 +359,6 @@ export function DatasetsView({ datasets, loading, loadError, onRefresh }: Datase
                 type="button"
                 className="dh-list-item-btn"
                 onClick={() => {
-                  setFeedback(null);
                   setSelectedRecordId(rec.id);
                 }}
               >

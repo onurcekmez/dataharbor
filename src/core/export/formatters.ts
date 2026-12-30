@@ -3,6 +3,7 @@ import {
   LIST_EXPORT_SCHEMA_VERSION,
   TEXT_EXPORT_SCHEMA_VERSION,
   sanitizeStoredProvenanceUrl,
+  validateStructuredRecordValues,
   type Dataset,
   type FieldColumn,
   type FieldsDataset,
@@ -14,6 +15,28 @@ import {
   type StoredTextRecord,
   type TextDataset,
 } from '../contracts/storage';
+import {
+  AI_INSTRUCTIONS_MAX_CHARS,
+  buildAiMarkdownFromBundle,
+  type AiMarkdownOptions,
+  type AiMarkdownResult,
+} from './aiMarkdown';
+import {
+  DEFAULT_CSV_OPTIONS,
+  formatExportCsv,
+  type CsvExportOptions,
+  type CsvFormatResult,
+} from './csv';
+
+export {
+  AI_INSTRUCTIONS_MAX_CHARS,
+  DEFAULT_CSV_OPTIONS,
+  formatExportCsv,
+  type AiMarkdownOptions,
+  type AiMarkdownResult,
+  type CsvExportOptions,
+  type CsvFormatResult,
+};
 
 export interface ExportedTextRecord {
   id: string;
@@ -456,12 +479,178 @@ export function formatExportMarkdown(
   return lines.join('\n');
 }
 
-export function buildSafeExportFilename(datasetName: string, extension: 'json' | 'md'): string {
+export type ExportFormat = 'json' | 'csv' | 'markdown' | 'ai-markdown';
+
+export interface ExportArtifact {
+  readonly format: ExportFormat;
+  readonly scope: 'dataset' | 'record';
+  readonly recordCount: number;
+  readonly filename: string;
+  readonly mimeType: string;
+  readonly content: string;
+  readonly byteSize: number;
+  readonly schemaVersion: number;
+  readonly exportedAt: string;
+  readonly csvMeta?: {
+    readonly delimiter: ',';
+    readonly bomIncluded: boolean;
+    readonly neutralizedCellCount: number;
+    readonly neutralizedHeaderCount: number;
+  };
+  readonly aiMeta?: {
+    readonly boundaryTag: string;
+    readonly instructionsIncluded: boolean;
+  };
+}
+
+export interface BuildExportArtifactOptions {
+  exportedAt?: string;
+  csvIncludeBom?: boolean;
+  aiInstructions?: string;
+}
+
+export function formatExportAiMarkdown(
+  dataset: Dataset,
+  records: StoredRecord[],
+  scope: 'dataset' | 'record',
+  options: AiMarkdownOptions = {},
+): AiMarkdownResult {
+  assertRecordsBelongToDataset(dataset, records);
+  if (dataset.kind === 'fields' || dataset.kind === 'list') {
+    for (const record of records as ReadonlyArray<StoredFieldsRecord | StoredListRecord>) {
+      if (dataset.kind === 'list') {
+        const rowIndex = (record as StoredListRecord).rowIndex;
+        if (!Number.isInteger(rowIndex) || rowIndex < 0) {
+          throw new Error('invalid-row-index');
+        }
+      }
+      if (
+        record.template &&
+        (!Number.isInteger(record.template.templateRevision) ||
+          record.template.templateRevision <= 0)
+      ) {
+        throw new Error('corrupted-record-value');
+      }
+      const err = validateStructuredRecordValues(dataset.columns, record.values);
+      if (err !== null) {
+        throw new Error(err);
+      }
+    }
+  }
+  const exportedAt = formatSafeTimestamp(options.exportedAt ?? new Date().toISOString());
+  const bundle = buildExportBundle(dataset, records, scope, exportedAt);
+  return buildAiMarkdownFromBundle(bundle, options.instructions ?? '');
+}
+
+function getExportSchemaVersion(dataset: Dataset): number {
+  if (dataset.kind === 'list') return LIST_EXPORT_SCHEMA_VERSION;
+  if (dataset.kind === 'fields') return FIELDS_EXPORT_SCHEMA_VERSION;
+  return TEXT_EXPORT_SCHEMA_VERSION;
+}
+
+function measureUtf8Bytes(content: string): number {
+  return new TextEncoder().encode(content).byteLength;
+}
+
+/**
+ * Generates one immutable ExportArtifact used identically by preview, clipboard copy,
+ * and download with a single consistent timestamp.
+ */
+export function buildExportArtifact(
+  dataset: Dataset,
+  records: StoredRecord[],
+  scope: 'dataset' | 'record',
+  format: ExportFormat,
+  options: BuildExportArtifactOptions = {},
+): ExportArtifact {
+  const exportedAt = formatSafeTimestamp(options.exportedAt ?? new Date().toISOString());
+  const schemaVersion = getExportSchemaVersion(dataset);
+
+  if (format === 'csv') {
+    const csv = formatExportCsv(dataset, records, {
+      includeBom: options.csvIncludeBom === true,
+    });
+    return Object.freeze({
+      format,
+      scope,
+      recordCount: records.length,
+      filename: buildSafeExportFilename(dataset.name, 'csv'),
+      mimeType: 'text/csv;charset=utf-8',
+      content: csv.content,
+      byteSize: measureUtf8Bytes(csv.content),
+      schemaVersion,
+      exportedAt,
+      csvMeta: Object.freeze({
+        delimiter: csv.delimiter,
+        bomIncluded: csv.bomIncluded,
+        neutralizedCellCount: csv.neutralizedCellCount,
+        neutralizedHeaderCount: csv.neutralizedHeaderCount,
+      }),
+    });
+  }
+
+  if (format === 'ai-markdown') {
+    const ai = formatExportAiMarkdown(dataset, records, scope, {
+      instructions: options.aiInstructions,
+      exportedAt,
+    });
+    return Object.freeze({
+      format,
+      scope,
+      recordCount: records.length,
+      filename: buildSafeExportFilename(dataset.name, 'md', '-ai'),
+      mimeType: 'text/markdown;charset=utf-8',
+      content: ai.content,
+      byteSize: measureUtf8Bytes(ai.content),
+      schemaVersion,
+      exportedAt,
+      aiMeta: Object.freeze({
+        boundaryTag: ai.boundaryTag,
+        instructionsIncluded: ai.instructionsIncluded,
+      }),
+    });
+  }
+
+  if (format === 'markdown') {
+    const content = formatExportMarkdown(dataset, records, scope, exportedAt);
+    return Object.freeze({
+      format,
+      scope,
+      recordCount: records.length,
+      filename: buildSafeExportFilename(dataset.name, 'md'),
+      mimeType: 'text/markdown;charset=utf-8',
+      content,
+      byteSize: measureUtf8Bytes(content),
+      schemaVersion,
+      exportedAt,
+    });
+  }
+
+  const content = formatExportJson(dataset, records, scope, exportedAt);
+  return Object.freeze({
+    format,
+    scope,
+    recordCount: records.length,
+    filename: buildSafeExportFilename(dataset.name, 'json'),
+    mimeType: 'application/json;charset=utf-8',
+    content,
+    byteSize: measureUtf8Bytes(content),
+    schemaVersion,
+    exportedAt,
+  });
+}
+
+export function buildSafeExportFilename(
+  datasetName: string,
+  extension: 'json' | 'md' | 'csv',
+  suffix = '',
+): string {
   const slug = datasetName
     .normalize('NFC')
     .toLowerCase()
     .replace(/[^a-z0-9\u00c0-\u024f]+/gi, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 48);
-  return `dataharbor-${slug || 'dataset'}.${extension}`;
+  const safeSuffix = suffix.replace(/[^a-z0-9-]/gi, '').slice(0, 16);
+  return `dataharbor-${slug || 'dataset'}${safeSuffix}.${extension}`;
 }

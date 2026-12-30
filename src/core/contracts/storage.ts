@@ -729,6 +729,59 @@ function validateStructuredFieldValues(
   return { ok: true, totalChars, meaningfulOkCount, meaningfulRawNumberCount };
 }
 
+/**
+ * Validates structured record values against dataset column definitions using the
+ * exact storage boundary rules. Accepts records whose `values` array is ordered
+ * differently from `columns` only when every column ID matches 1-to-1 with zero
+ * missing, duplicate, or unknown entries. Returns the first error code or null.
+ */
+export function validateStructuredRecordValues(
+  columns: ReadonlyArray<FieldColumn>,
+  values: ReadonlyArray<StoredFieldValue>,
+): string | null {
+  const colErr = validateFieldColumnsUnique([...columns]);
+  if (colErr) {
+    return 'corrupted-dataset-schema';
+  }
+  if (columns.length !== values.length) {
+    return 'corrupted-record-schema';
+  }
+
+  const valueMap = new Map<string, StoredFieldValue>();
+  for (const val of values) {
+    if (valueMap.has(val.fieldId)) {
+      return 'corrupted-record-schema';
+    }
+    valueMap.set(val.fieldId, val);
+  }
+
+  const aligned: StoredFieldValue[] = [];
+  for (const col of columns) {
+    const val = valueMap.get(col.id);
+    if (!val) {
+      return 'corrupted-record-schema';
+    }
+    aligned.push(val);
+  }
+
+  let firstIssue: string | null = null;
+  const ctx: z.RefinementCtx = {
+    value: aligned,
+    issues: [],
+    addIssue: (issue) => {
+      if (firstIssue === null && issue && typeof issue === 'object' && 'message' in issue) {
+        firstIssue = String(issue.message);
+      }
+    },
+  };
+
+  const result = validateStructuredFieldValues(columns, aligned, ['values'], ctx);
+  if (!result.ok) {
+    return firstIssue ?? 'corrupted-record-value';
+  }
+  return null;
+}
+
 export const SaveFieldsRecordInputSchema = z
   .object({
     operationId: z.string().min(1).max(128),
