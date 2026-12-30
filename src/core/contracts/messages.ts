@@ -65,21 +65,6 @@ export const CaptureTextRequestSchema = z.object({
   context: PageContextTokenSchema,
 });
 
-export const StartProbeRequestSchema = z.object({
-  type: z.literal('START_PROBE'),
-  context: PageContextTokenSchema,
-});
-
-export const CancelProbeRequestSchema = z.object({
-  type: z.literal('CANCEL_PROBE'),
-  context: PageContextTokenSchema,
-});
-
-export const ProbeCancelledEventSchema = z.object({
-  type: z.literal('PROBE_CANCELLED_BY_USER'),
-  context: PageContextTokenSchema,
-});
-
 export const ActionInvokedEventSchema = z.object({
   type: z.literal('ACTION_INVOKED_ON_TAB'),
   tabId: z.number().int().nonnegative(),
@@ -344,9 +329,6 @@ export const RuntimeRequestSchema = z.discriminatedUnion('type', [
   ListOverlayCancelledEventSchema,
   ResolveListFieldRequestSchema,
   ExtractListRowsRequestSchema,
-  StartProbeRequestSchema,
-  CancelProbeRequestSchema,
-  ProbeCancelledEventSchema,
 ]);
 export type RuntimeRequest = z.infer<typeof RuntimeRequestSchema>;
 
@@ -432,25 +414,6 @@ export const ExtractFieldsResponseSchema = z.object({
   message: z.string().optional(),
 });
 export type ExtractFieldsResponse = z.infer<typeof ExtractFieldsResponseSchema>;
-
-export const ProbeResultStatusSchema = z.enum([
-  'active',
-  'cancelled',
-  'stale-context',
-  'permission-denied',
-  'unsupported-page',
-  'error',
-]);
-export type ProbeResultStatus = z.infer<typeof ProbeResultStatusSchema>;
-
-export const ProbeResponseSchema = z.object({
-  ok: z.boolean(),
-  status: ProbeResultStatusSchema,
-  context: PageContextTokenSchema,
-  overlayId: z.string().optional(),
-  message: z.string().optional(),
-});
-export type ProbeResponse = z.infer<typeof ProbeResponseSchema>;
 
 export const ContextMismatchReasonSchema = z.enum([
   'tab-changed',

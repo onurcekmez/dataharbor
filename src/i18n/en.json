@@ -25,7 +25,8 @@
     "unsupportedPage": "This page cannot be inspected",
     "unsupportedHint": "Browser internal pages and store pages do not allow extension access.",
     "permissionDenied": "Access required for this tab",
-    "permissionHint": "Click the DataHarbor toolbar icon while viewing this tab to grant temporary active-tab access.",
+    "permissionHint": "Click the DataHarbor toolbar icon while viewing this tab to grant temporary active-tab access. Browser internal pages (e.g. chrome://) and store pages do not allow extension access.",
+    "accessSummary": "No account required. Choose Text, Fields, or List above; temporary access applies only to the active tab you invoke and no data is sent externally.",
     "stale": "Page changed — previous preview is stale",
     "staleHint": "Refresh the active page context before capturing again.",
     "originLabel": "Origin",
@@ -262,6 +263,7 @@
   "fields": {
     "heading": "Structured fields",
     "description": "Add uniquely named fields, pick page elements, and run an explicit extraction preview.",
+    "pickerKeyboardNote": "Element picking currently requires mouse hover and click (Esc cancels). Full keyboard-only selection is planned before general release.",
     "countLabel": "{{count}} / {{max}} fields",
     "addButton": "Add field",
     "pickButton": "Pick element",

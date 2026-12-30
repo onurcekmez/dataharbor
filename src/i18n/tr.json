@@ -25,7 +25,8 @@
     "unsupportedPage": "Bu sayfa incelenemiyor",
     "unsupportedHint": "Tarayıcı dahili sayfaları ve mağaza sayfaları eklenti erişimine izin vermez.",
     "permissionDenied": "Bu sekme için izin gerekli",
-    "permissionHint": "Geçici activeTab izni vermek için bu sekmedeyken araç çubuğundaki DataHarbor simgesine tıklayın.",
+    "permissionHint": "Geçici activeTab izni vermek için bu sekmedeyken araç çubuğundaki DataHarbor simgesine tıklayın. Tarayıcı dahili sayfaları (ör. chrome://) ve mağaza sayfaları eklenti erişimine izin vermez.",
+    "accessSummary": "Hesap gerekmez. Yukarıdan Metin, Alanlar veya Liste seçin; geçici erişim yalnızca etkinleştirdiğiniz aktif sekmeye verilir ve hiçbir veri dışarı gönderilmez.",
     "stale": "Sayfa değişti — önceki önizleme geçersiz",
     "staleHint": "Yeniden metin çıkarmadan önce aktif sayfa bağlamını yenileyin.",
     "originLabel": "Kaynak",
@@ -262,6 +263,7 @@
   "fields": {
     "heading": "Yapılandırılmış alanlar",
     "description": "Benzersiz isimli alanlar ekleyin, sayfa öğelerini seçin ve ayrı bir işlemle çıkarım önizlemesi oluşturun.",
+    "pickerKeyboardNote": "Eleman seçimi şu anda fare ile üzerine gelme ve tıklama gerektirir (Esc ile iptal edilir). Yalnızca klavyeyle eleman seçimi genel sürüm öncesinde planlanmaktadır.",
     "countLabel": "{{count}} / {{max}} alan",
     "addButton": "Alan ekle",
     "pickButton": "Öğe seç",

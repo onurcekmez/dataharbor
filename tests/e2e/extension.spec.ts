@@ -30,18 +30,24 @@ test('built manifest enforces minimal permissions and no automatic all-site cont
 
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
     manifest_version: number;
+    minimum_chrome_version?: string;
     permissions?: string[];
     host_permissions?: string[];
     content_scripts?: unknown[];
   };
 
   expect(manifest.manifest_version).toBe(3);
-  expect(manifest.permissions).toEqual(
-    expect.arrayContaining(['activeTab', 'scripting', 'sidePanel', 'storage']),
-  );
+  expect(manifest.minimum_chrome_version).toBe('116');
+  expect([...(manifest.permissions ?? [])].sort()).toEqual([
+    'activeTab',
+    'scripting',
+    'sidePanel',
+    'storage',
+  ]);
   expect(manifest.permissions).not.toContain('tabs');
   expect(manifest.host_permissions ?? []).toEqual([]);
   expect(manifest.content_scripts ?? []).toEqual([]);
+  expect(fs.existsSync(path.join(EXTENSION_DIR, 'content-probe.js'))).toBe(false);
 });
 
 test('extension loads in isolated Chromium profile, renders Quick Capture EN/TR UI, and makes no external requests', async () => {
@@ -2541,6 +2547,139 @@ test('Slice 5B: real Chromium ExportPanel preview and safe CSV / AI-ready Markdo
     const hasOverflow = await panel.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
     expect(hasOverflow).toBe(false);
     expect(externalRequests).toEqual([]);
+  } finally {
+    await context.close().catch(() => undefined);
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});
+
+test('Slice 5C: keyboard navigation, accessible focus/labels, onboarding note, and Escape cancellation', async () => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-5c-a11y-'));
+  const context = await chromium.launchPersistentContext(userDataDir, {
+    channel: 'chromium',
+    headless: true,
+    args: [
+      `--disable-extensions-except=${EXTENSION_DIR}`,
+      `--load-extension=${EXTENSION_DIR}`,
+    ],
+  });
+
+  try {
+    let [sw] = context.serviceWorkers();
+    if (!sw) sw = await context.waitForEvent('serviceworker');
+    const extensionId = new URL(sw.url()).host;
+
+    const panel = await context.newPage();
+    await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+    await expect(panel.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
+    await expect(panel.getByText(/No account required/i)).toBeVisible();
+
+    // Seed one text dataset so Datasets -> ExportPanel preview toggle is keyboard-reachable.
+    const seeded = await panel.evaluate(async () =>
+      chrome.runtime.sendMessage({
+        type: 'SAVE_TEXT_RECORD',
+        payload: {
+          operationId: 'e2e_5c_a11y_seed',
+          target: { kind: 'new', name: 'Keyboard Notes' },
+          mode: 'page',
+          strategy: 'readability',
+          title: 'A11y Sample',
+          text: 'Keyboard accessible content.',
+          isEdited: false,
+          warnings: [],
+          sanitizedUrl: 'https://example.com/a11y',
+          capturedAt: '2026-12-30T07:00:00.000Z',
+        },
+      }),
+    );
+    expect(seeded.ok).toBe(true);
+    await panel.reload();
+    await expect(panel.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
+
+    // Keyboard-focus theme toggle via Tab and confirm visible focus outline is active.
+    await panel.keyboard.press('Tab');
+    const themeToggle = panel.getByRole('button', { name: /Switch to (dark|light) theme/i });
+    await expect(themeToggle).toBeFocused();
+    const outlineStyle = await themeToggle.evaluate((el) => getComputedStyle(el).outlineStyle);
+    expect(outlineStyle).not.toBe('none');
+
+    // Toggle theme with Enter key and confirm data-theme changes.
+    const beforeTheme = await panel.evaluate(() => document.documentElement.getAttribute('data-theme'));
+    await panel.keyboard.press('Enter');
+    const afterTheme = await panel.evaluate(() => document.documentElement.getAttribute('data-theme'));
+    expect(afterTheme).not.toBe(beforeTheme);
+
+    // Tab through language select -> change EN -> TR -> EN via keyboard type-ahead (cross-platform)
+    // -> Extract -> Templates -> Datasets.
+    await panel.keyboard.press('Tab');
+    const langSelect = panel.getByLabel('Language');
+    await expect(langSelect).toBeFocused();
+    await panel.keyboard.press('t');
+    await expect(panel.getByLabel('Dil')).toHaveValue('tr');
+    await expect(panel.getByText(/Hesap gerekmez/i)).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Veri Setleri' })).toBeVisible();
+    await panel.keyboard.press('Tab');
+    await expect(panel.getByRole('button', { name: 'Çıkarım' })).toBeFocused();
+    await panel.keyboard.press('Shift+Tab');
+    await expect(panel.getByLabel('Dil')).toBeFocused();
+    await panel.keyboard.press('e');
+    await expect(panel.getByLabel('Language')).toHaveValue('en');
+    await expect(panel.getByText(/No account required/i)).toBeVisible();
+    await panel.keyboard.press('Tab');
+    await expect(panel.getByRole('button', { name: 'Extract' })).toBeFocused();
+    await panel.keyboard.press('Tab');
+    await expect(panel.getByRole('button', { name: 'Templates' })).toBeFocused();
+    await panel.keyboard.press('Tab');
+    const datasetsTab = panel.getByRole('button', { name: 'Datasets' });
+    await expect(datasetsTab).toBeFocused();
+    await panel.keyboard.press('Space');
+    await expect(panel.getByRole('heading', { name: 'Saved datasets' })).toBeVisible();
+
+    // Open seeded dataset and expand/collapse ExportPanel preview with keyboard.
+    const dsButton = panel.getByRole('button', { name: /Keyboard Notes/ });
+    await dsButton.focus();
+    await panel.keyboard.press('Enter');
+    const showPreviewBtn = panel.getByRole('button', { name: 'Show preview' });
+    await expect(showPreviewBtn).toBeEnabled();
+    await showPreviewBtn.focus();
+    await expect(showPreviewBtn).toBeFocused();
+    await expect(showPreviewBtn).toHaveAttribute('aria-expanded', 'false');
+    await panel.keyboard.press('Enter');
+    await expect(panel.getByRole('button', { name: 'Hide preview' })).toHaveAttribute('aria-expanded', 'true');
+    await expect(panel.getByRole('region', { name: 'Export output preview' })).toBeVisible();
+    await panel.keyboard.press('Enter');
+    await expect(panel.getByRole('button', { name: 'Show preview' })).toHaveAttribute('aria-expanded', 'false');
+
+    // Navigate Extract -> Fields -> List via keyboard and confirm mouse-only picker disclosure.
+    const extractTab = panel.getByRole('button', { name: 'Extract' });
+    await extractTab.focus();
+    await panel.keyboard.press('Enter');
+    const fieldsTab = panel.getByRole('button', { name: 'Fields' });
+    await fieldsTab.focus();
+    await panel.keyboard.press('Enter');
+    await expect(panel.getByText(/requires mouse hover and click/i)).toBeVisible();
+    const listTab = panel.getByRole('button', { name: 'List' });
+    await listTab.focus();
+    await panel.keyboard.press('Enter');
+    await expect(panel.getByText(/requires mouse hover and click/i)).toBeVisible();
+
+    // Confirm Escape cancels picker overlay cleanly in a real page DOM.
+    const pickerBundle = fs.readFileSync(path.join(EXTENSION_DIR, 'content-picker.js'), 'utf8');
+    const page = await context.newPage();
+    await page.setContent('<main><p id="p">Hello</p></main>');
+    await page.addScriptTag({ content: pickerBundle });
+    await page.evaluate(() => {
+      const api = (globalThis as Record<string, unknown>).__DATAHARBOR_PICKER__ as {
+        mount: (ctx: unknown, msg: unknown) => { ok: boolean };
+      };
+      api.mount(
+        { tabId: 1, frameId: 0, documentId: 'doc-a11y', pageUrl: window.location.href, requestId: 'req-a11y', sessionGen: 1 },
+        { instruction: 'Pick', cancel: 'Cancel', selectSpecific: 'Specific', unsupported: 'Unsupported', shadowUnsupported: 'Shadow', excluded: 'Excluded' },
+      );
+    });
+    await expect(page.locator('#dataharbor-picker-overlay-host')).toHaveCount(1);
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#dataharbor-picker-overlay-host')).toHaveCount(0);
   } finally {
     await context.close().catch(() => undefined);
     fs.rmSync(userDataDir, { recursive: true, force: true });

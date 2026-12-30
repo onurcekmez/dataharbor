@@ -1894,6 +1894,33 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     }
   };
 
+  const handleCancelSelectionRef = useRef(handleCancelSelection);
+  handleCancelSelectionRef.current = handleCancelSelection;
+  const escapeCancelBusyRef = useRef(false);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) {
+        return;
+      }
+      if (!activeSelectionTokenRef.current && !activePickerOwnerRef.current) {
+        return;
+      }
+      event.preventDefault();
+      if (escapeCancelBusyRef.current) {
+        return;
+      }
+      escapeCancelBusyRef.current = true;
+      void handleCancelSelectionRef.current().finally(() => {
+        escapeCancelBusyRef.current = false;
+      });
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
+
   const handleValidateSelector = async (fieldId: string) => {
     const targetField = fields.find((f) => f.id === fieldId);
     const selectedElement = targetField?.selection;
@@ -6631,6 +6658,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
               <dd>{context.sanitizedUrl}</dd>
             </dl>
           )}
+          <p className="dh-text-muted">{t('context.accessSummary')}</p>
         </section>
 
         {extractMode === 'fields' && (

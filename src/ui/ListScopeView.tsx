@@ -487,6 +487,7 @@ export function ListScopeView({
           )}
         </div>
         <p className="dh-text-muted">{t('list.description')}</p>
+        <p className="dh-text-muted">{t('fields.pickerKeyboardNote')}</p>
 
         <div className="dh-actions">
           {isPickingSample ? (

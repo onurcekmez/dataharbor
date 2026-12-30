@@ -1,6 +1,6 @@
 # DataHarbor UX
 
-Status: proposed, 2026-12-26. Use [PRD.md](PRD.md) for feature scope and [ARCHITECTURE.md](ARCHITECTURE.md) for trust/permission boundaries.
+Status: active P0 beta baseline, updated 2026-12-30. Use [PRD.md](PRD.md) for feature scope/priorities and [ARCHITECTURE.md](ARCHITECTURE.md) for trust/permission boundaries.
 
 ## Visual direction
 
@@ -25,7 +25,7 @@ Original, compact developer-quality utility: warm neutral surfaces, dark readabl
 
 ## Interaction states
 
-- Picker active: visible border on target; click selects, Escape exits. Protect native page actions during active selection only; cleanup on cancel/navigation/error. Provide a keyboard-accessible alternative where practical or clearly explain guided selection limitations.
+- Picker active: visible border on target; click selects, Escape exits. Protect native page actions during active selection only; cleanup on cancel/navigation/error. Visual picking currently requires mouse hover and click (disclosed in UI); full keyboard-only visual element selection remains open under `NFR-05` before general release.
 - Stale tab/site: cancel old selection and label prior preview stale, requiring review. Never apply it to the new page.
 - Permissions: explain origin and purpose before requesting access; refusal does not block management of existing local data.
 - Empty/unsupported/error/partial: state actual reason and next possible action. Never fabricate records or show a successful completion for failures. Preserve completed data.

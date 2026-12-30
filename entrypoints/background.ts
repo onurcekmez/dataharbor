@@ -2,7 +2,6 @@ import {
   ActiveContextPayloadSchema,
   CaptureTextResponseSchema,
   ExtractFieldsResponseSchema,
-  ProbeResponseSchema,
   RuntimeRequestSchema,
   checkContextMatch,
   type ActiveContextPayload,
@@ -10,7 +9,6 @@ import {
   type CaptureTextResponse,
   type ExtractFieldsResponse,
   type PageContextToken,
-  type ProbeResponse,
 } from '../src/core/contracts/messages';
 import type { FieldExtractionRequestItem } from '../src/core/contracts/fields';
 import {
@@ -70,7 +68,6 @@ import {
 } from '../src/core/contracts/templates';
 import { isSuspiciousSelector } from '../src/core/extraction/selectorEngine';
 import { classifyTabUrl } from '../src/browser/permissions';
-import { OVERLAY_HOST_ID } from '../src/browser/probeOverlay';
 
 const SIDEPANEL_PORT_NAME = 'dataharbor-sidepanel';
 const ACTION_INVOKED_EVENT = 'ACTION_INVOKED_ON_TAB';
@@ -124,11 +121,6 @@ function isRestrictedTabUrl(rawUrl: string | undefined): boolean {
     return false;
   }
   return !classifyTabUrl(rawUrl).supported;
-}
-
-interface ProbeActionPayload {
-  action: 'mount' | 'unmount';
-  context: PageContextToken;
 }
 
 type InjectionTarget =
@@ -225,208 +217,6 @@ async function resolveActiveContext(
     requestId,
     sessionGen,
   });
-}
-
-async function runProbeOnTab(payload: ProbeActionPayload): Promise<ProbeResponse> {
-  const { context, action } = payload;
-
-  let tab: chrome.tabs.Tab;
-  try {
-    tab = await chrome.tabs.get(context.tabId);
-  } catch {
-    return ProbeResponseSchema.parse({
-      ok: false,
-      status: 'stale-context',
-      context,
-      message: 'tab-changed',
-    });
-  }
-
-  // Starting a probe requires the target tab to remain actively selected.
-  if (action === 'mount' && !tab.active) {
-    return ProbeResponseSchema.parse({
-      ok: false,
-      status: 'stale-context',
-      context,
-      message: 'tab-not-active',
-    });
-  }
-
-  const check = classifyTabUrl(tab.url);
-  if (!check.supported) {
-    const status = check.reason === 'permission-missing' ? 'permission-denied' : 'unsupported-page';
-    return ProbeResponseSchema.parse({
-      ok: false,
-      status,
-      context,
-      message: check.reason,
-    });
-  }
-
-  const currentPageUrl = tab.url ?? '';
-  if (action === 'mount') {
-    const urlCheck = checkContextMatch(context, {
-      tabId: tab.id ?? -1,
-      frameId: context.frameId,
-      documentId: context.documentId,
-      pageUrl: currentPageUrl,
-    });
-    if (!urlCheck.matches) {
-      return ProbeResponseSchema.parse({
-        ok: false,
-        status: 'stale-context',
-        context,
-        message: urlCheck.reason,
-      });
-    }
-  }
-
-  try {
-    const target = buildInjectionTarget(context);
-
-    if (action === 'mount') {
-      const injected = await chrome.scripting.executeScript({
-        target,
-        files: ['content-probe.js'],
-      });
-      const firstInjection = injected[0] as
-        | (chrome.scripting.InjectionResult<unknown> & { documentId?: string })
-        | undefined;
-
-      const docCheck = checkContextMatch(context, {
-        tabId: tab.id ?? -1,
-        frameId: firstInjection?.frameId ?? context.frameId,
-        documentId: firstInjection?.documentId,
-        pageUrl: currentPageUrl,
-      });
-      if (!docCheck.matches) {
-        return ProbeResponseSchema.parse({
-          ok: false,
-          status: 'stale-context',
-          context,
-          message: docCheck.reason,
-        });
-      }
-    }
-
-    const [dispatch] = await chrome.scripting.executeScript({
-      target,
-      func: (
-        hostId: string,
-        op: 'mount' | 'unmount',
-        ctx: ReturnType<typeof toSerializableContext>,
-      ) => {
-        const normalizedCtx: PageContextToken = {
-          tabId: ctx.tabId,
-          frameId: ctx.frameId,
-          documentId: ctx.documentId ?? undefined,
-          pageUrl: ctx.pageUrl,
-          requestId: ctx.requestId,
-          sessionGen: ctx.sessionGen,
-        };
-        const api = (globalThis as Record<string, unknown>).__DATAHARBOR_PROBE__ as
-          | {
-              mount: (token: PageContextToken) => { ok: boolean; overlayId: string };
-              unmount: (expected?: { requestId?: string; sessionGen?: number; documentId?: string }) => {
-                ok: boolean;
-                removed: boolean;
-                reason?: string;
-              };
-            }
-          | undefined;
-        if (!api) {
-          return { ok: false, status: 'error' as const, message: 'probe-not-ready' };
-        }
-        if (op === 'mount') {
-          // Verify actual in-page URL at injection time before creating any overlay DOM.
-          if (window.location.href !== normalizedCtx.pageUrl) {
-            return { ok: false, status: 'stale-context' as const, message: 'url-changed' };
-          }
-          const mounted = api.mount(normalizedCtx);
-          return { ok: mounted.ok, status: 'active' as const, overlayId: mounted.overlayId || hostId };
-        }
-        const result = api.unmount({
-          requestId: normalizedCtx.requestId,
-          sessionGen: normalizedCtx.sessionGen,
-          documentId: normalizedCtx.documentId,
-        });
-        if (!result.ok) {
-          return { ok: false, status: 'stale-context' as const, message: result.reason ?? 'token-mismatch' };
-        }
-        return { ok: true, status: 'cancelled' as const };
-      },
-      args: [OVERLAY_HOST_ID, action, toSerializableContext(context)],
-    });
-
-    const value = dispatch?.result;
-    if (!value) {
-      return ProbeResponseSchema.parse({
-        ok: false,
-        status: 'error',
-        context,
-        message: 'empty-injection-result',
-      });
-    }
-
-    if (action === 'mount' && value.ok && value.status === 'active') {
-      // Confirm tab/url did not change while executeScript was in flight; clean up if it did.
-      const postTab = await chrome.tabs.get(context.tabId).catch(() => null);
-      const postCheck = postTab
-        ? checkContextMatch(context, {
-            tabId: postTab.id ?? -1,
-            frameId: context.frameId,
-            documentId: context.documentId,
-            pageUrl: postTab.url ?? '',
-          })
-        : { matches: false as const, reason: 'tab-changed' as const };
-      if (!postTab || !postTab.active || !postCheck.matches) {
-        await chrome.scripting
-          .executeScript({
-            target,
-            func: (ctx: ReturnType<typeof toSerializableContext>) => {
-              const api = (globalThis as Record<string, unknown>).__DATAHARBOR_PROBE__ as
-                | { unmount: (expected?: { requestId?: string; sessionGen?: number; documentId?: string }) => unknown }
-                | undefined;
-              api?.unmount({
-                requestId: ctx.requestId,
-                sessionGen: ctx.sessionGen,
-                documentId: ctx.documentId ?? undefined,
-              });
-            },
-            args: [toSerializableContext(context)],
-          })
-          .catch(() => {
-            // Document may already be torn down.
-          });
-        return ProbeResponseSchema.parse({
-          ok: false,
-          status: 'stale-context',
-          context,
-          message: !postTab || !postTab.active ? 'tab-changed' : postCheck.matches ? 'tab-changed' : postCheck.reason,
-        });
-      }
-    }
-
-    return ProbeResponseSchema.parse({
-      ok: value.ok,
-      status: value.status,
-      context,
-      overlayId: value.overlayId,
-      message: value.message,
-    });
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    const isPermission =
-      msg.includes('Cannot access contents') ||
-      msg.includes('Extensions manifest must request permission') ||
-      msg.includes('Missing host permission');
-    return ProbeResponseSchema.parse({
-      ok: false,
-      status: isPermission ? 'permission-denied' : 'error',
-      context,
-      message: msg,
-    });
-  }
 }
 
 async function runTextCaptureOnTab(
@@ -2516,7 +2306,6 @@ async function runExtractListRowsOnTab(
 export default defineBackground(() => {
   // Best-effort transient trackers; activeSelectionSession and activeListScopeSession are
   // mirrored to chrome.storage.session so lease/disconnect cleanup survives SW restarts.
-  let activeProbeToken: PageContextToken | null = null;
   let activeSelectionSession: ActiveSelectionSession | null = null;
   let activeListScopeSession: ActiveSelectionSession | null = null;
   let selectionSequence = 0;
@@ -2593,13 +2382,6 @@ export default defineBackground(() => {
     })();
 
     port.onDisconnect.addListener(() => {
-      const probeToken = activeProbeToken;
-      activeProbeToken = null;
-      if (probeToken) {
-        void runProbeOnTab({ action: 'unmount', context: probeToken }).catch(() => {
-          // Tab or document may already be gone.
-        });
-      }
       selectionSequence += 1;
       listScopeSequence += 1;
       const inMemorySession = activeSelectionSession;
@@ -2632,17 +2414,6 @@ export default defineBackground(() => {
     }
 
     const request = parsed.data;
-
-    if (request.type === 'PROBE_CANCELLED_BY_USER') {
-      if (
-        activeProbeToken &&
-        activeProbeToken.requestId === request.context.requestId &&
-        activeProbeToken.sessionGen === request.context.sessionGen
-      ) {
-        activeProbeToken = null;
-      }
-      return false;
-    }
 
     if (request.type === 'CHECK_SELECTION_LEASE' || request.type === 'CHECK_LIST_LEASE') {
       const isListLease = request.type === 'CHECK_LIST_LEASE';
@@ -3488,52 +3259,6 @@ export default defineBackground(() => {
         .catch((error) =>
           sendResponse(
             CaptureTextResponseSchema.parse({
-              ok: false,
-              status: 'error',
-              context: request.context,
-              message: error instanceof Error ? error.message : String(error),
-            }),
-          ),
-        );
-      return true;
-    }
-
-    if (request.type === 'START_PROBE') {
-      runProbeOnTab({ action: 'mount', context: request.context })
-        .then((response) => {
-          if (response.ok && response.status === 'active') {
-            activeProbeToken = request.context;
-          }
-          sendResponse(response);
-        })
-        .catch((error) =>
-          sendResponse(
-            ProbeResponseSchema.parse({
-              ok: false,
-              status: 'error',
-              context: request.context,
-              message: error instanceof Error ? error.message : String(error),
-            }),
-          ),
-        );
-      return true;
-    }
-
-    if (request.type === 'CANCEL_PROBE') {
-      runProbeOnTab({ action: 'unmount', context: request.context })
-        .then((response) => {
-          if (
-            response.ok &&
-            activeProbeToken &&
-            activeProbeToken.requestId === request.context.requestId
-          ) {
-            activeProbeToken = null;
-          }
-          sendResponse(response);
-        })
-        .catch((error) =>
-          sendResponse(
-            ProbeResponseSchema.parse({
               ok: false,
               status: 'error',
               context: request.context,

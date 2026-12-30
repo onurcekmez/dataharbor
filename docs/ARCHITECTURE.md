@@ -1,6 +1,6 @@
 # DataHarbor Architecture
 
-Status: proposed for maintainer approval, 2026-12-26. Product scope and acceptance criteria: [PRD.md](PRD.md). This is the initial Chrome/MV3 design, not a claim of implemented behavior.
+Status: active P0 beta baseline, updated 2026-12-30. Product scope, requirement priorities, and acceptance criteria: [PRD.md](PRD.md). Current verified milestone state: [PROJECT_STATE.md](PROJECT_STATE.md).
 
 ## Decisions
 
@@ -9,10 +9,10 @@ Status: proposed for maintainer approval, 2026-12-26. Product scope and acceptan
 | Platform/build | Chrome desktop, Manifest V3; WXT for entrypoints and packaging. Firefox/Edge are not release requirements. Validate supported toolchain versions and commit the lockfile in the foundation slice. |
 | UI | React + TypeScript for extension pages. Shared design tokens and scoped CSS; lightweight native DOM/TypeScript picker in an isolated Shadow DOM. No second UI framework or full component suite initially. |
 | Localization | i18next + react-i18next for runtime English/Turkish; explicit language preference. Use Chrome _locales for manifest strings. Select compatible versions during setup rather than assuming research-report version numbers. |
-| Storage | Dexie/IndexedDB in the extension origin for user data, chrome.storage.local for settings. No cloud/sync, backend, accounts, telemetry, or unlimitedStorage permission initially. |
+| Storage | Dexie/IndexedDB (`DB_SCHEMA_VERSION = 4`, non-destructive `v1`→`v4` upgrades) in the extension origin for user data (`datasets`, `runs`, `records`, `templates`, immutable `operationReceipts`); `chrome.storage.local` for settings (locale, theme); `chrome.storage.session` for transient picker/list-scope ownership. No cloud/sync, backend, accounts, telemetry, or `unlimitedStorage`. |
 | Validation | Zod for external input/message schemas and persisted/imported data boundaries; TypeScript is not runtime validation. Reuse schemas rather than validating every internal function twice. |
 | Extraction | Deterministic DOM engine, visible-content rules and a small Readability adapter/fallback. Evaluate selector libraries against fixtures before adding one; no hidden APIs, AI inference, or general crawler in v0.1. |
-| Export | CSV, JSON and Markdown locally. XLSX library decision deferred until P1. |
+| Export | Safe RFC 4180 CSV (optional Excel UTF-8 BOM), versioned JSON (`text v1`, `fields v2`, `list v1`), Markdown, and AI-ready Markdown locally via a single immutable `ExportArtifact` and module-level clipboard coordinator. XLSX evaluation deferred to P1. |
 | Testing | Vitest + jsdom for deterministic DOM and pure logic; Playwright with a separate temporary Chromium profile for extension integration. Real browser checks for visibility, geometry and permissions. |
 
 Use npm and a compatible active Node LTS verified against official dependency requirements during setup. Prefer a single package and WXT conventions; avoid a monorepo, elaborate DI framework, or duplicate state library until a concrete need arises.
@@ -41,7 +41,7 @@ Suggested directories (adjust to WXT conventions without unnecessary layers): `e
 
 ## Permissions, context and execution
 
-- P0 operates on the current, explicitly invoked tab and top-level HTML document with `activeTab`, `scripting`, `sidePanel`, and `storage`. No broad required host permissions or tabs permission by default.
+- P0 operates on the current, explicitly invoked tab and top-level HTML document with `activeTab`, `scripting`, `sidePanel`, and `storage`, targeting `minimum_chrome_version: "116"` (`sidePanel.open`, `runtime.getContexts`). Tested compatibility: Chrome `159.0.8154.113` and Playwright Chromium. No broad required host permissions or `tabs` permission by default.
 - Opening the panel is not assumed to grant access to every subsequently active tab. Verify the real Chrome gesture and access flow in the first spike; if access is absent, explain how to re-invoke the action. Request optional, origin-specific access only when necessary and explicitly initiated (P1 selected tabs).
 - Bind every selection/preview/response to tab ID, frame ID, document ID where available, exact in-memory page location, request ID and session generation. Invalidate on tab/navigation/DOM context mismatch; reject stale responses. Keep transient raw URLs out of durable logs.
 - Validate message type, schema, sender/target, and required scope before any side effect. Treat all captured data as untrusted. Render plain text; validate http/https links.

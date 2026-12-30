@@ -6415,4 +6415,317 @@ describe('Quick Capture side panel UI', () => {
     expect(detectPurposes).toHaveLength(1);
     expect(detectPurposes[0]?.purpose).toBe('manual');
   });
+
+  it('cancels active Fields manual picker via side-panel Escape without discarding field drafts', async () => {
+    const startCalls: Array<{ type: string; context: Record<string, unknown> }> = [];
+    const cancelCalls: Array<{ type: string; context: Record<string, unknown> }> = [];
+
+    mockChrome.runtime.sendMessage.mockImplementation((msg: { type: string; requestId?: string; sessionGen?: number; context?: Record<string, unknown> }) => {
+      if (msg.type === 'GET_ACTIVE_CONTEXT') {
+        return Promise.resolve({
+          status: 'ready',
+          tabId: 101,
+          frameId: 0,
+          documentId: 'doc-101',
+          pageUrl: 'https://example.com/fields',
+          sanitizedUrl: 'https://example.com/fields',
+          origin: 'https://example.com',
+          requestId: msg.requestId,
+          sessionGen: msg.sessionGen,
+        });
+      }
+      if (msg.type === 'LIST_DATASETS') return Promise.resolve({ ok: true, datasets: [] });
+      if (msg.type === 'LIST_TEMPLATES') return Promise.resolve({ ok: true, templates: [] });
+      if (msg.type === 'START_SELECTION') {
+        startCalls.push(msg as { type: string; context: Record<string, unknown> });
+        return Promise.resolve({ ok: true, status: 'active', context: msg.context });
+      }
+      if (msg.type === 'CANCEL_SELECTION') {
+        cancelCalls.push(msg as { type: string; context: Record<string, unknown> });
+        return Promise.resolve({ ok: true, status: 'cancelled', context: msg.context });
+      }
+      return Promise.resolve({ ok: true });
+    });
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('Fields').click();
+    });
+    act(() => {
+      getButton('Add field').click();
+    });
+    const nameInput = container.querySelector('section[aria-labelledby="dh-fields-heading"] input.dh-input') as HTMLInputElement;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(nameInput, 'Price Field');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      getButton('Pick element').click();
+    });
+    await flushPromises();
+    expect(startCalls).toHaveLength(1);
+    expect(cancelCalls).toHaveLength(0);
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    await flushPromises();
+
+    expect(cancelCalls).toHaveLength(1);
+    expect(cancelCalls[0]?.context.requestId).toBe(startCalls[0]?.context.requestId);
+    expect(container.textContent).toContain('Selection cancelled.');
+    expect((container.querySelector('section[aria-labelledby="dh-fields-heading"] input.dh-input') as HTMLInputElement).value).toBe('Price Field');
+  });
+
+  it('cancels pending/active List sample and list-field pickers via Escape while preserving confirmed scope', async () => {
+    const startCalls: Array<{ type: string; context: Record<string, unknown> }> = [];
+    const cancelCalls: Array<{ type: string; context: Record<string, unknown> }> = [];
+    let resolvePendingStart: ((value: unknown) => void) | null = null;
+    let startCount = 0;
+    const listSnapshot = {
+      scopeSessionId: 'scope_esc_1',
+      parentSelector: 'ul.items',
+      parentTag: 'ul',
+      itemTag: 'li',
+      sampleCandidateId: 'cand_1',
+      candidates: [
+        { candidateId: 'cand_1', index: 0, tagName: 'li', textPreview: 'Item 1', matchStatus: 'matched', included: true, score: 1 },
+      ],
+      candidateCount: 1,
+      includedCount: 1,
+      ambiguousCount: 0,
+      hiddenSkippedCount: 0,
+      scannedSiblingCount: 1,
+      truncated: false,
+      scanLimitReason: null,
+      maxCandidates: 100,
+      maxSiblingsScanned: 500,
+      canStepUp: false,
+      canStepDown: false,
+      warnings: [],
+    };
+
+    mockChrome.runtime.sendMessage.mockImplementation((msg: { type: string; requestId?: string; sessionGen?: number; context?: Record<string, unknown> }) => {
+      if (msg.type === 'GET_ACTIVE_CONTEXT') {
+        return Promise.resolve({
+          status: 'ready',
+          tabId: 102,
+          frameId: 0,
+          documentId: 'doc-102',
+          pageUrl: 'https://example.com/list',
+          sanitizedUrl: 'https://example.com/list',
+          origin: 'https://example.com',
+          requestId: msg.requestId,
+          sessionGen: msg.sessionGen,
+        });
+      }
+      if (msg.type === 'LIST_DATASETS') return Promise.resolve({ ok: true, datasets: [] });
+      if (msg.type === 'LIST_TEMPLATES') return Promise.resolve({ ok: true, templates: [] });
+      if (msg.type === 'START_SELECTION') {
+        startCount += 1;
+        startCalls.push(msg as { type: string; context: Record<string, unknown> });
+        if (startCount === 1) {
+          return new Promise((resolve) => {
+            resolvePendingStart = resolve;
+          });
+        }
+        return Promise.resolve({ ok: true, status: 'active', context: msg.context });
+      }
+      if (msg.type === 'CANCEL_SELECTION') {
+        cancelCalls.push(msg as { type: string; context: Record<string, unknown> });
+        return Promise.resolve({ ok: true, status: 'cancelled', context: msg.context });
+      }
+      if (msg.type === 'DETECT_LIST_SCOPE') {
+        return Promise.resolve({
+          ok: true,
+          status: 'detected',
+          snapshot: listSnapshot,
+        });
+      }
+      if (msg.type === 'UPDATE_LIST_OVERLAY') {
+        return Promise.resolve({ ok: true, status: 'updated', snapshot: listSnapshot });
+      }
+      if (msg.type === 'REVALIDATE_LIST_SCOPE') {
+        return Promise.resolve({ ok: true, status: 'validated', snapshot: listSnapshot });
+      }
+      return Promise.resolve({ ok: true });
+    });
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('List').click();
+    });
+
+    // 1. Escape while START_SELECTION for list-sample is still pending.
+    await act(async () => {
+      getButton('Pick sample item').click();
+    });
+    expect(startCalls).toHaveLength(1);
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    await flushPromises();
+    expect(cancelCalls).toHaveLength(1);
+    expect(cancelCalls[0]?.context.requestId).toBe(startCalls[0]?.context.requestId);
+
+    // Late resolution of the cancelled START_SELECTION triggers cleanup cancel and stays inactive.
+    await act(async () => {
+      resolvePendingStart?.({ ok: true, status: 'active', context: startCalls[0]?.context });
+    });
+    await flushPromises();
+    expect(cancelCalls.length).toBeGreaterThanOrEqual(2);
+
+    // 2. Start list-sample again, detect, confirm scope, add field, pick list-field, press Escape.
+    await act(async () => {
+      getButton('Pick sample item').click();
+    });
+    await flushPromises();
+    const secondStart = startCalls[1]!;
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: secondStart.context,
+            preview: {
+              selectionRefId: 'ref_sample_esc',
+              selector: 'li.item',
+              strategy: 'class',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'li',
+              textPreview: 'Item 1',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 102 }, frameId: 0, documentId: 'doc-102' },
+        ),
+      );
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Confirm scope (1)').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toMatch(/Confirmed 1 visible record/);
+
+    act(() => {
+      getButton('Add field').click();
+    });
+    await act(async () => {
+      getButton('Pick element').click();
+    });
+    await flushPromises();
+    const fieldStart = startCalls[2]!;
+    const cancelsBeforeFieldEsc = cancelCalls.length;
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    await flushPromises();
+
+    expect(cancelCalls).toHaveLength(cancelsBeforeFieldEsc + 1);
+    expect(cancelCalls.at(-1)?.context.requestId).toBe(fieldStart.context.requestId);
+    // Confirmed scope must stay intact after cancelling the field picker.
+    expect(container.textContent).toMatch(/Confirmed 1 visible record/);
+  });
+
+  it('cancels shared template-repair picker via side-panel Escape without discarding unsaved draft', async () => {
+    const startCalls: Array<{ type: string; context: Record<string, unknown> }> = [];
+    const cancelCalls: Array<{ type: string; context: Record<string, unknown> }> = [];
+    const savedTpl = {
+      id: 'tpl_esc_repair',
+      schemaVersion: 1,
+      revision: 1,
+      name: 'Original Template',
+      normalizedKey: 'https://example.com||original template',
+      mode: 'fields',
+      siteRule: { origin: 'https://example.com' },
+      fields: [
+        {
+          id: 'f_esc_1',
+          name: 'Title',
+          selector: 'h1.title',
+          selectorStrategy: 'class',
+          extractionType: 'visible-text',
+          dataType: 'text',
+          warnings: [],
+        },
+      ],
+      createdAt: '2026-12-30T07:00:00.000Z',
+      updatedAt: '2026-12-30T07:00:00.000Z',
+    };
+
+    mockChrome.runtime.sendMessage.mockImplementation((msg: { type: string; requestId?: string; sessionGen?: number; context?: Record<string, unknown> }) => {
+      if (msg.type === 'GET_ACTIVE_CONTEXT') {
+        return Promise.resolve({
+          status: 'ready',
+          tabId: 103,
+          frameId: 0,
+          documentId: 'doc-103',
+          pageUrl: 'https://example.com/detail',
+          sanitizedUrl: 'https://example.com/detail',
+          origin: 'https://example.com',
+          requestId: msg.requestId,
+          sessionGen: msg.sessionGen,
+        });
+      }
+      if (msg.type === 'LIST_DATASETS') return Promise.resolve({ ok: true, datasets: [] });
+      if (msg.type === 'LIST_TEMPLATES') return Promise.resolve({ ok: true, templates: [savedTpl] });
+      if (msg.type === 'START_SELECTION') {
+        startCalls.push(msg as { type: string; context: Record<string, unknown> });
+        return Promise.resolve({ ok: true, status: 'active', context: msg.context });
+      }
+      if (msg.type === 'CANCEL_SELECTION') {
+        cancelCalls.push(msg as { type: string; context: Record<string, unknown> });
+        return Promise.resolve({ ok: true, status: 'cancelled', context: msg.context });
+      }
+      return Promise.resolve({ ok: true });
+    });
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    act(() => {
+      getButton('Templates').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Edit').click();
+    });
+    const draftNameInput = container.querySelector('section[aria-labelledby="dh-template-edit-heading"] input.dh-input') as HTMLInputElement;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(draftNameInput, 'Unsaved Draft Name');
+      draftNameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      getButton('Repair selector').click();
+    });
+    await flushPromises();
+    expect(startCalls).toHaveLength(1);
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    await flushPromises();
+
+    expect(cancelCalls).toHaveLength(1);
+    expect(cancelCalls[0]?.context.requestId).toBe(startCalls[0]?.context.requestId);
+    // Unsaved draft edit must remain untouched.
+    expect((container.querySelector('section[aria-labelledby="dh-template-edit-heading"] input.dh-input') as HTMLInputElement).value).toBe('Unsaved Draft Name');
+  });
 });

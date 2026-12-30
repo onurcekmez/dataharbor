@@ -18,7 +18,7 @@ describe('message contracts and temporal context matching', () => {
     sessionGen: 3,
   };
 
-  it('accepts valid GET_ACTIVE_CONTEXT and START_PROBE requests', () => {
+  it('accepts valid GET_ACTIVE_CONTEXT requests and rejects removed probe messages', () => {
     expect(
       RuntimeRequestSchema.safeParse({
         type: 'GET_ACTIVE_CONTEXT',
@@ -32,14 +32,27 @@ describe('message contracts and temporal context matching', () => {
         type: 'START_PROBE',
         context: baseToken,
       }).success,
-    ).toBe(true);
+    ).toBe(false);
+    expect(
+      RuntimeRequestSchema.safeParse({
+        type: 'CANCEL_PROBE',
+        context: baseToken,
+      }).success,
+    ).toBe(false);
+    expect(
+      RuntimeRequestSchema.safeParse({
+        type: 'PROBE_CANCELLED_BY_USER',
+        context: baseToken,
+      }).success,
+    ).toBe(false);
   });
 
   it('rejects malformed or unknown runtime messages', () => {
     expect(RuntimeRequestSchema.safeParse({ type: 'EVAL_JS', code: 'alert(1)' }).success).toBe(false);
     expect(
       RuntimeRequestSchema.safeParse({
-        type: 'START_PROBE',
+        type: 'CAPTURE_TEXT',
+        mode: 'page',
         context: { ...baseToken, tabId: -1 },
       }).success,
     ).toBe(false);

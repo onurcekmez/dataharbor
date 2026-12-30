@@ -431,6 +431,7 @@ export function FieldPickerView({
           </span>
         </div>
         <p className="dh-text-muted">{t('fields.description')}</p>
+        <p className="dh-text-muted">{t('fields.pickerKeyboardNote')}</p>
 
         <div className="dh-actions">
           <button
