@@ -3008,3 +3008,191 @@ test('advanced CSS selector resolves on a fresh page without prior mouse pick, r
     fs.rmSync(testExtDir, { recursive: true, force: true });
   }
 });
+
+test('LST-05 dynamic SPA pushState/replaceState, in-place DOM mutation, reordering, and reload never silently extract wrong list rows', async () => {
+  const html = `<!doctype html>
+    <html lang="en">
+      <head><meta charset="utf-8"><title>SPA List Fixture</title></head>
+      <body>
+        <main>
+          <section class="jobs">
+            <article class="job-card" data-id="1"><h3 class="title">Alpha Role</h3><p class="team">Core</p></article>
+            <article class="job-card" data-id="2"><h3 class="title">Beta Role</h3><p class="team">Data</p></article>
+            <article class="job-card" data-id="3"><h3 class="title">Gamma Role</h3><p class="team">Infra</p></article>
+          </section>
+        </main>
+      </body>
+    </html>`;
+
+  const server = await new Promise<{ url: string; close: () => Promise<void> }>((resolve) => {
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+    });
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      resolve({
+        url: `http://127.0.0.1:${port}`,
+        close: () => new Promise((done) => srv.close(() => done())),
+      });
+    });
+  });
+
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-spa-'));
+  const testExtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dataharbor-pw-spa-ext-'));
+  fs.cpSync(EXTENSION_DIR, testExtDir, { recursive: true });
+  const testManifestPath = path.join(testExtDir, 'manifest.json');
+  const testManifest = JSON.parse(fs.readFileSync(testManifestPath, 'utf8')) as {
+    host_permissions?: string[];
+  };
+  testManifest.host_permissions = ['http://127.0.0.1/*'];
+  fs.writeFileSync(testManifestPath, JSON.stringify(testManifest, null, 2));
+
+  const context = await chromium.launchPersistentContext(userDataDir, {
+    channel: 'chromium',
+    headless: true,
+    args: [`--disable-extensions-except=${testExtDir}`, `--load-extension=${testExtDir}`],
+  });
+
+  try {
+    let [sw] = context.serviceWorkers();
+    if (!sw) {
+      sw = await context.waitForEvent('serviceworker');
+    }
+    const extensionId = new URL(sw.url()).host;
+
+    const fixturePage = await context.newPage();
+    await fixturePage.goto(`${server.url}/jobs`);
+
+    const panel = await context.newPage();
+    await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+    await expect(panel.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
+
+    const fixtureTabId = await sw.evaluate(async (targetUrl: string) => {
+      const tabs = await chrome.tabs.query({ url: targetUrl });
+      return tabs[0]?.id ?? -1;
+    }, `${server.url}/jobs`);
+    expect(fixtureTabId).toBeGreaterThan(0);
+
+    // Seed a reusable list template matching section.jobs on this fixture origin.
+    const saved = await panel.evaluate(async (origin: string) => {
+      return chrome.runtime.sendMessage({
+        type: 'SAVE_LIST_TEMPLATE',
+        payload: {
+          name: 'SPA Jobs Template',
+          siteRule: { origin },
+          listContainer: {
+            selector: 'section.jobs',
+            strategy: 'class',
+            itemTag: 'article',
+            itemStableClasses: ['job-card'],
+            sampleProfile: {
+              tagName: 'ARTICLE',
+              childTagCounts: [
+                ['H3', 1],
+                ['P', 1],
+              ],
+              maxDepth: 2,
+              tableRow: null,
+            },
+            warnings: [],
+          },
+          fields: [
+            {
+              id: 'f-title',
+              name: 'Title',
+              selector: 'h3.title',
+              strategy: 'class',
+              extractionType: 'visible-text',
+              dataType: 'text',
+              positionalChecks: [],
+              warnings: [],
+            },
+          ],
+        },
+      });
+    }, server.url);
+    expect(saved?.ok, JSON.stringify(saved)).toBe(true);
+
+    const activateAndRefresh = async () => {
+      await sw.evaluate(async (id: number) => {
+        await chrome.tabs.update(id, { active: true });
+      }, fixtureTabId);
+      const textTab = panel.getByRole('button', { name: 'Text', exact: true });
+      if (await textTab.isVisible()) {
+        await textTab.click();
+      }
+      await panel.getByRole('button', { name: 'Refresh context' }).click();
+      await expect(panel.getByText('Ready on current tab')).toBeVisible();
+    };
+
+    await panel.reload();
+    await expect(panel.getByRole('heading', { name: 'DataHarbor' })).toBeVisible();
+    await activateAndRefresh();
+    await panel.getByRole('button', { name: 'List' }).click();
+    await panel.getByRole('button', { name: 'Select' }).click();
+    await panel.getByRole('button', { name: 'Detect items' }).click();
+    await expect(panel.getByRole('button', { name: 'Confirm scope (3)' })).toBeVisible();
+    await panel.getByRole('button', { name: 'Confirm scope (3)' }).click();
+    await expect(fixturePage.locator('#dataharbor-list-overlay-host')).toHaveCount(0);
+
+    // 1. In-place DOM node reuse + reordering on same URL/document: must flag Replaced/Moved and emit null.
+    await fixturePage.evaluate(() => {
+      const cards = Array.from(document.querySelectorAll('article.job-card'));
+      cards[0]!.querySelector('h3')!.textContent = 'Mutated Alpha';
+      const parent = document.querySelector('section.jobs')!;
+      parent.insertBefore(cards[2]!, cards[1]!);
+    });
+    await panel.getByRole('button', { name: 'Extract preview' }).click();
+    const preview = panel.locator('section[aria-labelledby="dh-list-preview-heading"]');
+    await expect(preview).toBeVisible();
+    await expect(preview).toContainText('Replaced');
+    await expect(preview).toContainText('Moved');
+    await expect(preview).not.toContainText('Mutated Alpha');
+
+    // 2. SPA history.pushState invalidates confirmed scope and cleans overlay state.
+    await fixturePage.evaluate(() => {
+      window.history.pushState({}, '', '/jobs/page-2');
+    });
+    await expect(panel.getByText('Page changed — reselect or clear this list scope.')).toBeVisible();
+    await expect(panel.getByText('Page changed — previous preview is stale')).toBeVisible();
+    await expect(fixturePage.locator('#dataharbor-list-overlay-host')).toHaveCount(0);
+
+    // 3. SPA history.replaceState invalidates confirmed scope too.
+    await activateAndRefresh();
+    await panel.getByRole('button', { name: 'List' }).click();
+    await panel.getByRole('button', { name: 'Detect items' }).click();
+    await expect(panel.getByRole('button', { name: 'Confirm scope (3)' })).toBeVisible();
+    await panel.getByRole('button', { name: 'Confirm scope (3)' }).click();
+    await fixturePage.evaluate(() => {
+      window.history.replaceState({}, '', '/jobs/page-3');
+    });
+    await expect(panel.getByText('Page changed — reselect or clear this list scope.')).toBeVisible();
+    await expect(fixturePage.locator('#dataharbor-list-overlay-host')).toHaveCount(0);
+
+    // 4. Same-URL reload after fresh detect invalidates confirmed scope.
+    await fixturePage.goto(`${server.url}/jobs`);
+    await activateAndRefresh();
+    await panel.getByRole('button', { name: 'List' }).click();
+    await panel.getByRole('button', { name: 'Detect items' }).click();
+    await expect(panel.getByRole('button', { name: 'Confirm scope (3)' })).toBeVisible();
+    await panel.getByRole('button', { name: 'Confirm scope (3)' }).click();
+    await fixturePage.reload();
+    await expect(panel.getByText('Page changed — previous preview is stale')).toBeVisible();
+    await expect(
+      panel
+        .getByText(
+          /Page changed — reselect or clear this list scope\.|The live list scope ended, but your reviewed row preview is preserved\./,
+        )
+        .first(),
+    ).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Extract preview' })).toBeDisabled();
+    await expect(fixturePage.locator('#dataharbor-list-overlay-host')).toHaveCount(0);
+  } finally {
+    await context.close().catch(() => undefined);
+    await server.close();
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+    fs.rmSync(testExtDir, { recursive: true, force: true });
+  }
+});

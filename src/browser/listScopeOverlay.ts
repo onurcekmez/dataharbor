@@ -38,7 +38,7 @@ export type ListOverlayCancelReason =
 
 export type ListScopePurpose = 'manual' | 'template' | 'repair';
 
-export type ListCandidateIssue = 'removed' | 'hidden' | 'moved';
+export type ListCandidateIssue = 'removed' | 'hidden' | 'moved' | 'replaced';
 
 export interface ListOverlayMessages {
   bannerHint: string;
@@ -89,6 +89,7 @@ export interface ListScopeActionResult {
     | 'updated'
     | 'validated'
     | 'cleared'
+    | 'sample-excluded'
     | 'stale-candidates'
     | 'no-parent'
     | 'no-child-history'
@@ -107,6 +108,270 @@ export interface ListScopeActionResult {
   message?: string;
 }
 
+interface CandidateFingerprint {
+  keyAttrHash: number;
+  structureHash: number;
+  contentHash: number;
+  incomplete: boolean;
+}
+
+const MAX_FINGERPRINT_ELEMENTS = 48;
+const MAX_FINGERPRINT_TEXT_NODES = 128;
+const MAX_FINGERPRINT_CHILD_NODES = 176;
+const MAX_FINGERPRINT_TEXT_CHARS = 512;
+const MAX_FINGERPRINT_RAW_TEXT_SCAN = 4096;
+const MAX_FINGERPRINT_URLS = 16;
+const MAX_FINGERPRINT_ATTRS_PER_ELEMENT = 32;
+const FINGERPRINT_KEY_ATTRS = [
+  'id',
+  'data-id',
+  'data-key',
+  'data-item-id',
+  'data-row-id',
+  'data-sku',
+] as const;
+const FINGERPRINT_URL_ATTRS = new Set(['href', 'src', 'srcset']);
+const FINGERPRINT_FORM_VALUE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'OPTION']);
+const FINGERPRINT_SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+
+function fnv1aStep(hash: number, value: string): number {
+  let h = hash >>> 0;
+  for (let i = 0; i < value.length; i += 1) {
+    h ^= value.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function normalizeBoundedText(
+  raw: string,
+  remainingChars: number,
+): { ok: true; text: string } | { ok: false } {
+  if (raw.length > MAX_FINGERPRINT_RAW_TEXT_SCAN) {
+    return { ok: false };
+  }
+  if (raw.length <= remainingChars) {
+    return { ok: true, text: raw.replace(/\s+/g, ' ').trim() };
+  }
+  // Bounded whitespace-collapsing scan so huge single text nodes never trigger unbounded regex work.
+  let out = '';
+  let lastWasWs = true;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (/\s/.test(ch)) {
+      if (!lastWasWs) {
+        lastWasWs = true;
+      }
+      continue;
+    }
+    if (lastWasWs && out.length > 0) {
+      if (out.length >= remainingChars) {
+        return { ok: false };
+      }
+      out += ' ';
+    }
+    if (out.length >= remainingChars) {
+      return { ok: false };
+    }
+    out += ch;
+    lastWasWs = false;
+  }
+  return { ok: true, text: out };
+}
+
+function captureCandidateFingerprint(el: Element): CandidateFingerprint {
+  let keyAttrHash = 0x811c9dc5;
+  for (const attr of FINGERPRINT_KEY_ATTRS) {
+    const val = el.getAttribute(attr);
+    if (val !== null) {
+      keyAttrHash = fnv1aStep(keyAttrHash, `${attr}=${val}\0`);
+    }
+  }
+
+  let structureHash = 0x811c9dc5;
+  let contentHash = 0x811c9dc5;
+  let urlCount = 0;
+  let textNodes = 0;
+  let textChars = 0;
+  let visitedChildNodes = 0;
+  let incomplete = false;
+
+  const stack: Array<{ node: Element; depth: number; childIndex: number }> = [
+    { node: el, depth: 0, childIndex: 0 },
+  ];
+  let visited = 0;
+  while (stack.length > 0 && visited < MAX_FINGERPRINT_ELEMENTS) {
+    const current = stack.pop()!;
+    const node = current.node;
+    if (FINGERPRINT_SKIP_TAGS.has(node.tagName)) {
+      continue;
+    }
+    visited += 1;
+
+    // Hash sorted classes so selector-relevant swaps (e.g. .title <-> .price) are always detected.
+    const sortedClasses =
+      node.classList && node.classList.length > 0 ? Array.from(node.classList).sort().join(' ') : '';
+    structureHash = fnv1aStep(
+      structureHash,
+      `${current.depth}:${current.childIndex}:${node.tagName}:${node.children.length}:c=${sortedClasses}\0`,
+    );
+
+    const attrs = node.attributes;
+    if (attrs && attrs.length > 0) {
+      if (attrs.length > MAX_FINGERPRINT_ATTRS_PER_ELEMENT) {
+        incomplete = true;
+      } else {
+        const isFormControl = FINGERPRINT_FORM_VALUE_TAGS.has(node.tagName);
+        const names: string[] = [];
+        for (let i = 0; i < attrs.length; i += 1) {
+          const name = attrs[i]!.name.toLowerCase();
+          if (name === 'class' || name === 'style') {
+            continue;
+          }
+          if (isFormControl && name === 'value') {
+            continue;
+          }
+          names.push(name);
+        }
+        names.sort();
+        for (const name of names) {
+          const val = node.getAttribute(name) ?? '';
+          if (FINGERPRINT_URL_ATTRS.has(name)) {
+            if (urlCount >= MAX_FINGERPRINT_URLS) {
+              incomplete = true;
+              continue;
+            }
+            contentHash = fnv1aStep(contentHash, `${node.tagName}:${name}=${val.trim()}\0`);
+            urlCount += 1;
+          } else {
+            structureHash = fnv1aStep(structureHash, `a:${name}=${val}\0`);
+          }
+        }
+      }
+    }
+
+    // Bind text directly to this element's exact structural position (including empty sibling slots)
+    // so moving text across same-tag siblings or around inline elements cannot collide.
+    contentHash = fnv1aStep(
+      contentHash,
+      `el:${current.depth}:${current.childIndex}:${node.tagName}\0`,
+    );
+
+    let childSlot = 0;
+    for (let c = node.firstChild; c !== null; c = c.nextSibling) {
+      if (visitedChildNodes >= MAX_FINGERPRINT_CHILD_NODES) {
+        incomplete = true;
+        break;
+      }
+      visitedChildNodes += 1;
+      if (c.nodeType === Node.ELEMENT_NODE) {
+        if (!FINGERPRINT_SKIP_TAGS.has((c as Element).tagName)) {
+          contentHash = fnv1aStep(contentHash, `e:${childSlot}\0`);
+          childSlot += 1;
+        }
+      } else if (c.nodeType === Node.TEXT_NODE) {
+        if (textNodes >= MAX_FINGERPRINT_TEXT_NODES) {
+          incomplete = true;
+          break;
+        }
+        textNodes += 1;
+        const remaining = MAX_FINGERPRINT_TEXT_CHARS - textChars;
+        const res = normalizeBoundedText(c.nodeValue ?? '', remaining);
+        if (!res.ok) {
+          incomplete = true;
+          break;
+        }
+        if (res.text.length > 0) {
+          contentHash = fnv1aStep(contentHash, `t:${childSlot}:${res.text}\0`);
+          textChars += res.text.length;
+          childSlot += 1;
+        }
+      }
+    }
+    if (incomplete) {
+      break;
+    }
+
+    for (let i = node.children.length - 1; i >= 0; i -= 1) {
+      const child = node.children[i];
+      if (child && !FINGERPRINT_SKIP_TAGS.has(child.tagName)) {
+        stack.push({ node: child, depth: current.depth + 1, childIndex: i });
+      }
+    }
+  }
+  if (stack.length > 0) {
+    incomplete = true;
+  }
+
+  return {
+    keyAttrHash: keyAttrHash >>> 0,
+    structureHash: structureHash >>> 0,
+    contentHash: contentHash >>> 0,
+    incomplete,
+  };
+}
+
+function fingerprintsMatch(a: CandidateFingerprint, b: CandidateFingerprint): boolean {
+  if (a.incomplete || b.incomplete) {
+    return false;
+  }
+  return (
+    a.keyAttrHash === b.keyAttrHash &&
+    a.structureHash === b.structureHash &&
+    a.contentHash === b.contentHash
+  );
+}
+
+/**
+ * Flags any connected same-parent candidate involved in a relative DOM order inversion
+ * compared to the original detection order. Removals alone never cause false inversions.
+ */
+function detectReorderedCandidateIds(
+  items: ReadonlyArray<{ candidateId: string; index: number; element: Element }>,
+): Set<string> {
+  const reordered = new Set<string>();
+  if (items.length < 2) {
+    return reordered;
+  }
+
+  const liveOrder = [...items].sort((a, b) => {
+    if (a.element === b.element) {
+      return 0;
+    }
+    const pos = a.element.compareDocumentPosition(b.element);
+    if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {
+      return -1;
+    }
+    if (pos & Node.DOCUMENT_POSITION_PRECEDING) {
+      return 1;
+    }
+    return a.index - b.index;
+  });
+
+  const n = liveOrder.length;
+  const prefixMax = new Array<number>(n);
+  let maxSoFar = -Infinity;
+  for (let i = 0; i < n; i += 1) {
+    prefixMax[i] = maxSoFar;
+    if (liveOrder[i]!.index > maxSoFar) {
+      maxSoFar = liveOrder[i]!.index;
+    }
+  }
+
+  let minSoFar = Infinity;
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const idx = liveOrder[i]!.index;
+    if (idx < prefixMax[i]! || idx > minSoFar) {
+      reordered.add(liveOrder[i]!.candidateId);
+    }
+    if (idx < minSoFar) {
+      minSoFar = idx;
+    }
+  }
+
+  return reordered;
+}
+
 interface TrackedCandidate {
   candidateId: string;
   index: number;
@@ -116,6 +381,7 @@ interface TrackedCandidate {
   matchStatus: ListCandidateStatus;
   included: boolean;
   score: number;
+  fingerprint: CandidateFingerprint;
   issue?: ListCandidateIssue;
 }
 
@@ -156,7 +422,7 @@ export interface ListScopeOverlayController {
     expectedScopeSessionId: string,
     targetElement: Element,
     baseUrl: string,
-  ) => ResolveListFieldResult;
+  ) => ResolveListFieldResult | { ok: false; status: 'stale-context'; message: string };
   extractRows: (
     expectedScopeSessionId: string,
     confirmedCandidateIds: string[],
@@ -176,10 +442,10 @@ export interface ListScopeOverlayController {
     baseUrl: string,
   ) =>
     | { ok: true; status: 'validated'; scopeSessionId: string; results: ListFieldValidationItem[] }
-    | { ok: false; status: 'not-confirmed' | 'repair-scope-mismatch'; message: string };
+    | { ok: false; status: 'not-confirmed' | 'repair-scope-mismatch' | 'stale-context'; message: string };
   buildContainerRule: (
     expectedScopeSessionId: string,
-  ) => BuildContainerRuleResult | { ok: false; status: 'not-confirmed' | 'template-scope-mismatch' };
+  ) => BuildContainerRuleResult | { ok: false; status: 'not-confirmed' | 'template-scope-mismatch' | 'stale-context'; message?: string };
   extractRowsForTemplate: (
     expectedScopeSessionId: string,
     confirmedCandidateIds: string[],
@@ -224,6 +490,7 @@ export function createListScopeOverlayController(
   callbacks: ListScopeOverlayCallbacks,
 ): ListScopeOverlayController {
   let activeToken: PageContextToken | null = null;
+  let mountedHref: string | null = null;
   let activeMessages: ListOverlayMessages = DEFAULT_MESSAGES;
   let scopeSessionId: string | null = null;
   let parentRef: WeakRef<Element> | null = null;
@@ -333,6 +600,10 @@ export function createListScopeOverlayController(
         if (currentMountSeq !== mountSequence || activeToken?.requestId !== expectedRequestId) {
           return;
         }
+        if (mountedHref !== null && window.location.href !== mountedHref) {
+          cancelAndCleanup('navigation');
+          return;
+        }
         if (Date.now() >= leaseDeadlineAt || leaseCheckCount >= MAX_LIST_LEASE_CHECKS) {
           cancelAndCleanup('lease-expired');
           return;
@@ -400,6 +671,7 @@ export function createListScopeOverlayController(
     scopeTemplateBinding = null;
     scopePurpose = null;
     activeToken = null;
+    mountedHref = null;
   };
 
   const fullCleanup = (): boolean => {
@@ -537,9 +809,105 @@ export function createListScopeOverlayController(
     }
   };
 
+  const hasUrlChanged = (): boolean => {
+    return mountedHref !== null && window.location.href !== mountedHref;
+  };
+
+  const evaluateTargetDrift = (
+    targets: ReadonlyArray<{ candidateId: string; tracked: TrackedCandidate }>,
+    parent: Element | null,
+    win: Window | null,
+  ): Map<string, ListCandidateIssue> => {
+    const issues = new Map<string, ListCandidateIssue>();
+    const parentGone = !parent || !parent.isConnected;
+    const orderCheckItems: Array<{ candidateId: string; index: number; element: Element }> = [];
+
+    for (const { candidateId, tracked } of targets) {
+      const el = tracked.ref.deref() ?? null;
+      if (parentGone || !el || !el.isConnected) {
+        issues.set(candidateId, 'removed');
+        continue;
+      }
+      if (el.parentElement !== parent) {
+        issues.set(candidateId, 'moved');
+        continue;
+      }
+      if (isNodeExcludedInLiveDom(el, win)) {
+        issues.set(candidateId, 'hidden');
+        continue;
+      }
+      orderCheckItems.push({ candidateId, index: tracked.index, element: el });
+    }
+
+    const reorderedIds = detectReorderedCandidateIds(orderCheckItems);
+    for (const { candidateId, element } of orderCheckItems) {
+      if (reorderedIds.has(candidateId)) {
+        issues.set(candidateId, 'moved');
+        continue;
+      }
+      const tracked = trackedCandidates.get(candidateId);
+      if (tracked && !fingerprintsMatch(tracked.fingerprint, captureCandidateFingerprint(element))) {
+        issues.set(candidateId, 'replaced');
+      }
+    }
+
+    return issues;
+  };
+
+  const validateConfirmedSample = ():
+    | { ok: true; parent: Element; sample: Element }
+    | { ok: false; reason: string } => {
+    const parent = parentRef?.deref() ?? null;
+    const sample = sampleRef?.deref() ?? null;
+    const sampleTracked = sampleCandidateId ? trackedCandidates.get(sampleCandidateId) : undefined;
+    const win = document.defaultView;
+
+    if (!parent || !parent.isConnected) {
+      return { ok: false, reason: 'container-removed' };
+    }
+    if (isNodeExcludedInLiveDom(parent, win)) {
+      return { ok: false, reason: 'container-hidden' };
+    }
+    if (!sampleCandidateId || !sampleTracked || !confirmedCandidateIds.has(sampleCandidateId)) {
+      return { ok: false, reason: 'sample-unconfirmed' };
+    }
+    if (!sample || !sample.isConnected) {
+      return { ok: false, reason: 'sample-removed' };
+    }
+    if (sample.parentElement !== parent) {
+      return { ok: false, reason: 'sample-moved' };
+    }
+    if (isNodeExcludedInLiveDom(sample, win)) {
+      return { ok: false, reason: 'sample-hidden' };
+    }
+    const currentFp = captureCandidateFingerprint(sample);
+    if (!fingerprintsMatch(sampleTracked.fingerprint, currentFp)) {
+      return {
+        ok: false,
+        reason:
+          sampleTracked.fingerprint.incomplete || currentFp.incomplete
+            ? 'sample-fingerprint-incomplete'
+            : 'sample-replaced',
+      };
+    }
+    const confirmedTargets: Array<{ candidateId: string; index: number; element: Element }> = [];
+    for (const cid of confirmedCandidateIds) {
+      const tracked = trackedCandidates.get(cid);
+      const el = tracked?.ref.deref() ?? null;
+      if (tracked && el && el.isConnected && el.parentElement === parent && !isNodeExcludedInLiveDom(el, win)) {
+        confirmedTargets.push({ candidateId: tracked.candidateId, index: tracked.index, element: el });
+      }
+    }
+    if (detectReorderedCandidateIds(confirmedTargets).has(sampleCandidateId)) {
+      return { ok: false, reason: 'sample-moved' };
+    }
+    return { ok: true, parent, sample };
+  };
+
   const mountOverlay = (token: PageContextToken, messages: ListOverlayMessages): void => {
     unmountOverlayOnly();
     activeToken = token;
+    mountedHref = window.location.href;
     activeMessages = messages;
 
     const { host, shadow } = createOwnedHost(LIST_OVERLAY_HOST_ID, token);
@@ -697,6 +1065,7 @@ export function createListScopeOverlayController(
         matchStatus: raw.matchStatus,
         included: raw.included,
         score: raw.score,
+        fingerprint: captureCandidateFingerprint(raw.element),
       });
     }
 
@@ -722,7 +1091,14 @@ export function createListScopeOverlayController(
     truncated = detected.truncated;
     scanLimitReason = detected.scanLimitReason;
     canStepUp = detected.canStepUp;
-    warnings = detected.warnings;
+    warnings = Array.from(
+      new Set([
+        ...detected.warnings,
+        ...(Array.from(nextCandidates.values()).some((c) => c.fingerprint.incomplete)
+          ? ['identity-fingerprint-incomplete']
+          : []),
+      ]),
+    );
     ancestorTrail = existingTrail;
     sampleCandidateId = nextSampleCandidateId;
     isConfirmed = false;
@@ -753,6 +1129,10 @@ export function createListScopeOverlayController(
       return applyDetectionResult(sampleElement, token, messages, false, purpose);
     },
     step(direction, expectedScopeSessionId, token, messages) {
+      if (hasUrlChanged()) {
+        cancelAndCleanup('navigation');
+        return { ok: false, status: 'stale-context', message: 'url-changed' };
+      }
       if (!scopeSessionId || scopeSessionId !== expectedScopeSessionId) {
         return { ok: false, status: 'stale-context', message: 'scope-session-mismatch' };
       }
@@ -794,6 +1174,10 @@ export function createListScopeOverlayController(
       return applyDetectionResult(prevChild, token, messages, true);
     },
     updateIncluded(expectedScopeSessionId, excludedIds, includedAmbiguousIds) {
+      if (hasUrlChanged()) {
+        cancelAndCleanup('navigation');
+        return { ok: false, status: 'stale-context', message: 'url-changed' };
+      }
       if (!scopeSessionId || scopeSessionId !== expectedScopeSessionId) {
         return { ok: false, status: 'stale-context', message: 'scope-session-mismatch' };
       }
@@ -814,23 +1198,44 @@ export function createListScopeOverlayController(
       };
     },
     revalidate(expectedScopeSessionId, includedIds, confirmAndClearOverlay = false) {
+      if (hasUrlChanged()) {
+        cancelAndCleanup('navigation');
+        return { ok: false, status: 'stale-context', message: 'url-changed' };
+      }
       if (!scopeSessionId || scopeSessionId !== expectedScopeSessionId) {
         return { ok: false, status: 'stale-context', message: 'scope-session-mismatch' };
       }
       const parent = parentRef?.deref() ?? null;
-      const parentGone = !parent || !parent.isConnected;
       const includedSet = new Set(includedIds);
       const invalidCandidateIds: string[] = [];
       const win = document.defaultView;
 
+      // Only compute relative order inversions among candidates the user intends to include,
+      // so excluding or removing an ignored sibling never triggers a false reorder.
+      const includedTargets = Array.from(trackedCandidates.values())
+        .filter((c) => includedSet.has(c.candidateId))
+        .map((c) => ({ candidateId: c.candidateId, tracked: c }));
+      const includedIssues = evaluateTargetDrift(includedTargets, parent, win);
+      const parentGone = !parent || !parent.isConnected;
+
       for (const c of trackedCandidates.values()) {
-        const el = c.ref.deref() ?? null;
-        if (parentGone || !el || !el.isConnected) {
-          c.issue = 'removed';
-        } else if (el.parentElement !== parent) {
-          c.issue = 'moved';
-        } else if (isNodeExcludedInLiveDom(el, win)) {
-          c.issue = 'hidden';
+        let issue: ListCandidateIssue | undefined;
+        if (includedSet.has(c.candidateId)) {
+          issue = includedIssues.get(c.candidateId);
+        } else {
+          const el = c.ref.deref() ?? null;
+          if (parentGone || !el || !el.isConnected) {
+            issue = 'removed';
+          } else if (el.parentElement !== parent) {
+            issue = 'moved';
+          } else if (isNodeExcludedInLiveDom(el, win)) {
+            issue = 'hidden';
+          } else if (!fingerprintsMatch(c.fingerprint, captureCandidateFingerprint(el))) {
+            issue = 'replaced';
+          }
+        }
+        if (issue) {
+          c.issue = issue;
         } else {
           delete c.issue;
         }
@@ -863,6 +1268,23 @@ export function createListScopeOverlayController(
         };
       }
 
+      // Manual and repair scopes depend on a confirmed sample card for field picking,
+      // container rule creation, and selector revalidation; never silently swap the sample.
+      if (
+        confirmAndClearOverlay &&
+        scopePurpose !== 'template' &&
+        (!sampleCandidateId || !includedSet.has(sampleCandidateId))
+      ) {
+        updateBoxesGeometry();
+        return {
+          ok: false,
+          status: 'sample-excluded',
+          invalidCandidateIds: [],
+          snapshot,
+          message: 'sample-excluded',
+        };
+      }
+
       if (confirmAndClearOverlay) {
         // Mark scope confirmed on the content side and retain only the exact validated IDs.
         isConfirmed = true;
@@ -890,19 +1312,31 @@ export function createListScopeOverlayController(
       return { ok: true, removed };
     },
     resolveListField(expectedScopeSessionId, targetElement, baseUrl) {
+      if (hasUrlChanged()) {
+        cancelAndCleanup('navigation');
+        return { ok: false, status: 'stale-context', message: 'url-changed' };
+      }
       if (!scopeSessionId || scopeSessionId !== expectedScopeSessionId || !isConfirmed) {
         return { ok: false, status: 'not-confirmed', message: 'scope-not-confirmed' };
       }
-      const sampleRoot = sampleRef?.deref() ?? null;
-      if (!sampleRoot || !sampleRoot.isConnected) {
-        return { ok: false, status: 'not-confirmed', message: 'sample-removed' };
+      const sampleCheck = validateConfirmedSample();
+      if (!sampleCheck.ok) {
+        return {
+          ok: false,
+          status:
+            sampleCheck.reason === 'sample-hidden' || sampleCheck.reason === 'container-hidden'
+              ? 'excluded-target'
+              : 'not-confirmed',
+          message: sampleCheck.reason,
+        };
       }
-      if (isNodeExcludedInLiveDom(sampleRoot, document.defaultView)) {
-        return { ok: false, status: 'excluded-target', message: 'sample-hidden' };
-      }
-      return resolveRelativeFieldSelector(targetElement, sampleRoot, baseUrl);
+      return resolveRelativeFieldSelector(targetElement, sampleCheck.sample, baseUrl);
     },
     extractRows(expectedScopeSessionId, requestedIds, fields, baseUrl, pageTitle) {
+      if (hasUrlChanged()) {
+        cancelAndCleanup('navigation');
+        return { ok: false, status: 'stale-context', message: 'url-changed' };
+      }
       if (!scopeSessionId || scopeSessionId !== expectedScopeSessionId || !isConfirmed) {
         return { ok: false, status: 'not-confirmed', message: 'scope-not-confirmed' };
       }
@@ -918,8 +1352,18 @@ export function createListScopeOverlayController(
         seenRequested.add(id);
       }
       const parent = parentRef?.deref() ?? null;
-      const parentGone = !parent || !parent.isConnected;
       const win = document.defaultView;
+      const confirmedTargets: Array<{ candidateId: string; tracked: TrackedCandidate }> = [];
+      for (const cid of requestedIds) {
+        if (!confirmedCandidateIds.has(cid)) {
+          continue;
+        }
+        const tracked = trackedCandidates.get(cid);
+        if (tracked) {
+          confirmedTargets.push({ candidateId: cid, tracked });
+        }
+      }
+      const driftIssues = evaluateTargetDrift(confirmedTargets, parent, win);
       const rowTargets: ListRowTarget[] = [];
 
       for (let i = 0; i < requestedIds.length; i += 1) {
@@ -929,18 +1373,15 @@ export function createListScopeOverlayController(
           rowTargets.push({ rowId: cid, index: i, element: null, issue: 'unconfirmed' });
           continue;
         }
+        const issue = driftIssues.get(cid);
+        if (issue) {
+          rowTargets.push({ rowId: cid, index: i, element: null, issue });
+          continue;
+        }
         const tracked = trackedCandidates.get(cid);
         const el = tracked?.ref.deref() ?? null;
-        if (parentGone || !tracked || !el || !el.isConnected) {
+        if (!tracked || !el || !el.isConnected) {
           rowTargets.push({ rowId: cid, index: i, element: null, issue: 'removed' });
-          continue;
-        }
-        if (el.parentElement !== parent) {
-          rowTargets.push({ rowId: cid, index: i, element: null, issue: 'moved' });
-          continue;
-        }
-        if (isNodeExcludedInLiveDom(el, win)) {
-          rowTargets.push({ rowId: cid, index: i, element: null, issue: 'hidden' });
           continue;
         }
         rowTargets.push({ rowId: cid, index: i, element: el });
@@ -971,6 +1412,7 @@ export function createListScopeOverlayController(
           matchStatus: raw.matchStatus,
           included: raw.included,
           score: raw.score,
+          fingerprint: captureCandidateFingerprint(raw.element),
         });
       }
       if (!nextSampleCandidateId || !nextCandidates.has(nextSampleCandidateId)) {
@@ -991,7 +1433,14 @@ export function createListScopeOverlayController(
       truncated = detected.truncated;
       scanLimitReason = detected.scanLimitReason;
       canStepUp = false;
-      warnings = detected.warnings;
+      warnings = Array.from(
+        new Set([
+          ...detected.warnings,
+          ...(Array.from(nextCandidates.values()).some((c) => c.fingerprint.incomplete)
+            ? ['identity-fingerprint-incomplete']
+            : []),
+        ]),
+      );
       ancestorTrail = [];
       sampleCandidateId = nextSampleCandidateId;
       isConfirmed = false;
@@ -1016,6 +1465,10 @@ export function createListScopeOverlayController(
       };
     },
     revalidateFields(expectedScopeSessionId, fields, baseUrl) {
+      if (hasUrlChanged()) {
+        cancelAndCleanup('navigation');
+        return { ok: false, status: 'stale-context', message: 'url-changed' };
+      }
       if (!scopeSessionId || scopeSessionId !== expectedScopeSessionId || !isConfirmed) {
         return { ok: false, status: 'not-confirmed', message: 'scope-not-confirmed' };
       }
@@ -1023,41 +1476,33 @@ export function createListScopeOverlayController(
       if (scopePurpose !== 'repair') {
         return { ok: false, status: 'repair-scope-mismatch', message: 'expected-repair-scope' };
       }
-      const parent = parentRef?.deref() ?? null;
-      const sampleRoot = sampleRef?.deref() ?? null;
-      if (
-        !parent ||
-        !parent.isConnected ||
-        isNodeExcludedInLiveDom(parent, document.defaultView) ||
-        !sampleRoot ||
-        !sampleRoot.isConnected ||
-        sampleRoot.parentElement !== parent ||
-        isNodeExcludedInLiveDom(sampleRoot, document.defaultView) ||
-        !sampleCandidateId ||
-        !confirmedCandidateIds.has(sampleCandidateId)
-      ) {
-        return { ok: false, status: 'not-confirmed', message: 'sample-invalid-or-unconfirmed' };
+      const sampleCheck = validateConfirmedSample();
+      if (!sampleCheck.ok) {
+        return { ok: false, status: 'not-confirmed', message: sampleCheck.reason };
       }
       return {
         ok: true,
         status: 'validated',
         scopeSessionId,
-        results: revalidateListFieldRules(sampleRoot, fields, baseUrl),
+        results: revalidateListFieldRules(sampleCheck.sample, fields, baseUrl),
       };
     },
     buildContainerRule(expectedScopeSessionId) {
+      if (hasUrlChanged()) {
+        cancelAndCleanup('navigation');
+        return { ok: false, status: 'stale-context', message: 'url-changed' };
+      }
       if (!scopeSessionId || scopeSessionId !== expectedScopeSessionId || !isConfirmed) {
         return { ok: false, status: 'not-confirmed' };
       }
       if (scopePurpose === 'template') {
         return { ok: false, status: 'template-scope-mismatch' };
       }
-      const parent = parentRef?.deref() ?? null;
-      const sample = sampleRef?.deref() ?? null;
-      if (!parent || !sample) {
-        return { ok: false, status: 'target-excluded' };
+      const sampleCheck = validateConfirmedSample();
+      if (!sampleCheck.ok) {
+        return { ok: false, status: 'not-confirmed', message: sampleCheck.reason };
       }
-      return buildDurableContainerRule(parent, sample, document);
+      return buildDurableContainerRule(sampleCheck.parent, sampleCheck.sample, document);
     },
     extractRowsForTemplate(
       expectedScopeSessionId,
@@ -1067,6 +1512,10 @@ export function createListScopeOverlayController(
       baseUrl,
       pageTitle,
     ) {
+      if (hasUrlChanged()) {
+        cancelAndCleanup('navigation');
+        return { ok: false, status: 'stale-context', message: 'url-changed' };
+      }
       if (!scopeSessionId || scopeSessionId !== expectedScopeSessionId || !isConfirmed) {
         return { ok: false, status: 'not-confirmed', message: 'scope-not-confirmed' };
       }
@@ -1106,6 +1555,17 @@ export function createListScopeOverlayController(
       }
 
       const win = document.defaultView;
+      const confirmedTargets: Array<{ candidateId: string; tracked: TrackedCandidate }> = [];
+      for (const cid of requestedIds) {
+        if (!confirmedCandidateIds.has(cid)) {
+          continue;
+        }
+        const tracked = trackedCandidates.get(cid);
+        if (tracked) {
+          confirmedTargets.push({ candidateId: cid, tracked });
+        }
+      }
+      const driftIssues = evaluateTargetDrift(confirmedTargets, parent, win);
       const rowTargets: ListRowTarget[] = [];
       for (let i = 0; i < requestedIds.length; i += 1) {
         const cid = requestedIds[i]!;
@@ -1113,18 +1573,15 @@ export function createListScopeOverlayController(
           rowTargets.push({ rowId: cid, index: i, element: null, issue: 'unconfirmed' });
           continue;
         }
+        const issue = driftIssues.get(cid);
+        if (issue) {
+          rowTargets.push({ rowId: cid, index: i, element: null, issue });
+          continue;
+        }
         const tracked = trackedCandidates.get(cid);
         const el = tracked?.ref.deref() ?? null;
         if (!tracked || !el || !el.isConnected) {
           rowTargets.push({ rowId: cid, index: i, element: null, issue: 'removed' });
-          continue;
-        }
-        if (el.parentElement !== parent) {
-          rowTargets.push({ rowId: cid, index: i, element: null, issue: 'moved' });
-          continue;
-        }
-        if (isNodeExcludedInLiveDom(el, win)) {
-          rowTargets.push({ rowId: cid, index: i, element: null, issue: 'hidden' });
           continue;
         }
         rowTargets.push({ rowId: cid, index: i, element: el });

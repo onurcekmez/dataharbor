@@ -23,6 +23,7 @@ import { classifyTabUrl } from '../permissions';
 import {
   toSerializableContext,
   buildInjectionTarget,
+  verifyLiveDocumentContext,
 } from './injection';
 
 export async function runBuildListContainerRuleOnTab(
@@ -74,6 +75,16 @@ export async function runBuildListContainerRuleOnTab(
       },
       args: [scopeSessionId, context.pageUrl],
     });
+    const injectionDoc = (
+      dispatch as (chrome.scripting.InjectionResult<unknown> & { documentId?: string }) | undefined
+    )?.documentId;
+    if (context.documentId && injectionDoc && injectionDoc !== context.documentId) {
+      return { ok: false, status: 'stale-context', message: 'document-changed' };
+    }
+    const postCheck = await verifyLiveDocumentContext(context);
+    if (!postCheck.matches) {
+      return { ok: false, status: 'stale-context', message: postCheck.reason };
+    }
     const raw = dispatch?.result;
     if (!raw || typeof raw !== 'object') {
       return { ok: false, status: 'error', message: 'empty-result' };
@@ -185,6 +196,49 @@ export async function runDetectListForRepairOnTab(
       },
       args: [serializableRule, toSerializableContext(context), messages],
     });
+    const injectionDoc = (
+      dispatch as (chrome.scripting.InjectionResult<unknown> & { documentId?: string }) | undefined
+    )?.documentId;
+    const clearCreatedScope = async () => {
+      await chrome.scripting
+        .executeScript({
+          target,
+          func: (ctx: ReturnType<typeof toSerializableContext>) => {
+            if (window.location.href !== ctx.pageUrl) {
+              return;
+            }
+            const listApi = (globalThis as Record<string, unknown>).__DATAHARBOR_LIST__ as
+              | { clear?: (expected?: { requestId?: string; sessionGen?: number; documentId?: string }) => unknown }
+              | undefined;
+            listApi?.clear?.({
+              requestId: ctx.requestId,
+              sessionGen: ctx.sessionGen,
+              documentId: ctx.documentId ?? undefined,
+            });
+          },
+          args: [toSerializableContext(context)],
+        })
+        .catch(() => {
+          // Original document may already be closed.
+        });
+    };
+    if (context.documentId && injectionDoc && injectionDoc !== context.documentId) {
+      await clearCreatedScope();
+      return ListScopeResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        message: 'document-changed',
+      });
+    }
+    const postCheck = await verifyLiveDocumentContext(context);
+    if (!postCheck.matches) {
+      await clearCreatedScope();
+      return ListScopeResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        message: postCheck.reason,
+      });
+    }
     const raw = dispatch?.result;
     if (!raw || typeof raw !== 'object') {
       return ListScopeResponseSchema.parse({ ok: false, status: 'error', message: 'empty-result' });
@@ -305,6 +359,24 @@ export async function runRevalidateListTemplateFieldsOnTab(
       },
       args: [scopeSessionId, serializableFields, context.pageUrl],
     });
+    const injectionDoc = (
+      dispatch as (chrome.scripting.InjectionResult<unknown> & { documentId?: string }) | undefined
+    )?.documentId;
+    if (context.documentId && injectionDoc && injectionDoc !== context.documentId) {
+      return RevalidateListTemplateFieldsResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        message: 'document-changed',
+      });
+    }
+    const postCheck = await verifyLiveDocumentContext(context);
+    if (!postCheck.matches) {
+      return RevalidateListTemplateFieldsResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        message: postCheck.reason,
+      });
+    }
     const raw = dispatch?.result;
     if (!raw || typeof raw !== 'object') {
       return RevalidateListTemplateFieldsResponseSchema.parse({
@@ -452,6 +524,49 @@ export async function runDetectListWithTemplateOnTab(
         messages,
       ],
     });
+    const injectionDoc = (
+      dispatch as (chrome.scripting.InjectionResult<unknown> & { documentId?: string }) | undefined
+    )?.documentId;
+    const clearCreatedScope = async () => {
+      await chrome.scripting
+        .executeScript({
+          target,
+          func: (ctx: ReturnType<typeof toSerializableContext>) => {
+            if (window.location.href !== ctx.pageUrl) {
+              return;
+            }
+            const listApi = (globalThis as Record<string, unknown>).__DATAHARBOR_LIST__ as
+              | { clear?: (expected?: { requestId?: string; sessionGen?: number; documentId?: string }) => unknown }
+              | undefined;
+            listApi?.clear?.({
+              requestId: ctx.requestId,
+              sessionGen: ctx.sessionGen,
+              documentId: ctx.documentId ?? undefined,
+            });
+          },
+          args: [toSerializableContext(context)],
+        })
+        .catch(() => {
+          // Original document may already be closed.
+        });
+    };
+    if (context.documentId && injectionDoc && injectionDoc !== context.documentId) {
+      await clearCreatedScope();
+      return ListScopeResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        message: 'document-changed',
+      });
+    }
+    const postCheck = await verifyLiveDocumentContext(context);
+    if (!postCheck.matches) {
+      await clearCreatedScope();
+      return ListScopeResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        message: postCheck.reason,
+      });
+    }
     const raw = dispatch?.result;
     if (!raw || typeof raw !== 'object') {
       return ListScopeResponseSchema.parse({ ok: false, status: 'error', message: 'empty-result' });
@@ -649,20 +764,23 @@ export async function runExtractListWithTemplateOnTab(
       ],
     });
 
-    const postTab = await chrome.tabs.get(context.tabId).catch(() => null);
-    const postCheck = postTab
-      ? checkContextMatch(context, {
-          tabId: postTab.id ?? -1,
-          frameId: context.frameId,
-          documentId: context.documentId,
-          pageUrl: postTab.url ?? '',
-        })
-      : { matches: false as const, reason: 'tab-changed' as const };
-    if (!postTab || !postTab.active || !postCheck.matches) {
+    const injectionDoc = (
+      dispatch as (chrome.scripting.InjectionResult<unknown> & { documentId?: string }) | undefined
+    )?.documentId;
+    if (context.documentId && injectionDoc && injectionDoc !== context.documentId) {
       return ExtractListRowsResponseSchema.parse({
         ok: false,
         status: 'stale-context',
-        message: !postTab || !postTab.active ? 'tab-changed' : postCheck.matches ? 'tab-changed' : postCheck.reason,
+        message: 'document-changed',
+      });
+    }
+
+    const postCheck = await verifyLiveDocumentContext(context);
+    if (!postCheck.matches) {
+      return ExtractListRowsResponseSchema.parse({
+        ok: false,
+        status: 'stale-context',
+        message: postCheck.reason,
       });
     }
 

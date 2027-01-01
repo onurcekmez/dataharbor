@@ -530,10 +530,11 @@ describe('relative selector engine and list extraction', () => {
     expect(dupField.status).toBe('error');
 
     // Duplicate candidate IDs in controller extractRows must also fail explicitly.
+    // Use r2 (within bounded fingerprint limits) because oversized r1 intentionally fails closed.
     const dupCtrl = createListScopeOverlayController({ onCancel: vi.fn() });
-    const det = dupCtrl.detect(r1!, makeToken('dup-ctrl'));
+    const det = dupCtrl.detect(r2!, makeToken('dup-ctrl'));
     const cid = det.snapshot!.sampleCandidateId;
-    dupCtrl.revalidate(det.snapshot!.scopeSessionId, [cid], true);
+    expect(dupCtrl.revalidate(det.snapshot!.scopeSessionId, [cid], true).ok).toBe(true);
     const dupCtrlRes = dupCtrl.extractRows(
       det.snapshot!.scopeSessionId,
       [cid, cid],

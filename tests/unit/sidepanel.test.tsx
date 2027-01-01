@@ -3,6 +3,7 @@ import { act } from 'react';
 import ReactDOM from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../entrypoints/sidepanel/App';
+import { computeListBatchDraft } from '../../src/ui/ListScopeView';
 import { initI18n } from '../../src/i18n';
 
 interface MockChrome {
@@ -22,6 +23,7 @@ interface MockChrome {
 
 let mockChrome: MockChrome;
 let activatedListeners: Array<() => void>;
+let updatedListeners: Array<(tabId: number, changeInfo: { url?: string; status?: string }) => void>;
 let runtimeListeners: Array<(msg: unknown) => void>;
 let container: HTMLDivElement;
 let root: ReactDOM.Root;
@@ -30,6 +32,7 @@ beforeEach(async () => {
   (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
   await initI18n('en');
   activatedListeners = [];
+  updatedListeners = [];
   runtimeListeners = [];
 
   mockChrome = {
@@ -46,7 +49,12 @@ beforeEach(async () => {
         addListener: vi.fn((cb: () => void) => activatedListeners.push(cb)),
         removeListener: vi.fn(),
       },
-      onUpdated: { addListener: vi.fn(), removeListener: vi.fn() },
+      onUpdated: {
+        addListener: vi.fn((cb: (tabId: number, changeInfo: { url?: string; status?: string }) => void) =>
+          updatedListeners.push(cb),
+        ),
+        removeListener: vi.fn(),
+      },
     },
     storage: {
       local: { get: vi.fn(async () => ({})), set: vi.fn(async () => undefined) },
@@ -7533,5 +7541,947 @@ describe('Quick Capture side panel UI', () => {
     await flushPromises();
     expect(releasedRefs).toContain('ref-tpl-leak');
     expect(getButton('Save changes').disabled).toBe(true);
+  });
+
+  it('skips replaced rows from saveable list batches and renders localized EN/TR labels', () => {
+    const draft = computeListBatchDraft({
+      scopeSessionId: 'lscope-1',
+      pageTitle: 'SPA',
+      sanitizedUrl: 'https://example.com/jobs',
+      fields: [
+        { id: 'f-1', name: 'Title', extractionType: 'visible-text', dataType: 'text' },
+      ],
+      rows: [
+        {
+          rowId: 'lc-1',
+          index: 0,
+          status: 'ok',
+          cells: [
+            {
+              fieldId: 'f-1',
+              name: 'Title',
+              extractionType: 'visible-text',
+              dataType: 'text',
+              status: 'ok',
+              matchCount: 1,
+              value: 'Engineer',
+              rawValue: null,
+              warnings: [],
+            },
+          ],
+        },
+        {
+          rowId: 'lc-2',
+          index: 1,
+          status: 'replaced',
+          cells: [
+            {
+              fieldId: 'f-1',
+              name: 'Title',
+              extractionType: 'visible-text',
+              dataType: 'text',
+              status: 'missing',
+              matchCount: 0,
+              value: null,
+              rawValue: null,
+              warnings: ['row-replaced'],
+            },
+          ],
+        },
+      ],
+      confirmedCount: 2,
+      extractedRowCount: 1,
+      skippedRowCount: 1,
+      missingCellCount: 1,
+      errorCellCount: 0,
+      totalChars: 8,
+      maxTotalChars: 100000,
+      maxFieldChars: 10000,
+      truncated: false,
+      warnings: [],
+      extractedAt: '2027-01-01T00:00:00.000Z',
+    });
+    expect(draft.saveableRows).toHaveLength(1);
+    expect(draft.saveableRows[0]!.rowIndex).toBe(0);
+    expect(draft.skippedStatusCount).toBe(1);
+    expect(draft.skippedCount).toBe(1);
+    expect(draft.isPartial).toBe(true);
+  });
+
+  it('invalidates confirmed list scope on SPA A->B->A tab URL updates, rejects stale extraction responses, and preserves failed preview state on container-mismatch', async () => {
+    const baseCtx = {
+      tabId: 12,
+      frameId: 0,
+      documentId: 'doc-spa-1',
+      pageUrl: 'https://example.com/jobs',
+      requestId: 'req-spa-1',
+      sessionGen: 1,
+    };
+    const clearedContexts: unknown[] = [];
+    let resolveDelayedExtract: ((val: unknown) => void) | null = null;
+    let templateExtractCount = 0;
+
+    const listTpl = {
+      id: 'tpl-spa-list',
+      schemaVersion: 1,
+      revision: 1,
+      name: 'SPA Jobs',
+      normalizedKey: 'list|https://example.com||spa jobs',
+      mode: 'list' as const,
+      siteRule: { origin: 'https://example.com' },
+      listContainer: {
+        selector: 'section.jobs',
+        strategy: 'class' as const,
+        itemTag: 'article',
+        itemStableClasses: ['job-card'],
+        sampleProfile: {
+          tagName: 'ARTICLE',
+          childTagCounts: [['H3', 1]] as Array<[string, number]>,
+          maxDepth: 2,
+          tableRow: null,
+        },
+        warnings: [],
+      },
+      fields: [
+        {
+          id: 'f-title',
+          name: 'Title',
+          selector: 'h3.title',
+          strategy: 'class' as const,
+          extractionType: 'visible-text' as const,
+          dataType: 'text' as const,
+          positionalChecks: [],
+          warnings: [],
+        },
+      ],
+      createdAt: '2027-01-01T00:00:00.000Z',
+      updatedAt: '2027-01-01T00:00:00.000Z',
+    };
+
+    mockChrome.runtime.sendMessage.mockImplementation((msg: { type: string; requestId?: string; sessionGen?: number; context?: unknown; confirmAndClearOverlay?: boolean }) => {
+      if (msg.type === 'GET_ACTIVE_CONTEXT') {
+        return Promise.resolve({
+          status: 'ready',
+          tabId: baseCtx.tabId,
+          frameId: 0,
+          documentId: baseCtx.documentId,
+          pageUrl: baseCtx.pageUrl,
+          sanitizedUrl: baseCtx.pageUrl,
+          origin: 'https://example.com',
+          requestId: msg.requestId,
+          sessionGen: msg.sessionGen,
+        });
+      }
+      if (msg.type === 'LIST_DATASETS') return Promise.resolve({ ok: true, datasets: [] });
+      if (msg.type === 'LIST_TEMPLATES') return Promise.resolve({ ok: true, templates: [listTpl] });
+      if (msg.type === 'CLEAR_LIST_OVERLAY') {
+        clearedContexts.push(msg.context);
+        return Promise.resolve({ ok: true, status: 'cleared' });
+      }
+      if (msg.type === 'DETECT_LIST_WITH_TEMPLATE') {
+        return Promise.resolve({
+          ok: true,
+          status: 'detected',
+          snapshot: {
+            scopeSessionId: 'lscope-spa-1',
+            parentSelector: 'section.jobs',
+            parentTag: 'section',
+            itemTag: 'article',
+            sampleCandidateId: 'lc-1',
+            candidates: [
+              {
+                candidateId: 'lc-1',
+                index: 0,
+                tagName: 'article',
+                textPreview: 'Job A',
+                matchStatus: 'matched',
+                included: true,
+                score: 1,
+              },
+            ],
+            candidateCount: 1,
+            includedCount: 1,
+            ambiguousCount: 0,
+            hiddenSkippedCount: 0,
+            scannedSiblingCount: 1,
+            truncated: false,
+            scanLimitReason: null,
+            maxCandidates: 100,
+            maxSiblingsScanned: 500,
+            canStepUp: false,
+            canStepDown: false,
+            warnings: [],
+            purpose: 'template',
+            templateId: listTpl.id,
+            templateRevision: listTpl.revision,
+          },
+        });
+      }
+      if (msg.type === 'REVALIDATE_LIST_SCOPE') {
+        return Promise.resolve({
+          ok: true,
+          status: 'validated',
+          snapshot: {
+            scopeSessionId: 'lscope-spa-1',
+            parentSelector: 'section.jobs',
+            parentTag: 'section',
+            itemTag: 'article',
+            sampleCandidateId: 'lc-1',
+            candidates: [
+              {
+                candidateId: 'lc-1',
+                index: 0,
+                tagName: 'article',
+                textPreview: 'Job A',
+                matchStatus: 'matched',
+                included: true,
+                score: 1,
+              },
+            ],
+            candidateCount: 1,
+            includedCount: 1,
+            ambiguousCount: 0,
+            hiddenSkippedCount: 0,
+            scannedSiblingCount: 1,
+            truncated: false,
+            scanLimitReason: null,
+            maxCandidates: 100,
+            maxSiblingsScanned: 500,
+            canStepUp: false,
+            canStepDown: false,
+            warnings: [],
+            purpose: 'template',
+            templateId: listTpl.id,
+            templateRevision: listTpl.revision,
+          },
+        });
+      }
+      if (msg.type === 'EXTRACT_LIST_WITH_TEMPLATE') {
+        templateExtractCount += 1;
+        if (templateExtractCount === 1) {
+          return new Promise((resolve) => {
+            resolveDelayedExtract = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: false,
+          status: 'container-mismatch',
+          message: 'container-structure-mismatch',
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+
+    // Switch to List mode, select & apply template, confirm scope.
+    act(() => {
+      getButton('List').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Select').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Detect items').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Confirm scope (1)').click();
+    });
+    await flushPromises();
+
+    // Start extraction, then fire observed A -> B -> A SPA navigation before it resolves.
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    expect(resolveDelayedExtract).not.toBeNull();
+    act(() => {
+      updatedListeners.forEach((cb) => cb(12, { url: 'https://example.com/other' }));
+      updatedListeners.forEach((cb) => cb(12, { url: 'https://example.com/jobs' }));
+    });
+    await flushPromises();
+    expect(clearedContexts.length).toBeGreaterThanOrEqual(1);
+    expect(getButton('Extract preview').disabled).toBe(true);
+
+    // Late response from pre-navigation extraction must be ignored (no preview rendered).
+    await act(async () => {
+      resolveDelayedExtract!({
+        ok: true,
+        status: 'extracted',
+        snapshot: {
+          scopeSessionId: 'lscope-spa-1',
+          pageTitle: 'Old SPA Page',
+          sanitizedUrl: 'https://example.com/jobs',
+          fields: [
+            { id: 'f-title', name: 'Title', extractionType: 'visible-text', dataType: 'text' },
+          ],
+          rows: [
+            {
+              rowId: 'lc-1',
+              index: 0,
+              status: 'ok',
+              cells: [
+                {
+                  fieldId: 'f-title',
+                  name: 'Title',
+                  extractionType: 'visible-text',
+                  dataType: 'text',
+                  status: 'ok',
+                  matchCount: 1,
+                  value: 'Stale Pre-Nav Job',
+                  rawValue: null,
+                  warnings: [],
+                },
+              ],
+            },
+          ],
+          confirmedCount: 1,
+          extractedRowCount: 1,
+          skippedRowCount: 0,
+          missingCellCount: 0,
+          errorCellCount: 0,
+          totalChars: 17,
+          maxTotalChars: 100000,
+          maxFieldChars: 10000,
+          truncated: false,
+          warnings: [],
+          extractedAt: '2027-01-01T00:00:00.000Z',
+          template: {
+            templateId: listTpl.id,
+            templateRevision: listTpl.revision,
+            templateName: listTpl.name,
+          },
+        },
+      });
+    });
+    await flushPromises();
+    expect(container.textContent).not.toContain('Stale Pre-Nav Job');
+
+    // Refresh context, re-detect, confirm, then return container-mismatch -> must invalidate scope and show error.
+    await act(async () => {
+      getButton('Refresh context').click();
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Detect items').click();
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Confirm scope (1)').click();
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    await flushPromises();
+
+    expect(container.textContent).toContain('list container changed');
+    expect(getButton('Extract preview').disabled).toBe(true);
+    expect(container.querySelector('section[aria-labelledby="dh-list-preview-heading"]')).toBeNull();
+  });
+
+  it('disables Confirm scope and displays EN/TR guidance when the original sample is excluded in manual List mode (LST-05)', async () => {
+    const manualSnapshot = {
+      scopeSessionId: 'lscope-sample-guard',
+      parentSelector: 'section.jobs',
+      parentTag: 'section',
+      itemTag: 'article',
+      sampleCandidateId: 'lc-sample',
+      candidates: [
+        {
+          candidateId: 'lc-sample',
+          index: 0,
+          tagName: 'article',
+          textPreview: 'Alpha',
+          matchStatus: 'matched' as const,
+          included: true,
+          score: 1,
+        },
+        {
+          candidateId: 'lc-other',
+          index: 1,
+          tagName: 'article',
+          textPreview: 'Beta',
+          matchStatus: 'matched' as const,
+          included: true,
+          score: 1,
+        },
+      ],
+      candidateCount: 2,
+      includedCount: 2,
+      ambiguousCount: 0,
+      hiddenSkippedCount: 0,
+      scannedSiblingCount: 2,
+      truncated: false,
+      scanLimitReason: null,
+      maxCandidates: 100,
+      maxSiblingsScanned: 500,
+      canStepUp: false,
+      canStepDown: false,
+      warnings: [],
+      purpose: 'manual' as const,
+    };
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; context?: unknown; excludedIds?: string[] }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: 19,
+            frameId: 0,
+            documentId: 'doc-19',
+            pageUrl: 'https://example.com/jobs',
+            sanitizedUrl: 'https://example.com/jobs',
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') return Promise.resolve({ ok: true, datasets: [] });
+        if (msg.type === 'LIST_TEMPLATES') return Promise.resolve({ ok: true, templates: [] });
+        if (msg.type === 'START_SELECTION') {
+          return Promise.resolve({ ok: true, status: 'active', context: msg.context });
+        }
+        if (msg.type === 'DETECT_LIST_SCOPE') {
+          return Promise.resolve({ ok: true, status: 'detected', snapshot: manualSnapshot });
+        }
+        if (msg.type === 'UPDATE_LIST_INCLUDED' || msg.type === 'UPDATE_LIST_OVERLAY') {
+          const excluded = new Set(msg.excludedIds ?? []);
+          const nextCandidates = manualSnapshot.candidates.map((c) => ({
+            ...c,
+            included: !excluded.has(c.candidateId),
+          }));
+          return Promise.resolve({
+            ok: true,
+            status: 'updated',
+            snapshot: {
+              ...manualSnapshot,
+              candidates: nextCandidates,
+              includedCount: nextCandidates.filter((c) => c.included).length,
+            },
+          });
+        }
+        return Promise.resolve({ ok: true });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+    act(() => {
+      getButton('List').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Pick sample item').click();
+    });
+    await flushPromises();
+
+    const startSelCtx = (mockChrome.runtime.sendMessage.mock.calls.find(
+      (c) => (c[0] as { type?: string })?.type === 'START_SELECTION',
+    )?.[0] as { context?: { requestId?: string; sessionGen?: number } } | undefined)?.context;
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: {
+              tabId: 19,
+              frameId: 0,
+              documentId: 'doc-19',
+              pageUrl: 'https://example.com/jobs',
+              requestId: startSelCtx?.requestId ?? '',
+              sessionGen: startSelCtx?.sessionGen ?? 1,
+            },
+            preview: {
+              selectionRefId: 'ref-s1',
+              selector: 'article.job-card',
+              strategy: 'class',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'article',
+              textPreview: 'Alpha',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: 19 }, frameId: 0, documentId: 'doc-19' },
+        ),
+      );
+    });
+    await flushPromises();
+
+    expect(getButton('Confirm scope (2)').disabled).toBe(false);
+
+    // Uncheck original sample card -> Confirm scope MUST disable and display explicit guidance.
+    const checkboxes = Array.from(container.querySelectorAll('input[type="checkbox"]')) as HTMLInputElement[];
+    expect(checkboxes.length).toBeGreaterThanOrEqual(2);
+    await act(async () => {
+      checkboxes[0]!.click();
+    });
+    await flushPromises();
+
+    expect(getButton('Confirm scope (1)').disabled).toBe(true);
+    expect(container.textContent).toContain('original sample item is excluded');
+    expect(getButton('Reselect sample').disabled).toBe(false);
+
+    // Switch to Turkish and verify localized warning + Reselect sample label.
+    const langSelect = container.querySelector('select[aria-label="Language"]') as HTMLSelectElement;
+    await act(async () => {
+      langSelect.value = 'tr';
+      langSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Örnek öğe hariç tutuldu');
+  });
+
+  it('preserves port, context, confirmed list scope, and fresh Turkish runtime translations across EN<->TR switches', async () => {
+    const disconnect = vi.fn();
+    mockChrome.runtime.connect.mockReturnValue({ disconnect });
+    const ctx = {
+      tabId: 55,
+      frameId: 0,
+      documentId: 'doc-55',
+      pageUrl: 'https://example.com/jobs',
+      requestId: 'req-lang-1',
+      sessionGen: 1,
+    };
+    const confirmedSnap = {
+      scopeSessionId: 'lscope-lang-1',
+      parentSelector: 'section.jobs',
+      parentTag: 'section',
+      itemTag: 'article',
+      sampleCandidateId: 'lc-lang-1',
+      candidates: [
+        {
+          candidateId: 'lc-lang-1',
+          index: 0,
+          tagName: 'article',
+          textPreview: 'Engineer',
+          matchStatus: 'matched' as const,
+          included: true,
+          score: 1,
+        },
+      ],
+      candidateCount: 1,
+      includedCount: 1,
+      ambiguousCount: 0,
+      hiddenSkippedCount: 0,
+      scannedSiblingCount: 1,
+      truncated: false,
+      scanLimitReason: null,
+      maxCandidates: 100,
+      maxSiblingsScanned: 500,
+      canStepUp: false,
+      canStepDown: false,
+      warnings: [],
+      purpose: 'manual' as const,
+    };
+    let getContextCalls = 0;
+    let listDatasetsCalls = 0;
+    let listTemplatesCalls = 0;
+    let lastStartCtx: Record<string, unknown> | null = null;
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: { type: string; requestId?: string; sessionGen?: number; context?: Record<string, unknown> }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          getContextCalls += 1;
+          return Promise.resolve({
+            status: 'ready',
+            tabId: ctx.tabId,
+            frameId: 0,
+            documentId: ctx.documentId,
+            pageUrl: ctx.pageUrl,
+            sanitizedUrl: ctx.pageUrl,
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') {
+          listDatasetsCalls += 1;
+          return Promise.resolve({ ok: true, datasets: [] });
+        }
+        if (msg.type === 'LIST_TEMPLATES') {
+          listTemplatesCalls += 1;
+          return Promise.resolve({ ok: true, templates: [] });
+        }
+        if (msg.type === 'START_SELECTION') {
+          lastStartCtx = msg.context ?? null;
+          return Promise.resolve({ ok: true, status: 'active', context: msg.context });
+        }
+        if (msg.type === 'DETECT_LIST_SCOPE') {
+          return Promise.resolve({ ok: true, status: 'detected', snapshot: confirmedSnap });
+        }
+        if (msg.type === 'REVALIDATE_LIST_SCOPE') {
+          return Promise.resolve({ ok: true, status: 'validated', snapshot: confirmedSnap });
+        }
+        return Promise.resolve({ ok: true });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+    expect(mockChrome.runtime.connect).toHaveBeenCalledTimes(1);
+    expect(getContextCalls).toBe(1);
+    expect(listDatasetsCalls).toBe(1);
+    expect(listTemplatesCalls).toBe(1);
+
+    act(() => {
+      getButton('List').click();
+    });
+    await act(async () => {
+      getButton('Pick sample item').click();
+    });
+    await flushPromises();
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: lastStartCtx,
+            preview: {
+              selectionRefId: 'ref-lang-1',
+              selector: 'article.job-card',
+              strategy: 'class',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'article',
+              textPreview: 'Engineer',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: ctx.tabId }, frameId: 0, documentId: ctx.documentId },
+        ),
+      );
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Confirm scope (1)').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Confirmed 1 visible record');
+
+    // Switch EN -> TR -> EN -> TR; port, context, and confirmed scope must stay completely intact.
+    const switchLang = async (next: 'en' | 'tr', ariaLabel: string) => {
+      const select = container.querySelector(`select[aria-label="${ariaLabel}"]`) as HTMLSelectElement;
+      await act(async () => {
+        select.value = next;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await flushPromises();
+    };
+    await switchLang('tr', 'Language');
+    expect(container.textContent).toContain('1 görünür kayıt onaylandı');
+    await switchLang('en', 'Dil');
+    expect(container.textContent).toContain('Confirmed 1 visible record');
+    await switchLang('tr', 'Language');
+    expect(container.textContent).toContain('1 görünür kayıt onaylandı');
+
+    expect(mockChrome.runtime.connect).toHaveBeenCalledTimes(1);
+    expect(disconnect).not.toHaveBeenCalled();
+    expect(getContextCalls).toBe(1);
+    expect(listDatasetsCalls).toBe(1);
+    expect(listTemplatesCalls).toBe(1);
+    expect(container.textContent).not.toContain('Sayfa değişti');
+
+    // Runtime lease-expired event while in Turkish must use FRESH Turkish translation (no stale EN closure).
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'LIST_OVERLAY_CANCELLED',
+            context: lastStartCtx,
+            reason: 'lease-expired',
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: ctx.tabId }, frameId: 0, documentId: ctx.documentId },
+        ),
+      );
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('zaman aşımına uğradı');
+  });
+
+  it('marks existing list preview stale when re-extraction fails with error, malformed payload, or rejection (LST-05)', async () => {
+    const ctx = {
+      tabId: 66,
+      frameId: 0,
+      documentId: 'doc-66',
+      pageUrl: 'https://example.com/items',
+      requestId: 'req-fail-stale',
+      sessionGen: 1,
+    };
+    const snap = {
+      scopeSessionId: 'lscope-fail-1',
+      parentSelector: 'section.items',
+      parentTag: 'section',
+      itemTag: 'article',
+      sampleCandidateId: 'lc-fail-1',
+      candidates: [
+        {
+          candidateId: 'lc-fail-1',
+          index: 0,
+          tagName: 'article',
+          textPreview: 'Alpha',
+          matchStatus: 'matched' as const,
+          included: true,
+          score: 1,
+        },
+      ],
+      candidateCount: 1,
+      includedCount: 1,
+      ambiguousCount: 0,
+      hiddenSkippedCount: 0,
+      scannedSiblingCount: 1,
+      truncated: false,
+      scanLimitReason: null,
+      maxCandidates: 100,
+      maxSiblingsScanned: 500,
+      canStepUp: false,
+      canStepDown: false,
+      warnings: [],
+      purpose: 'manual' as const,
+    };
+    let lastStartCtx: Record<string, unknown> | null = null;
+    let extractCall = 0;
+
+    mockChrome.runtime.sendMessage.mockImplementation(
+      (msg: {
+        type: string;
+        requestId?: string;
+        sessionGen?: number;
+        context?: Record<string, unknown>;
+        fields?: Array<{ id: string; name: string; extractionType: string; dataType: string }>;
+      }) => {
+        if (msg.type === 'GET_ACTIVE_CONTEXT') {
+          return Promise.resolve({
+            status: 'ready',
+            tabId: ctx.tabId,
+            frameId: 0,
+            documentId: ctx.documentId,
+            pageUrl: ctx.pageUrl,
+            sanitizedUrl: ctx.pageUrl,
+            origin: 'https://example.com',
+            requestId: msg.requestId,
+            sessionGen: msg.sessionGen,
+          });
+        }
+        if (msg.type === 'LIST_DATASETS') return Promise.resolve({ ok: true, datasets: [] });
+        if (msg.type === 'LIST_TEMPLATES') return Promise.resolve({ ok: true, templates: [] });
+        if (msg.type === 'START_SELECTION') {
+          lastStartCtx = msg.context ?? null;
+          return Promise.resolve({ ok: true, status: 'active', context: msg.context });
+        }
+        if (msg.type === 'DETECT_LIST_SCOPE') {
+          return Promise.resolve({ ok: true, status: 'detected', snapshot: snap });
+        }
+        if (msg.type === 'REVALIDATE_LIST_SCOPE') {
+          return Promise.resolve({ ok: true, status: 'validated', snapshot: snap });
+        }
+        if (msg.type === 'RESOLVE_LIST_FIELD') {
+          return Promise.resolve({
+            ok: true,
+            status: 'selected',
+            selector: 'span.title',
+            strategy: 'class',
+            tagName: 'span',
+            textPreview: 'Alpha',
+            linkUrl: null,
+            imageUrl: null,
+            warnings: [],
+            positionalChecks: [],
+          });
+        }
+        if (msg.type === 'EXTRACT_LIST_ROWS') {
+          extractCall += 1;
+          if (extractCall === 1) {
+            const f = msg.fields![0]!;
+            return Promise.resolve({
+              ok: true,
+              status: 'extracted',
+              snapshot: {
+                scopeSessionId: snap.scopeSessionId,
+                pageTitle: 'Items',
+                sanitizedUrl: ctx.pageUrl,
+                fields: [{ id: f.id, name: f.name, extractionType: f.extractionType, dataType: f.dataType }],
+                rows: [
+                  {
+                    rowId: 'lc-fail-1',
+                    index: 0,
+                    status: 'ok',
+                    cells: [
+                      {
+                        fieldId: f.id,
+                        name: f.name,
+                        extractionType: f.extractionType,
+                        dataType: f.dataType,
+                        status: 'ok',
+                        matchCount: 1,
+                        value: 'Alpha',
+                        rawValue: null,
+                        warnings: [],
+                      },
+                    ],
+                  },
+                ],
+                confirmedCount: 1,
+                extractedRowCount: 1,
+                skippedRowCount: 0,
+                missingCellCount: 0,
+                errorCellCount: 0,
+                totalChars: 5,
+                maxTotalChars: 100000,
+                maxFieldChars: 10000,
+                truncated: false,
+                warnings: [],
+                extractedAt: '2027-01-01T00:00:00.000Z',
+              },
+            });
+          }
+          if (extractCall === 2) {
+            return Promise.resolve({ ok: false, status: 'error', message: 'schema-mismatch' });
+          }
+          if (extractCall === 3) {
+            return Promise.resolve({ bogus: true });
+          }
+          return Promise.reject(new Error('ipc-failed'));
+        }
+        return Promise.resolve({ ok: true });
+      },
+    );
+
+    await act(async () => {
+      root.render(React.createElement(App, { initialLocale: 'en' }));
+    });
+    await flushPromises();
+    act(() => {
+      getButton('List').click();
+    });
+    await act(async () => {
+      getButton('Pick sample item').click();
+    });
+    await flushPromises();
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: lastStartCtx,
+            preview: {
+              selectionRefId: 'ref-fail-sample',
+              selector: 'article.item',
+              strategy: 'class',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'article',
+              textPreview: 'Alpha',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: ctx.tabId }, frameId: 0, documentId: ctx.documentId },
+        ),
+      );
+    });
+    await flushPromises();
+    await act(async () => {
+      getButton('Confirm scope (1)').click();
+    });
+    await flushPromises();
+    act(() => {
+      getButton('Add field').click();
+    });
+    await act(async () => {
+      getButton('Pick element').click();
+    });
+    await flushPromises();
+    await act(async () => {
+      runtimeListeners.forEach((cb) =>
+        cb(
+          {
+            type: 'ELEMENT_SELECTED',
+            context: lastStartCtx,
+            preview: {
+              selectionRefId: 'ref-fail-field',
+              selector: 'span.title',
+              strategy: 'class',
+              status: 'unique',
+              matchCount: 1,
+              matchesTarget: true,
+              tagName: 'span',
+              textPreview: 'Alpha',
+              linkUrl: null,
+              imageUrl: null,
+              warnings: [],
+            },
+          },
+          // @ts-expect-error mock sender
+          { tab: { id: ctx.tabId }, frameId: 0, documentId: ctx.documentId },
+        ),
+      );
+    });
+    await flushPromises();
+
+    // First extraction succeeds cleanly without stale confirmation requirement.
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    await flushPromises();
+    const dsNameInput = container.querySelector('input[placeholder*="Jobs"]') as HTMLInputElement;
+    if (dsNameInput) {
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(dsNameInput, 'Items');
+        dsNameInput.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    }
+    expect(container.textContent).toContain('Alpha');
+    expect(container.textContent).not.toContain('Page or scope changed — I confirm saving');
+    expect(container.textContent).not.toContain('The live list scope ended, but your reviewed row preview is preserved.');
+
+    // Second extraction returns status:'error' -> error shown, preview marked stale, Check duplicates disabled!
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Could not extract list rows.');
+    expect(container.textContent).toContain('Page or scope changed — I confirm saving');
+    expect(getButton('Check duplicates').disabled).toBe(true);
+
+    // Third extraction returns malformed payload -> still stale & error.
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Could not extract list rows.');
+    expect(container.textContent).toContain('Page or scope changed — I confirm saving');
+    expect(getButton('Check duplicates').disabled).toBe(true);
+
+    // Fourth extraction rejects -> still stale & error.
+    await act(async () => {
+      getButton('Extract preview').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('Could not extract list rows.');
+    expect(container.textContent).toContain('Page or scope changed — I confirm saving');
+    expect(getButton('Check duplicates').disabled).toBe(true);
   });
 });

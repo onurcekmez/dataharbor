@@ -1,5 +1,6 @@
 import {
   ActiveContextPayloadSchema,
+  checkContextMatch,
   type ActiveContextPayload,
   type PageContextToken,
 } from '../../core/contracts/messages';
@@ -90,6 +91,43 @@ export function buildInjectionTarget(context: PageContextToken): InjectionTarget
     return { tabId: context.tabId, documentIds: [context.documentId] };
   }
   return { tabId: context.tabId, frameIds: [context.frameId] };
+}
+
+/**
+ * Probes the live frame WITHOUT pinning `documentIds` so same-URL document replacements,
+ * redirects, and SPA pushState/replaceState URL changes are detected after script execution.
+ */
+export async function verifyLiveDocumentContext(
+  context: PageContextToken,
+): Promise<{ matches: true } | { matches: false; reason: string }> {
+  const postTab = await chrome.tabs.get(context.tabId).catch(() => null);
+  if (!postTab || !postTab.active) {
+    return { matches: false, reason: 'tab-changed' };
+  }
+  if (postTab.url && postTab.url !== context.pageUrl) {
+    return { matches: false, reason: 'url-changed' };
+  }
+  const postProbe = await chrome.scripting
+    .executeScript({
+      target: { tabId: context.tabId, frameIds: [context.frameId] },
+      func: () => ({ href: window.location.href }),
+    })
+    .then((results) => results[0])
+    .catch(() => null);
+  const postProbeDoc = (
+    postProbe as (chrome.scripting.InjectionResult<unknown> & { documentId?: string }) | null
+  )?.documentId;
+  const postProbeHref = postProbe?.result?.href;
+  if (!postProbe || !postProbeHref) {
+    return { matches: false, reason: 'document-changed' };
+  }
+  const check = checkContextMatch(context, {
+    tabId: postTab.id ?? -1,
+    frameId: postProbe.frameId ?? context.frameId,
+    documentId: postProbeDoc,
+    pageUrl: postProbeHref,
+  });
+  return check.matches ? { matches: true } : { matches: false, reason: check.reason };
 }
 
 export async function getTabDocumentId(tabId: number): Promise<string | undefined> {

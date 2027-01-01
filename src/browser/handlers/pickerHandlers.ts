@@ -21,6 +21,7 @@ import { classifyTabUrl } from '../permissions';
 import {
   toSerializableContext,
   buildInjectionTarget,
+  verifyLiveDocumentContext,
 } from './injection';
 
 export async function runPickerOnTab(
@@ -626,42 +627,14 @@ export async function runResolveAdvancedSelectorOnTab(
       });
     }
 
-    const postTab = await chrome.tabs.get(context.tabId).catch(() => null);
-    if (!postTab || !postTab.active) {
+    const postCheck = await verifyLiveDocumentContext(context);
+    if (!postCheck.matches) {
       await releaseCreatedRef();
       return ResolveAdvancedSelectorResponseSchema.parse({
         ok: false,
         status: 'stale-context',
         selector: safeSelector,
-        message: 'tab-changed',
-      });
-    }
-
-    // Probe the live frame without pinning documentIds so same-URL document replacements are caught.
-    const postProbe = await chrome.scripting
-      .executeScript({
-        target: { tabId: context.tabId, frameIds: [context.frameId] },
-        func: () => ({ href: window.location.href }),
-      })
-      .then((results) => results[0])
-      .catch(() => null);
-    const postProbeDoc = (
-      postProbe as (chrome.scripting.InjectionResult<unknown> & { documentId?: string }) | null
-    )?.documentId;
-    const postProbeHref = postProbe?.result?.href;
-    const postCheck = checkContextMatch(context, {
-      tabId: postTab.id ?? -1,
-      frameId: postProbe?.frameId ?? context.frameId,
-      documentId: postProbeDoc,
-      pageUrl: postProbeHref ?? postTab.url ?? '',
-    });
-    if (!postProbe || !postProbeHref || !postCheck.matches) {
-      await releaseCreatedRef();
-      return ResolveAdvancedSelectorResponseSchema.parse({
-        ok: false,
-        status: 'stale-context',
-        selector: safeSelector,
-        message: !postProbe || !postProbeHref ? 'document-changed' : postCheck.matches ? 'tab-changed' : postCheck.reason,
+        message: postCheck.reason,
       });
     }
 

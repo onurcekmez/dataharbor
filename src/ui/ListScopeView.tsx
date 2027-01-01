@@ -63,6 +63,7 @@ export function computeListBatchDraft(snapshot: ListRowsPreviewSnapshot): ListBa
       row.status === 'removed' ||
       row.status === 'hidden' ||
       row.status === 'moved' ||
+      row.status === 'replaced' ||
       row.status === 'unconfirmed'
     ) {
       skippedStatusCount += 1;
@@ -375,6 +376,14 @@ export function ListScopeView({
   const isPickingField = pickingListFieldId !== null;
   const isPickingAny = isPickingSample || isPickingField;
 
+  const sampleCandidateExcluded = Boolean(
+    snapshot &&
+      !snapshot.templateId &&
+      snapshot.sampleCandidateId &&
+      !snapshot.candidates.some(
+        (c) => c.candidateId === snapshot.sampleCandidateId && c.included,
+      ),
+  );
   const canConfirm =
     Boolean(scope) &&
     Boolean(snapshot) &&
@@ -386,6 +395,7 @@ export function ListScopeView({
     !isPickingAny &&
     canInteract &&
     snapshot!.includedCount > 0 &&
+    !sampleCandidateExcluded &&
     (!snapshot!.truncated || scope!.partialScopeConfirmed);
 
   const hasNameIssues = listFields.some((f) => getListFieldNameIssue(listFields, f) !== null);
@@ -447,6 +457,7 @@ export function ListScopeView({
     if (code === 'row-removed') return t('list.issueRemoved');
     if (code === 'row-hidden') return t('list.issueHidden');
     if (code === 'row-moved') return t('list.issueMoved');
+    if (code === 'row-replaced') return t('list.issueReplaced');
     if (code === 'row-unconfirmed') return t('list.issueUnconfirmed');
     return code;
   };
@@ -664,6 +675,18 @@ export function ListScopeView({
             </p>
           )}
 
+          {snapshot.warnings.includes('identity-fingerprint-incomplete') && (
+            <p className="dh-alert dh-alert-warning" role="alert">
+              {t('list.warningFingerprintIncomplete')}
+            </p>
+          )}
+
+          {!scope.isConfirmed && sampleCandidateExcluded && (
+            <p className="dh-alert dh-alert-warning" role="alert">
+              {t('list.sampleExcludedWarning')}
+            </p>
+          )}
+
           <dl className="dh-meta">
             <dt>{t('list.parentLabel')}</dt>
             <dd className="dh-code-block">{snapshot.parentSelector}</dd>
@@ -809,7 +832,9 @@ export function ListScopeView({
                                 ? t('list.issueRemoved')
                                 : candidate.issue === 'hidden'
                                   ? t('list.issueHidden')
-                                  : t('list.issueMoved')}
+                                  : candidate.issue === 'replaced'
+                                    ? t('list.issueReplaced')
+                                    : t('list.issueMoved')}
                             </span>
                           )}
                         </span>

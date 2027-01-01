@@ -248,6 +248,13 @@ export function TemplatesView({
       listRepairScope && listRepairScope.isConfirmed && !listRepairScope.isStale,
     );
     const repairSnap = listRepairScope?.snapshot ?? null;
+    const repairSampleExcluded = Boolean(
+      repairSnap &&
+        repairSnap.sampleCandidateId &&
+        !repairSnap.candidates.some(
+          (c) => c.candidateId === repairSnap.sampleCandidateId && c.included,
+        ),
+    );
     const canConfirmContainer = Boolean(
       compatiblePage &&
         listRepairScope &&
@@ -255,6 +262,7 @@ export function TemplatesView({
         !listRepairScope.isStale &&
         repairSnap &&
         repairSnap.includedCount > 0 &&
+        !repairSampleExcluded &&
         listRepairScope.staleCandidateIds.length === 0 &&
         (!repairSnap.truncated || listRepairScope.partialScopeConfirmed) &&
         !anyBusy &&
@@ -573,6 +581,11 @@ export function TemplatesView({
                     <span>{t('list.partialScopeConfirm')}</span>
                   </label>
                 </>
+              )}
+              {repairSampleExcluded && (
+                <p className="dh-alert dh-alert-warning" role="alert">
+                  {t('list.sampleExcludedWarning')}
+                </p>
               )}
               <div className="dh-actions">
                 <button

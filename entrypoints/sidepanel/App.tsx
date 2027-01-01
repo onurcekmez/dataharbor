@@ -690,6 +690,29 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
     }
   }, [t]);
 
+  const tRef = useRef(t);
+  const invalidateContextRef = useRef(invalidateContext);
+  const refreshContextRef = useRef(refreshContext);
+  const refreshDatasetsRef = useRef(refreshDatasets);
+  const refreshTemplatesRef = useRef(refreshTemplates);
+  const releaseSelectionRefFn = useRef(releaseSelectionRef);
+
+  useEffect(() => {
+    tRef.current = t;
+    invalidateContextRef.current = invalidateContext;
+    refreshContextRef.current = refreshContext;
+    refreshDatasetsRef.current = refreshDatasets;
+    refreshTemplatesRef.current = refreshTemplates;
+    releaseSelectionRefFn.current = releaseSelectionRef;
+  }, [
+    t,
+    invalidateContext,
+    refreshContext,
+    refreshDatasets,
+    refreshTemplates,
+    releaseSelectionRef,
+  ]);
+
   useEffect(() => {
     let port: chrome.runtime.Port | null = null;
     try {
@@ -700,24 +723,24 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       // Safe fallback in environments without connect support.
     }
 
-    void refreshContext();
-    void refreshDatasets();
-    void refreshTemplates();
+    void refreshContextRef.current();
+    void refreshDatasetsRef.current();
+    void refreshTemplatesRef.current();
 
     const handleTabActivated = () => {
-      invalidateContext();
+      invalidateContextRef.current();
     };
 
     const handleTabUpdated = (tabId: number, changeInfo: { url?: string; status?: string }) => {
       if (activeTabIdRef.current === tabId && (changeInfo.url || changeInfo.status === 'loading')) {
-        invalidateContext();
+        invalidateContextRef.current();
       }
     };
 
     const handleRuntimeMessage = (raw: unknown, sender?: chrome.runtime.MessageSender) => {
       const invoked = ActionInvokedEventSchema.safeParse(raw);
       if (invoked.success) {
-        void refreshContext();
+        void refreshContextRef.current();
         return;
       }
 
@@ -757,10 +780,10 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             );
             setListStatus(
               listRowPreviewStateRef.current
-                ? t('listSave.scopeExpiredPreserved')
+                ? tRef.current('listSave.scopeExpiredPreserved')
                 : reason === 'lease-expired'
-                  ? t('list.overlayLeaseExpiredStatus')
-                  : t('list.overlayCancelledStatus'),
+                  ? tRef.current('list.overlayLeaseExpiredStatus')
+                  : tRef.current('list.overlayCancelledStatus'),
             );
           }
         }
@@ -795,7 +818,10 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
               prev ? { ...prev, fieldValidations: {}, validationsOutdated: true } : null,
             );
             if (reason === 'lease-expired') {
-              setTemplateManageFeedback({ kind: 'error', message: t('list.overlayLeaseExpiredStatus') });
+              setTemplateManageFeedback({
+                kind: 'error',
+                message: tRef.current('list.overlayLeaseExpiredStatus'),
+              });
             }
           }
         }
@@ -854,7 +880,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
               isValidPersistedSelector(nextPreview.selector);
 
             // Always release ephemeral picker refs for template repair; only the selector is kept.
-            releaseSelectionRef(nextPreview.selectionRefId, selectedEvent.data.context);
+            releaseSelectionRefFn.current(nextPreview.selectionRefId, selectedEvent.data.context);
 
             if (
               !currentDraft ||
@@ -868,7 +894,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             if (!selectorValid) {
               setTemplateManageFeedback({
                 kind: 'error',
-                message: t('templates.repairRequired'),
+                message: tRef.current('templates.repairRequired'),
               });
               return;
             }
@@ -917,7 +943,10 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           if (owner === 'list-template-container') {
             const sampleRefId = selectedEvent.data.preview.selectionRefId;
             if (!sampleRefId) {
-              setTemplateManageFeedback({ kind: 'error', message: t('list.errorTargetMissing') });
+              setTemplateManageFeedback({
+                kind: 'error',
+                message: tRef.current('list.errorTargetMissing'),
+              });
               return;
             }
             if (
@@ -925,7 +954,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
               !editingListTemplateDraftRef.current ||
               editingListTemplateDraftRef.current.templateId !== repairTemplateId
             ) {
-              releaseSelectionRef(sampleRefId, selectedEvent.data.context);
+              releaseSelectionRefFn.current(sampleRefId, selectedEvent.data.context);
               return;
             }
             void detectListRepairFromSampleRef.current?.(sampleRefId, selectedEvent.data.context);
@@ -936,7 +965,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             const fieldRefId = selectedEvent.data.preview.selectionRefId;
             if (!fieldRefId || !targetListRepairFieldId) {
               if (fieldRefId) {
-                releaseSelectionRef(fieldRefId, selectedEvent.data.context);
+                releaseSelectionRefFn.current(fieldRefId, selectedEvent.data.context);
               }
               return;
             }
@@ -945,7 +974,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
               !editingListTemplateDraftRef.current ||
               editingListTemplateDraftRef.current.templateId !== repairTemplateId
             ) {
-              releaseSelectionRef(fieldRefId, selectedEvent.data.context);
+              releaseSelectionRefFn.current(fieldRefId, selectedEvent.data.context);
               return;
             }
             void resolveListTemplateFieldFromPickRef.current?.(
@@ -959,11 +988,11 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           if (owner === 'list-sample') {
             const sampleRefId = selectedEvent.data.preview.selectionRefId;
             if (!sampleRefId) {
-              setListError(t('list.errorTargetMissing'));
+              setListError(tRef.current('list.errorTargetMissing'));
               return;
             }
             if (activeViewRef.current.tab !== 'extract' || activeViewRef.current.mode !== 'list') {
-              releaseSelectionRef(sampleRefId, selectedEvent.data.context);
+              releaseSelectionRefFn.current(sampleRefId, selectedEvent.data.context);
               return;
             }
             void detectListFromSampleRef.current?.(sampleRefId, selectedEvent.data.context);
@@ -974,12 +1003,12 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             const fieldRefId = selectedEvent.data.preview.selectionRefId;
             if (!fieldRefId || !targetListFieldId) {
               if (fieldRefId) {
-                releaseSelectionRef(fieldRefId, selectedEvent.data.context);
+                releaseSelectionRefFn.current(fieldRefId, selectedEvent.data.context);
               }
               return;
             }
             if (activeViewRef.current.tab !== 'extract' || activeViewRef.current.mode !== 'list') {
-              releaseSelectionRef(fieldRefId, selectedEvent.data.context);
+              releaseSelectionRefFn.current(fieldRefId, selectedEvent.data.context);
               return;
             }
             void resolveListFieldFromPickRef.current?.(
@@ -1020,7 +1049,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
 
             // Release superseded ephemeral ref strictly after the replacement selection succeeds.
             if (previousRefId && previousRefId !== nextRefId) {
-              releaseSelectionRef(previousRefId, previousSourceContext);
+              releaseSelectionRefFn.current(previousRefId, previousSourceContext);
             }
           }
         }
@@ -1059,8 +1088,8 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           setPickerBusy(false);
           const statusMsg =
             cancelledEvent.data.reason === 'lease-expired'
-              ? t('fields.leaseExpiredStatus')
-              : t('fields.cancelledStatus');
+              ? tRef.current('fields.leaseExpiredStatus')
+              : tRef.current('fields.cancelledStatus');
           if (
             owner === 'template-repair' ||
             owner === 'list-template-container' ||
@@ -1088,7 +1117,7 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       chrome.runtime?.onMessage?.removeListener(handleRuntimeMessage);
       port?.disconnect();
     };
-  }, [invalidateContext, refreshContext, refreshDatasets, refreshTemplates, releaseSelectionRef]);
+  }, []);
 
   const handleLanguageChange = async (next: Locale) => {
     setLocale(next);
@@ -4322,7 +4351,18 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       }
       const parsed = ListScopeResponseSchema.safeParse(raw);
       if (!parsed.success || !parsed.data.ok || parsed.data.status !== 'validated' || !parsed.data.snapshot) {
-        if (parsed.success && parsed.data.status === 'stale-candidates' && parsed.data.snapshot) {
+        if (parsed.success && parsed.data.status === 'sample-excluded' && parsed.data.snapshot) {
+          setListRepairScope((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  snapshot: parsed.data.snapshot!,
+                  staleCandidateIds: [],
+                }
+              : null,
+          );
+          setTemplateManageFeedback({ kind: 'error', message: t('list.sampleExcludedWarning') });
+        } else if (parsed.success && parsed.data.status === 'stale-candidates' && parsed.data.snapshot) {
           setListRepairScope((prev) =>
             prev
               ? {
@@ -5483,7 +5523,14 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       ) {
         setListError(t('list.errorTargetMissing'));
       } else if (parsed.success && parsed.data.status === 'stale-context') {
-        setListScope((prev) => (prev ? { ...prev, isStale: true } : null));
+        setListScope((prev) =>
+          prev
+            ? { ...prev, isConfirmed: false, isStale: true, confirmedCount: null, confirmedCandidateIds: [] }
+            : null,
+        );
+        setListRowPreviewState((prev) =>
+          prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+        );
         setListError(t('fields.errorStale'));
       } else {
         setListError(t('list.errorDetectGeneric'));
@@ -5544,7 +5591,14 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             : null,
         );
       } else if (parsed.success && parsed.data.status === 'stale-context') {
-        setListScope((prev) => (prev ? { ...prev, isStale: true } : null));
+        setListScope((prev) =>
+          prev
+            ? { ...prev, isConfirmed: false, isStale: true, confirmedCount: null, confirmedCandidateIds: [] }
+            : null,
+        );
+        setListRowPreviewState((prev) =>
+          prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+        );
         setListError(t('fields.errorStale'));
       }
     } catch {
@@ -5611,6 +5665,17 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
           );
         }
+      } else if (parsed.success && parsed.data.status === 'sample-excluded' && parsed.data.snapshot) {
+        setListScope((prev) =>
+          prev
+            ? {
+                ...prev,
+                snapshot: parsed.data.snapshot!,
+                staleCandidateIds: [],
+              }
+            : null,
+        );
+        setListError(t('list.sampleExcludedWarning'));
       } else if (parsed.success && parsed.data.status === 'stale-candidates' && parsed.data.snapshot) {
         setListScope((prev) =>
           prev
@@ -5622,7 +5687,14 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             : null,
         );
       } else if (parsed.success && parsed.data.status === 'stale-context') {
-        setListScope((prev) => (prev ? { ...prev, isStale: true } : null));
+        setListScope((prev) =>
+          prev
+            ? { ...prev, isConfirmed: false, isStale: true, confirmedCount: null, confirmedCandidateIds: [] }
+            : null,
+        );
+        setListRowPreviewState((prev) =>
+          prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+        );
         setListError(t('fields.errorStale'));
       } else {
         setListError(t('list.errorDetectGeneric'));
@@ -6010,6 +6082,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
         }
         const parsed = ExtractListRowsResponseSchema.safeParse(raw);
         if (!parsed.success) {
+          setListRowPreviewState((prev) =>
+            prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+          );
           setListFieldsError(t('list.errorExtractRows'));
           return;
         }
@@ -6031,6 +6106,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             snapTpl.templateRevision !== tpl.revision ||
             snapTpl.templateName !== tpl.name
           ) {
+            setListRowPreviewState((prev) =>
+              prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+            );
             setListFieldsError(t('list.errorExtractMismatch'));
             return;
           }
@@ -6047,13 +6125,50 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             pendingSave: null,
             savedDatasetIds: [],
           });
-        } else if (parsed.data.status === 'template-scope-mismatch' || parsed.data.status === 'container-mismatch') {
+        } else if (parsed.data.status === 'container-mismatch') {
+          setListScope((prev) =>
+            prev
+              ? { ...prev, isConfirmed: false, isStale: true, confirmedCount: null, confirmedCandidateIds: [] }
+              : null,
+          );
+          setListRowPreviewState((prev) =>
+            prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+          );
+          setListFieldsError(t('list.errorContainerMismatch'));
+        } else if (parsed.data.status === 'template-scope-mismatch') {
+          setListScope((prev) =>
+            prev
+              ? { ...prev, isConfirmed: false, isStale: true, confirmedCount: null, confirmedCandidateIds: [] }
+              : null,
+          );
+          setListRowPreviewState((prev) =>
+            prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+          );
           setListFieldsError(t('listTemplates.errorTemplateScopeMismatch'));
+        } else if (parsed.data.status === 'not-confirmed') {
+          setListScope((prev) =>
+            prev
+              ? { ...prev, isConfirmed: false, isStale: true, confirmedCount: null, confirmedCandidateIds: [] }
+              : null,
+          );
+          setListRowPreviewState((prev) =>
+            prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+          );
+          setListFieldsError(t('list.errorNotConfirmed'));
         } else if (parsed.data.status === 'revision-mismatch') {
+          setListRowPreviewState((prev) =>
+            prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+          );
           setListFieldsError(t('templates.errorRevisionMismatch'));
         } else if (parsed.data.status === 'template-not-found') {
+          setListRowPreviewState((prev) =>
+            prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+          );
           setListFieldsError(t('templates.errorNotFound'));
         } else if (parsed.data.status === 'site-mismatch') {
+          setListRowPreviewState((prev) =>
+            prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+          );
           setListFieldsError(t('templates.errorSiteMismatch'));
         } else if (parsed.data.status === 'stale-context') {
           setListScope((prev) =>
@@ -6061,12 +6176,21 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
               ? { ...prev, isConfirmed: false, isStale: true, confirmedCount: null, confirmedCandidateIds: [] }
               : null,
           );
+          setListRowPreviewState((prev) =>
+            prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+          );
           setListFieldsError(t('fields.errorStale'));
         } else {
+          setListRowPreviewState((prev) =>
+            prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+          );
           setListFieldsError(t('list.errorExtractRows'));
         }
       } catch {
         if (gen === sessionGenRef.current && opSeq === listExtractOpSeqRef.current) {
+          setListRowPreviewState((prev) =>
+            prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+          );
           setListFieldsError(t('list.errorExtractRows'));
         }
       } finally {
@@ -6137,6 +6261,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
       }
       const parsed = ExtractListRowsResponseSchema.safeParse(raw);
       if (!parsed.success) {
+        setListRowPreviewState((prev) =>
+          prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+        );
         setListFieldsError(t('list.errorExtractRows'));
         return;
       }
@@ -6151,6 +6278,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
           },
         );
         if (!integrity.ok) {
+          setListRowPreviewState((prev) =>
+            prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+          );
           setListFieldsError(t('list.errorExtractMismatch'));
           return;
         }
@@ -6181,6 +6311,9 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             ? { ...prev, isConfirmed: false, isStale: true, confirmedCount: null, confirmedCandidateIds: [] }
             : null,
         );
+        setListRowPreviewState((prev) =>
+          prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+        );
         setListFieldsError(t('list.errorNotConfirmed'));
       } else if (parsed.data.status === 'stale-context') {
         setListScope((prev) =>
@@ -6188,12 +6321,21 @@ export function App({ initialLocale, initialTheme = 'light' }: AppProps) {
             ? { ...prev, isConfirmed: false, isStale: true, confirmedCount: null, confirmedCandidateIds: [] }
             : null,
         );
+        setListRowPreviewState((prev) =>
+          prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+        );
         setListFieldsError(t('fields.errorStale'));
       } else {
+        setListRowPreviewState((prev) =>
+          prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+        );
         setListFieldsError(t('list.errorExtractRows'));
       }
     } catch {
       if (gen === sessionGenRef.current && opSeq === listExtractOpSeqRef.current) {
+        setListRowPreviewState((prev) =>
+          prev ? { ...prev, pageChanged: true, staleConfirmed: false } : null,
+        );
         setListFieldsError(t('list.errorExtractRows'));
       }
     } finally {

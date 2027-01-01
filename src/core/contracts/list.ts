@@ -19,7 +19,7 @@ export const SELF_RELATIVE_SELECTOR = ':self';
 export const ListCandidateStatusSchema = z.enum(['matched', 'ambiguous']);
 export type ListCandidateStatus = z.infer<typeof ListCandidateStatusSchema>;
 
-export const ListCandidateIssueSchema = z.enum(['removed', 'hidden', 'moved']);
+export const ListCandidateIssueSchema = z.enum(['removed', 'hidden', 'moved', 'replaced']);
 export type ListCandidateIssue = z.infer<typeof ListCandidateIssueSchema>;
 
 export const ListScanLimitReasonSchema = z.enum(['candidates', 'siblings']).nullable();
@@ -77,6 +77,7 @@ export const ListScopeResponseSchema = z.object({
     'updated',
     'validated',
     'cleared',
+    'sample-excluded',
     'stale-candidates',
     'no-parent',
     'no-child-history',
@@ -184,6 +185,7 @@ export const ListRowStatusSchema = z.enum([
   'removed',
   'hidden',
   'moved',
+  'replaced',
   'unconfirmed',
   'limit-exceeded',
 ]);

@@ -89,7 +89,7 @@ export interface ListRowTarget {
   rowId: string;
   index: number;
   element: Element | null;
-  issue?: 'removed' | 'hidden' | 'moved' | 'unconfirmed';
+  issue?: 'removed' | 'hidden' | 'moved' | 'replaced' | 'unconfirmed';
 }
 
 export interface ExtractedListCell {
@@ -111,6 +111,7 @@ export type ListRowStatus =
   | 'removed'
   | 'hidden'
   | 'moved'
+  | 'replaced'
   | 'unconfirmed'
   | 'limit-exceeded';
 
